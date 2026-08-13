@@ -20,6 +20,24 @@ func (ec *ExecutionClient) errSingleClient(err error, routeName string) error {
 	return fmt.Errorf("single-client request %s -> %s: %w", ec.nodeAddr, routeName, err)
 }
 
+const (
+	// errCodeMethodNotFound is the standard JSON-RPC code for a method the server
+	// does not support.
+	// https://github.com/ethereum/EIPs/blob/master/EIPS/eip-1474.md
+	errCodeMethodNotFound = -32601
+)
+
+// isRPCMethodNotFoundError checks if the provided error indicates the server does not
+// support the requested RPC method.
+func isRPCMethodNotFoundError(err error) bool {
+	var rpcErr rpc.Error
+	if errors.As(err, &rpcErr) {
+		return rpcErr.ErrorCode() == errCodeMethodNotFound
+	}
+
+	return false
+}
+
 // isSingleClientInterruptedError checks if the provided error represents some sort of interruption
 // an ExecutionClient experienced.
 func isSingleClientInterruptedError(err error) bool {

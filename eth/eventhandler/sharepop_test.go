@@ -929,7 +929,7 @@ func TestProcessBlockEventsPlacesBlockBeforeTxn(t *testing.T) {
 		src := &fakeBlockTimeSource{timestamps: map[ethcommon.Hash]uint64{block.Logs[0].BlockHash: ts}}
 		eh.blockTimeSource = &txnCheckingBlockTimeSource{t: t, storage: storage, src: src}
 
-		_, err := eh.processBlockEvents(context.Background(), block)
+		_, err := eh.processBlockEvents(context.Background(), block, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, src.calls, "one fetch for the block")
 		require.EqualValues(t, 1, storage.begun.Load())
@@ -949,7 +949,7 @@ func TestProcessBlockEventsPlacesBlockBeforeTxn(t *testing.T) {
 		src := &fakeBlockTimeSource{timestamps: map[ethcommon.Hash]uint64{block.Logs[0].BlockHash: ts}, failures: 3}
 		eh.blockTimeSource = &txnCheckingBlockTimeSource{t: t, storage: storage, src: src}
 
-		_, err := eh.processBlockEvents(context.Background(), block)
+		_, err := eh.processBlockEvents(context.Background(), block, nil)
 		require.NoError(t, err)
 		require.Equal(t, 4, src.calls)
 		_, saved := eh.nodeStorage.Shares().Get(nil, events[0].PublicKey)
@@ -962,7 +962,7 @@ func TestProcessBlockEventsPlacesBlockBeforeTxn(t *testing.T) {
 		src := &fakeBlockTimeSource{failures: 1 << 30}
 		eh.blockTimeSource = &txnCheckingBlockTimeSource{t: t, storage: storage, src: src}
 
-		_, err := eh.processBlockEvents(context.Background(), block)
+		_, err := eh.processBlockEvents(context.Background(), block, nil)
 		require.Error(t, err)
 		var malformed *MalformedEventError
 		require.False(t, errors.As(err, &malformed))
@@ -987,9 +987,9 @@ func TestProcessBlockEventsPlacesBlockBeforeTxn(t *testing.T) {
 			BlockHash:   ethcommon.Hash{7},
 			Topics:      []ethcommon.Hash{{0xde, 0xad}}, // not an SSV contract event
 		}}}
-		_, err := eh.processBlockEvents(context.Background(), block)
+		_, err := eh.processBlockEvents(context.Background(), block, nil)
 		require.NoError(t, err)
-		_, err = eh.processBlockEvents(context.Background(), executionclient.BlockLogs{BlockNumber: 1021})
+		_, err = eh.processBlockEvents(context.Background(), executionclient.BlockLogs{BlockNumber: 1021}, nil)
 		require.NoError(t, err)
 	})
 }
@@ -1061,7 +1061,7 @@ func TestSharePoPActiveInBlockRequiresBlockHash(t *testing.T) {
 			_, err := eh.sharePoPActiveInBlock(ctx, block)
 			require.ErrorContains(t, err, tc.wantErr)
 
-			_, err = eh.processBlockEvents(ctx, block)
+			_, err = eh.processBlockEvents(ctx, block, nil)
 			require.ErrorContains(t, err, tc.wantErr)
 			var malformed *MalformedEventError
 			require.False(t, errors.As(err, &malformed), "the block fails, the event is not skipped as malformed")
@@ -1282,7 +1282,7 @@ func TestSharePoPForkBoundsResync(t *testing.T) {
 
 		for n := uint64(1); n <= uint64(blocks)-1-executionclient.FollowDistance; n += 3 {
 			block := executionclient.BlockLogs{BlockNumber: n, Logs: []ethtypes.Log{validatorAddedTopicLog(t, n)}}
-			_, err := eh.processBlockEvents(ctx, block)
+			_, err := eh.processBlockEvents(ctx, block, nil)
 			require.NoError(t, err)
 		}
 		require.LessOrEqual(t, chain.requests(), 3+bits.Len64(blocks))
@@ -1388,7 +1388,7 @@ func TestProcessBlockEventsRecordsForkSchedule(t *testing.T) {
 			eh, _, _ := setupValidatorAddedTestWithNetwork(t, context.Background(), net)
 
 			for _, block := range []uint64{5, 9} {
-				_, err := eh.processBlockEvents(context.Background(), executionclient.BlockLogs{BlockNumber: block})
+				_, err := eh.processBlockEvents(context.Background(), executionclient.BlockLogs{BlockNumber: block}, nil)
 				require.NoError(t, err)
 
 				got, found, err := eh.nodeStorage.GetRegistryForkSchedule(nil)
