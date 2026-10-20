@@ -195,19 +195,44 @@ func TestAggregatorCommitteeRunnerProcessConsensus_NotesFailureAfterDecision(t *
 	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
 }
 
-// A signing failure skips only its own entry: when every aggregate fails to sign, as with the remote signer on
-// Gloas, the contributions are still broadcast, and the failure is still returned and noted for the watcher.
+// A signing failure skips only its own entry, whichever role it hits: when every aggregate fails to sign, as with
+// the remote signer on Gloas, the contributions are still broadcast, and the other way around. The failure is still
+// returned and noted for the watcher.
 func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherPartials(t *testing.T) {
 	const version = spec.DataVersionElectra
 
-	env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
-	env.runner.signer = failingDomainSigner{BeaconSigner: env.runner.signer, domain: spectypes.DomainAggregateAndProof}
-	duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{2}, version)
+	// Validator 1 is the aggregator and validator 2 the contributor.
+	tests := []struct {
+		name       string
+		failDomain phase0.DomainType
+		wantErr    string
+		wantSigned phase0.ValidatorIndex
+	}{
+		{
+			name:       "aggregate fails",
+			failDomain: spectypes.DomainAggregateAndProof,
+			wantErr:    "failed to sign aggregate and proof for validator 1",
+			wantSigned: 2,
+		},
+		{
+			name:       "contribution fails",
+			failDomain: spectypes.DomainContributionAndProof,
+			wantErr:    "failed to sign contribution and proof for validator 2",
+			wantSigned: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			env.runner.signer = failingDomainSigner{BeaconSigner: env.runner.signer, domain: tt.failDomain}
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{2}, version)
 
-	concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
-	require.ErrorContains(t, err, "failed to sign aggregate and proof for validator 1")
-	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
-	require.Equal(t, []phase0.ValidatorIndex{2}, env.postConsensusValidators(t), "only the contributor's partials are signed")
+			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
+			require.ErrorContains(t, err, tt.wantErr)
+			requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
+			require.Equal(t, []phase0.ValidatorIndex{tt.wantSigned}, env.postConsensusValidators(t), "only the other role's partials are signed")
+		})
+	}
 }
 
 // A signing timeout means the signer isn't answering, so ProcessConsensus stops signing rather than waiting out a
