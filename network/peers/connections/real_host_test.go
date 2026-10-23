@@ -51,7 +51,7 @@ func newRealNode(t *testing.T, ctx context.Context) (host.Host, peers.Index) {
 	}, func() []connections.HandshakeFilter { return nil })
 	h.SetStreamHandler(peers.NodeInfoProtocol, handshaker.Handler())
 	h.Network().Notify(connections.NewConnHandler(ctx, zap.NewNop(), handshaker, subnets, idx, idx, idx, idx,
-		ttl.New[peer.ID, discovery.DiscoveredPeer](ctx, time.Minute, time.Minute)).Handle())
+		ttl.New[peer.ID, discovery.DiscoveredPeer](ctx, time.Minute, time.Minute), func(peer.ID) bool { return false }).Handle())
 	return h, idx
 }
 
