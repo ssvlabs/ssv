@@ -1542,3 +1542,11 @@ func TestFetchLogsInBatches_BlockTimestampHeaderFails(t *testing.T) {
 	require.ErrorContains(t, <-errCh, "header unavailable")
 	require.Len(t, withLogs, 1, "the block before the fill window, in an earlier batch, is sent")
 }
+
+// getLogsBlockRange returns the block range of an eth_getLogs request.
+func getLogsBlockRange(req map[string]any) (from, to uint64) {
+	flt := req["params"].([]any)[0].(map[string]any)
+	from, _ = hexutil.DecodeUint64(flt["fromBlock"].(string))
+	to, _ = hexutil.DecodeUint64(flt["toBlock"].(string))
+	return from, to
+}
