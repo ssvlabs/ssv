@@ -27,10 +27,14 @@ type Options struct {
 
 	ProposalSoftTimeout time.Duration `yaml:"ProposalSoftTimeout" env:"WITH_PROPOSAL_SOFT_TIMEOUT" env-description:"Specifies the beacon proposal collection soft timeout (collection period for comparing proposals from multiple beacon nodes to select the most profitable one). Note: the 1st MEV (blinded) block is accepted immediately, so this timeout mainly affects how long we wait for an MEV block before giving up deciding to use a vanilla block instead (if we got one already). This value cannot be set any lower than 500ms to ensure there is enough time for the Beacon node to serve the block-fetch request"`
 
-	// GasLimitScheduleUnused tells that the node never uses GAS_LIMIT_SCHEDULE (EIP-8261) for a signed value: an
-	// exporter, or an operator with a configured gas limit (ExperimentalGasLimit). Problems with the schedule (a
-	// malformed one, clients that disagree on it) are then logged at debug level rather than as errors. Set in code.
+	// GasLimitScheduleUnused tells that the node never uses GAS_LIMIT_SCHEDULE (EIP-8261): an exporter. Problems
+	// with the schedule (a malformed one, clients that disagree on it) are then logged at debug level rather than as
+	// errors. Set in code.
 	GasLimitScheduleUnused bool `yaml:"-"`
+	// GasLimitConfigured tells that the operator configured a gas limit (ExperimentalGasLimit), which overrides the
+	// schedule in proposer preferences; the schedule is then only used to warn at startup if the configured value
+	// exceeds it, so problems with the schedule are logged as warnings rather than errors. Set in code.
+	GasLimitConfigured bool `yaml:"-"`
 }
 
 // ApplyDefaults leaves the env-required BeaconNodeAddr unset, so cleanenv still enforces it.

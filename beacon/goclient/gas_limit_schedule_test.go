@@ -461,8 +461,9 @@ func TestChooseBeaconConfig_GasLimitSchedule(t *testing.T) {
 	})
 }
 
-// On a node that doesn't use the schedule (an exporter, or a configured gas limit), its problems are logged at debug
-// level, with a note, rather than as errors.
+// On a node that doesn't use the schedule (an exporter), its problems are logged at debug level, with a note, and with
+// a configured gas limit, which overrides the schedule but is still checked against it, as warnings with a note,
+// rather than as errors.
 func TestGasLimitScheduleProblems_Unused(t *testing.T) {
 	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Beacon {
 		b := *networkconfig.TestNetwork.Beacon
@@ -473,15 +474,25 @@ func TestGasLimitScheduleProblems_Unused(t *testing.T) {
 	scheduleA := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 200_000_000}}
 	scheduleB := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 300_000_000}}
 
-	for _, unused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("unused=%v", unused), func(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		unused, configured bool
+		level              zapcore.Level
+		note               string
+	}{
+		{name: "used", level: zapcore.ErrorLevel},
+		{name: "exporter", unused: true, level: zapcore.DebugLevel, note: gasLimitScheduleUnusedNote},
+		{name: "configured gas limit", configured: true, level: zapcore.WarnLevel, note: gasLimitScheduleConfiguredNote},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
 			gc := &GoClient{
 				log:                        zap.New(core),
 				clients:                    []Client{clientAt("http://bn0:5052"), clientAt("http://bn1:5052")},
 				beaconConfigInit:           make(chan struct{}),
 				beaconConfigCandidateAdded: make(chan struct{}, 1),
-				gasLimitScheduleUnused:     unused,
+				gasLimitScheduleUnused:     tc.unused,
+				gasLimitConfigured:         tc.configured,
 			}
 			require.True(t, gc.offerBeaconConfig(gc.clients[0], withSchedule(scheduleA...)))
 			require.True(t, gc.offerBeaconConfig(gc.clients[1], withSchedule(scheduleB...)))
@@ -492,13 +503,12 @@ func TestGasLimitScheduleProblems_Unused(t *testing.T) {
 			for _, snippet := range []string{"conflicting GAS_LIMIT_SCHEDULEs", "GAS_LIMIT_SCHEDULE differs from the node's", "malformed GAS_LIMIT_SCHEDULE"} {
 				found := logs.FilterMessageSnippet(snippet).All()
 				require.Len(t, found, 1, snippet)
-				if !unused {
-					require.Equal(t, zapcore.ErrorLevel, found[0].Level, snippet)
+				require.Equal(t, tc.level, found[0].Level, snippet)
+				if tc.note == "" {
 					require.NotContains(t, found[0].ContextMap(), "note")
 					continue
 				}
-				require.Equal(t, zapcore.DebugLevel, found[0].Level, snippet)
-				require.Equal(t, gasLimitScheduleUnusedNote, found[0].ContextMap()["note"])
+				require.Equal(t, tc.note, found[0].ContextMap()["note"])
 			}
 		})
 	}

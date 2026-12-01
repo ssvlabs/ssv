@@ -129,9 +129,10 @@ type GoClient struct {
 	// chooseGasLimitSchedule), or noGasLimitScheduleSource if no client served one. Written once, like
 	// beaconConfigSource.
 	gasLimitScheduleSource string
-	// gasLimitScheduleUnused is Options.GasLimitScheduleUnused: GAS_LIMIT_SCHEDULE problems are then logged at debug
-	// level rather than as errors.
+	// gasLimitScheduleUnused is Options.GasLimitScheduleUnused and gasLimitConfigured Options.GasLimitConfigured:
+	// GAS_LIMIT_SCHEDULE problems are then logged at debug level, or as warnings, rather than as errors.
 	gasLimitScheduleUnused bool
+	gasLimitConfigured     bool
 	// gasLimitScheduleMismatches holds, per client, the schedule difference logGasLimitScheduleMismatch last
 	// reported for it, so each distinct difference is logged once rather than on every activation and recheck.
 	// Guarded by gasLimitScheduleMismatchMu.
@@ -266,6 +267,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		weightedAttestationDataHardTimeout: opt.CommonTimeout,
 		proposalSoftTimeout:                opt.ProposalSoftTimeout,
 		gasLimitScheduleUnused:             opt.GasLimitScheduleUnused,
+		gasLimitConfigured:                 opt.GasLimitConfigured,
 		supportedTopics:                    []eventTopic{eventTopicHead, eventTopicBlock},
 		activatedClients:                   hashmap.New[string, struct{}](),
 		clientAddresses:                    make(map[Client]unmaskedAddr),
@@ -855,18 +857,27 @@ func (gc *GoClient) logGasLimitScheduleMismatch(client Client, node, cfg *networ
 	)
 }
 
-// gasLimitScheduleUnusedNote explains why a gas-limit schedule problem is only logged at debug level.
-const gasLimitScheduleUnusedNote = "this node doesn't use the gas-limit schedule (exporter mode, or ExperimentalGasLimit set)"
+// Notes on why a gas-limit schedule problem is logged below error level.
+const (
+	gasLimitScheduleUnusedNote     = "this node doesn't use the gas-limit schedule (exporter mode)"
+	gasLimitScheduleConfiguredNote = "the configured gas limit (ExperimentalGasLimit) overrides the gas-limit " +
+		"schedule in proposer preferences, but the startup check that it doesn't exceed the schedule could not use " +
+		"this client's schedule"
+)
 
 // logGasLimitScheduleProblem logs a GAS_LIMIT_SCHEDULE problem: as an error, since it changes the gas limit the
-// operator signs in proposer preferences, or at debug level, with a note, on a node that doesn't use the schedule
+// operator signs in proposer preferences; as a warning, with a note, when a configured gas limit overrides the
+// schedule (Options.GasLimitConfigured); or at debug level, with a note, on a node that doesn't use the schedule
 // (Options.GasLimitScheduleUnused).
 func (gc *GoClient) logGasLimitScheduleProblem(msg string, logFields ...zap.Field) {
-	if gc.gasLimitScheduleUnused {
+	switch {
+	case gc.gasLimitScheduleUnused:
 		gc.log.Debug(msg, append(logFields, zap.String("note", gasLimitScheduleUnusedNote))...)
-		return
+	case gc.gasLimitConfigured:
+		gc.log.Warn(msg, append(logFields, zap.String("note", gasLimitScheduleConfiguredNote))...)
+	default:
+		gc.log.Error(msg, logFields...)
 	}
-	gc.log.Error(msg, logFields...)
 }
 
 // recordGasLimitScheduleMismatch records the client's schedule difference from the node's, and reports whether it is
