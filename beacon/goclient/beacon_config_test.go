@@ -849,8 +849,9 @@ func TestRecheckForkSchedules_MissedClientSchedulesAForkTheNodeLacks(t *testing.
 	})
 }
 
-// A node may start before genesis (local testnets do): with a beacon node that already serves the genesis to come,
-// it takes its config and starts, rather than panic estimating the current epoch.
+// Before genesis, with a beacon node that already serves the genesis to come, the beacon client takes its config and
+// is set up, rather than panic estimating the current epoch. This covers the beacon client alone: the rest of the
+// node's startup still estimates the current slot, which panics before genesis.
 func TestNew_BeforeGenesis(t *testing.T) {
 	srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
 		if r.URL.Path != genesisPath {

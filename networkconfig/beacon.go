@@ -112,8 +112,8 @@ func (b *Beacon) EstimatedEpochAtTime(t time.Time) phase0.Epoch {
 }
 
 // EstimatedEpochAtTimeOrGenesis estimates epoch at the given time, or the genesis epoch (0) for a time before genesis,
-// where EstimatedEpochAtTime panics: a node may start before genesis (local testnets do), and until genesis no fork
-// past the genesis epoch is active.
+// where EstimatedEpochAtTime panics, for callers that may run before genesis (the beacon client's config checks,
+// message validation): until genesis no fork past the genesis epoch is active.
 func (b *Beacon) EstimatedEpochAtTimeOrGenesis(t time.Time) phase0.Epoch {
 	if t.Before(b.GenesisTime) {
 		return 0
