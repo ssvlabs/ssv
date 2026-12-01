@@ -751,7 +751,9 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	var read []clientConfig
 	var unread []Client
 	for _, c := range gc.clients {
-		if cfg, ok := gc.recheckClientConfig(ctx, c); ok {
+		if !c.IsActive() {
+			unread = append(unread, c)
+		} else if cfg, ok := gc.readClientConfig(ctx, c); ok {
 			read = append(read, clientConfig{c, cfg})
 		} else {
 			unread = append(unread, c)
@@ -841,7 +843,7 @@ func (gc *GoClient) rereadClients(ctx context.Context, node *networkconfig.Beaco
 		}
 		var still []Client
 		for _, c := range unread {
-			if cfg, ok := gc.recheckClientConfig(ctx, c); ok {
+			if cfg, ok := gc.readClientConfig(ctx, c); ok {
 				read = append(read, clientConfig{c, cfg})
 			} else {
 				still = append(still, c)
@@ -870,12 +872,12 @@ func forkScheduleLag(node, cfg *networkconfig.Beacon) *networkconfig.ForkSchedul
 	return nil
 }
 
-// recheckClientConfig reads an active client's config for the fork-schedule recheck and remembers it, reporting
-// whether it could.
-func (gc *GoClient) recheckClientConfig(ctx context.Context, c Client) (*networkconfig.Beacon, bool) {
-	if !c.IsActive() {
-		return nil, false
-	}
+// readClientConfig reads a client's config for the fork-schedule recheck and remembers it, reporting whether it
+// could. It reads even a client that reports itself inactive: go-eth2-client refreshes that flag only on its
+// periodic ping, and a read of an inactive client first probes the connection, failing fast only if that probe fails
+// or another one is already running. The recheck's first pass skips inactive clients; re-reads go straight here, so
+// a client that is back is read on the first re-read rather than after go-eth2-client's next ping.
+func (gc *GoClient) readClientConfig(ctx context.Context, c Client) (*networkconfig.Beacon, bool) {
 	cfg, err := gc.fetchBeaconConfig(ctx, c)
 	if err != nil {
 		gc.log.Debug("couldn't re-read a client's beacon config for the fork-schedule recheck", fields.Address(c.Address()), zap.Error(err))
