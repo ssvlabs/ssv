@@ -1,0 +1,109 @@
+package validator
+
+import (
+	"strconv"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/ssvlabs/ssv/networkconfig"
+	operatordatastore "github.com/ssvlabs/ssv/operator/datastore"
+	"github.com/ssvlabs/ssv/operator/storage"
+	"github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/ssvsigner/keys"
+)
+
+func TestWarnGasLimitAboveSchedule(t *testing.T) {
+	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
+	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Beacon {
+		b := *networkconfig.TestNetwork.Beacon
+		b.GasLimitSchedule = entries
+		return &b
+	}
+	past := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 60_000_000}
+	upcoming := networkconfig.GasLimitScheduleEntry{Epoch: now + 10, GasLimit: 100_000_000}
+	superseded := networkconfig.GasLimitScheduleEntry{Epoch: now - 20, GasLimit: 30_000_000}
+
+	tests := map[string]struct {
+		cfg        *networkconfig.Beacon
+		configured uint64
+		exceeded   []string
+	}{
+		"not configured":                   {cfg: withSchedule(past), configured: 0},
+		"no schedule":                      {cfg: withSchedule(), configured: 300_000_000},
+		"no beacon config":                 {configured: 300_000_000},
+		"at or below every value":          {cfg: withSchedule(past, upcoming), configured: 60_000_000},
+		"a superseded entry doesn't count": {cfg: withSchedule(superseded, past), configured: 45_000_000},
+		"above the current value": {
+			cfg: withSchedule(past, upcoming), configured: 80_000_000,
+			exceeded: []string{"current: 60000000"},
+		},
+		"above an upcoming value only": {
+			cfg: withSchedule(networkconfig.GasLimitScheduleEntry{Epoch: past.Epoch, GasLimit: 200_000_000}, upcoming), configured: 150_000_000,
+			exceeded: []string{"from epoch " + itoa(uint64(upcoming.Epoch)) + ": 100000000"},
+		},
+		"above both": {
+			cfg: withSchedule(past, upcoming), configured: 300_000_000,
+			exceeded: []string{"current: 60000000", "from epoch " + itoa(uint64(upcoming.Epoch)) + ": 100000000"},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			warnGasLimitAboveSchedule(zap.New(core), tt.cfg, tt.configured)
+			if tt.exceeded == nil {
+				require.Zero(t, logs.Len())
+				return
+			}
+			require.Equal(t, 1, logs.Len())
+			entry := logs.All()[0]
+			require.Equal(t, zapcore.WarnLevel, entry.Level)
+			require.Contains(t, entry.Message, "exceeds the network's scheduled gas limit")
+			require.EqualValues(t, tt.configured, entry.ContextMap()["configured_gas_limit"])
+			require.Equal(t, toAny(tt.exceeded), entry.ContextMap()["exceeded_schedule_entries"])
+		})
+	}
+}
+
+// The warning is node-wide: NewController emits it once, with the node's logger.
+func TestNewController_WarnsAboutGasLimitAboveSchedule(t *testing.T) {
+	operatorDataStore := operatordatastore.New(buildOperatorData(1, "67Ce5c69260bd819B4e0AD13f4b873074D479811"))
+	operatorSigner, err := keys.GeneratePrivateKey()
+	require.NoError(t, err)
+	_, logger, _, network, _, bc := setupCommonTestComponents(t, operatorSigner)
+	db, err := getBaseStorage(logger)
+	require.NoError(t, err)
+	registryStorage, err := storage.NewNodeStorage(networkconfig.TestNetwork.Beacon, logger, db)
+	require.NoError(t, err)
+
+	beaconCfg := *networkconfig.TestNetwork.Beacon
+	beaconCfg.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: 0, GasLimit: 60_000_000}}
+	core, logs := observer.New(zapcore.WarnLevel)
+	control := NewController(zap.New(core), ControllerOptions{
+		NetworkConfig:     &networkconfig.Network{SSV: networkconfig.TestNetwork.SSV, Beacon: &beaconCfg},
+		Beacon:            bc,
+		FullNode:          true,
+		Network:           network,
+		OperatorDataStore: operatorDataStore,
+		OperatorSigner:    types.NewSsvOperatorSigner(operatorSigner, operatorDataStore.GetOperatorID),
+		RegistryStorage:   registryStorage,
+		Context:           t.Context(),
+		GasLimit:          300_000_000,
+	})
+	defer control.Stop()
+	require.Equal(t, 1, logs.FilterMessageSnippet("exceeds the network's scheduled gas limit").Len())
+}
+
+func itoa(v uint64) string { return strconv.FormatUint(v, 10) }
+
+// toAny is how a zap.Strings field reads back from an observed log's ContextMap.
+func toAny(values []string) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = v
+	}
+	return out
+}

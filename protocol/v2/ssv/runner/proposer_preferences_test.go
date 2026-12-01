@@ -589,9 +589,8 @@ func TestProposerPreferencesSlotRunner_buildFallsBackToLastDependentRoot(t *test
 	})
 }
 
-// The target gas limit (EIP-8261): the operator's configured value always wins, warned about (once) when above the
-// schedule; otherwise the GAS_LIMIT_SCHEDULE value for the proposal slot's epoch — not the current one; otherwise
-// DefaultGasLimit.
+// The target gas limit (EIP-8261): the operator's configured value always wins, even above the schedule; otherwise
+// the GAS_LIMIT_SCHEDULE value for the proposal slot's epoch — not the current one; otherwise DefaultGasLimit.
 func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 	keySet := spectestingutils.Testing4SharesSet()
 	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
@@ -650,17 +649,11 @@ func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 		require.Equal(t, zapcore.DebugLevel, entries[0].Level)
 		require.Equal(t, gasLimitSourceSchedule, entries[0].ContextMap()["source"])
 	})
-
-	t.Run("a configured value above the schedule warns once, not per slot", func(t *testing.T) {
-		const configured = 123_456_789_000 // unique to this test: the warning is deduplicated process-wide
+	// The configured-above-schedule warning is node-wide and emitted once at startup (validator.NewController), not
+	// through a validator's duty logger.
+	t.Run("a configured value above the schedule doesn't warn per duty", func(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
-		logger := zap.New(core)
-		for slot := firstScheduledSlot; slot < firstScheduledSlot+5; slot++ {
-			require.Equal(t, uint64(configured), build(t, withSchedule, configured, slot, logger))
-		}
-		require.Equal(t, 1, logs.FilterMessageSnippet("exceeds the network's scheduled gas limit").Len())
-
-		build(t, withSchedule, configured, firstScheduledSlot-1, logger)
-		require.Equal(t, 1, logs.Len(), "no warning where no schedule entry applies yet")
+		require.Equal(t, uint64(300_000_000), build(t, withSchedule, 300_000_000, firstScheduledSlot, zap.New(core)))
+		require.Zero(t, logs.Len())
 	})
 }

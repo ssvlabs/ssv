@@ -76,6 +76,32 @@ func TestBeacon_ScheduledGasLimit(t *testing.T) {
 	})
 }
 
+func TestBeacon_EffectiveGasLimitSchedule(t *testing.T) {
+	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 200, GasLimit: 200}}}
+
+	before := b.EffectiveGasLimitSchedule(50)
+	require.Equal(t, EffectiveGasLimitSchedule{Upcoming: b.GasLimitSchedule}, before)
+	require.False(t, before.IsEmpty())
+	require.Equal(t, "current: none, from epoch 100: 60, from epoch 200: 200", before.String())
+
+	at := b.EffectiveGasLimitSchedule(100)
+	require.Equal(t, EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 200, GasLimit: 200}}}, at)
+	require.Equal(t, "current: 60, from epoch 200: 200", at.String())
+
+	after := b.EffectiveGasLimitSchedule(300)
+	require.Equal(t, EffectiveGasLimitSchedule{Current: 200}, after)
+
+	require.True(t, (&Beacon{}).EffectiveGasLimitSchedule(5).IsEmpty())
+	require.Equal(t, "current: none", (&Beacon{}).EffectiveGasLimitSchedule(5).String())
+
+	// Only what can still change a value counts: a superseded entry, or when the current value took effect, doesn't.
+	other := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 5}, {Epoch: 150, GasLimit: 200}}}
+	require.True(t, b.EffectiveGasLimitSchedule(250).Equal(other.EffectiveGasLimitSchedule(250)))
+	require.False(t, b.EffectiveGasLimitSchedule(180).Equal(other.EffectiveGasLimitSchedule(180)), "current values differ")
+	sameNow := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 201, GasLimit: 200}}}
+	require.False(t, b.EffectiveGasLimitSchedule(120).Equal(sameNow.EffectiveGasLimitSchedule(120)), "upcoming entries differ")
+}
+
 func TestBeacon_SameGasLimitSchedule(t *testing.T) {
 	a := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}
 	require.True(t, a.SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}))

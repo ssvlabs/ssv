@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
@@ -45,6 +46,53 @@ func (b *Beacon) ScheduledGasLimit(epoch phase0.Epoch) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// EffectiveGasLimitSchedule is the part of a gas-limit schedule that can still change a signed value from some epoch
+// on: the gas limit scheduled at that epoch and the entries after it. Superseded entries, and the epoch the current
+// value took effect at, don't matter any more.
+type EffectiveGasLimitSchedule struct {
+	// Current is the gas limit scheduled at the epoch, 0 when no entry applies yet (a schedule never holds a zero
+	// gas limit, see NewGasLimitSchedule).
+	Current uint64
+	// Upcoming are the entries after the epoch, sorted by epoch.
+	Upcoming []GasLimitScheduleEntry
+}
+
+// EffectiveGasLimitSchedule is the config's gas-limit schedule as seen from the epoch (see EffectiveGasLimitSchedule).
+func (b *Beacon) EffectiveGasLimitSchedule(epoch phase0.Epoch) EffectiveGasLimitSchedule {
+	current, _ := b.ScheduledGasLimit(epoch)
+	var upcoming []GasLimitScheduleEntry
+	for _, entry := range b.GasLimitSchedule {
+		if entry.Epoch > epoch {
+			upcoming = append(upcoming, entry)
+		}
+	}
+	return EffectiveGasLimitSchedule{Current: current, Upcoming: upcoming}
+}
+
+// Equal reports whether two effective schedules yield the same gas limit at every epoch from theirs on.
+func (s EffectiveGasLimitSchedule) Equal(other EffectiveGasLimitSchedule) bool {
+	return s.Current == other.Current && slices.Equal(s.Upcoming, other.Upcoming)
+}
+
+// IsEmpty reports whether no entry applies at the epoch or after it.
+func (s EffectiveGasLimitSchedule) IsEmpty() bool {
+	return s.Current == 0 && len(s.Upcoming) == 0
+}
+
+// String is a compact rendering for logs, also usable as a key.
+func (s EffectiveGasLimitSchedule) String() string {
+	var b strings.Builder
+	if s.Current == 0 {
+		b.WriteString("current: none")
+	} else {
+		fmt.Fprintf(&b, "current: %d", s.Current)
+	}
+	for _, entry := range s.Upcoming {
+		fmt.Fprintf(&b, ", from epoch %d: %d", entry.Epoch, entry.GasLimit)
+	}
+	return b.String()
 }
 
 // SameGasLimitSchedule reports whether two configs carry the same gas-limit schedule. It is not part of AssertSame:
