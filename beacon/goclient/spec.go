@@ -163,8 +163,9 @@ func (gc *GoClient) fetchBeaconConfig(ctx context.Context, provider client.Servi
 		return nil, fmt.Errorf("fetch genesis: %w", err)
 	}
 
-	// A malformed schedule must not stop the node: it is only the default for proposer preferences, which then fall
-	// back to DefaultGasLimit (or ExperimentalGasLimit when set). The schedule-difference check
+	// A malformed schedule must not stop the node: it is only the default for proposer preferences. This client's
+	// schedule is dropped; the node may still take one from another client (chooseGasLimitSchedule), and without
+	// any, proposer preferences use the configured or default gas limit. The schedule-difference check
 	// (logGasLimitScheduleMismatch) still flags a client whose schedule parses differently from the node's.
 	gasLimitSchedule, err := parseGasLimitSchedule(specResponse)
 	gc.reportMalformedGasLimitSchedule(provider, err)
@@ -212,10 +213,11 @@ func (gc *GoClient) reportMalformedGasLimitSchedule(provider client.Service, err
 	gc.malformedGasLimitSchedules[provider] = err.Error()
 	gc.malformedGasLimitScheduleMu.Unlock()
 
-	gc.log.Error("beacon node serves a malformed GAS_LIMIT_SCHEDULE, ignoring all of it: proposer preferences fall "+
-		"back to the default gas limit (36000000, or ExperimentalGasLimit when set) instead of the scheduled one, "+
-		"which can prevent the cluster from reaching quorum on proposer preferences if other operators' beacon "+
-		"nodes serve a valid schedule; fix or upgrade the beacon node",
+	gc.log.Error("beacon node serves a malformed GAS_LIMIT_SCHEDULE: this client's schedule is "+
+		"ignored, all of it; the node takes its schedule from another client that serves a valid one, and if none "+
+		"does, proposer preferences target the configured gas limit (ExperimentalGasLimit) or else the default one "+
+		"instead of the scheduled one, so the cluster may miss quorum on proposer preferences if other operators' "+
+		"beacon nodes serve a valid schedule; fix or upgrade the beacon node",
 		fields.Address(provider.Address()), zap.Error(err))
 }
 
