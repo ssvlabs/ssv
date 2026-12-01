@@ -136,8 +136,8 @@ type GoClient struct {
 	// paths and query values, so two beacon nodes can share one. Created lazily; guarded by clientConfigReadsMu.
 	clientConfigReadsMu sync.Mutex
 	clientConfigReads   map[Client]clientConfigRead
-	// forkScheduleRereadDelay is the wait before each re-read of a missed client backing the node's schedule
-	// (forkScheduleBackerRereadDelay, see recheckForkSchedules); tests shorten it.
+	// forkScheduleRereadDelay is the wait before each re-read of a client the fork-schedule recheck could not read
+	// (forkScheduleRereadPause, see recheckForkSchedules); tests shorten it.
 	forkScheduleRereadDelay time.Duration
 	// proposerDutiesDependentRoots remembers the dependent root each epoch's last successful
 	// ProposerDutiesDependentRoot call returned, for LastProposerDutiesDependentRoot.
@@ -259,7 +259,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		supportedTopics:                    []eventTopic{eventTopicHead, eventTopicBlock},
 		activatedClients:                   hashmap.New[string, struct{}](),
 		clientAddresses:                    make(map[Client]unmaskedAddr),
-		forkScheduleRereadDelay:            forkScheduleBackerRereadDelay,
+		forkScheduleRereadDelay:            forkScheduleRereadPause,
 	}
 
 	// First error stops the loop on purpose. addSingleClient sets WithAllowDelayedStart(true), so a valid
@@ -730,19 +730,20 @@ func (gc *GoClient) missedClientConfig(client Client) (*networkconfig.Beacon, bo
 // Every client is read before any is reported, since whether the node's schedule is the stale one depends on
 // whether any client still shares it (see reportForkScheduleLag).
 //
-// A client this recheck can't read (inactive, or its read failing) still counts by its last successful read as long
-// as no more than clientConfigMissedRechecks rechecks in a row have missed it: not reading a client is no evidence
-// that a fork moved or was dropped, and without this a single missed read of the only upgraded client of a staggered
-// upgrade would stop the node close to the fork. Such a client is not reported, except that the node still stops if
-// that read schedules a fork the node lacks and the stop is due, so that missing the client on the last recheck
-// before the margin does not push that stop a recheck interval into it.
-//
-// The other side of counting a missed client: when only such clients share the node's schedule, and a stop would be
-// due were none to share it, the fork may really have moved or been dropped, with the backing client down. Before
-// deciding, the recheck then re-reads those clients a few times (forkScheduleBackerRereads, forkScheduleRereadDelay
-// apart) and goes by any fresh read, which stops the node now if it no longer shares the node's schedule. A backing
-// client still unread after that keeps the node going for this round, so a fork really dropped while its client
-// is down stops the node one recheck later, up to a recheck interval into the margin.
+// A client this recheck can't read (inactive, or its read failing) is handled by one rule. Before the recheck stops
+// the node, or declines to stop it, on the strength of such a client's last successful read, it re-reads the
+// unread clients a few times (forkScheduleRereads, forkScheduleRereadDelay apart; see stopHingesOnUnread for
+// when), and a fresh read always wins. Only a client still unread after that counts by its last read, and then
+// only to back the node's schedule, and only while no more than clientConfigMissedRechecks rechecks in a row have
+// missed it: not reading a client is no evidence that a fork moved or was dropped, and without this a single missed
+// read of the only upgraded client of a staggered upgrade would stop the node close to the fork. So:
+//   - A fork that a still-unread client's last read schedules and the node lacks never stops the node here: the
+//     fork may since have been dropped or postponed, with that client restarting onto the corrected config, and a
+//     node restarted while it is down would come up on the other clients' schedule, without the fork, anyway. The
+//     activation hook stops the node once that client is back and the fork is close (applyBeaconConfig).
+//   - A backing client still unread holds a stop off for this round only while within its grace, so a fork really
+//     dropped while its client is down stops the node once the grace runs out, up to a recheck interval into the
+//     margin; the round that stops the node for it re-reads it first, like any other.
 //
 // A recheck cut short by shutdown (ctx done) decides nothing and counts no client as missed.
 func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
@@ -759,34 +760,19 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	if ctx.Err() != nil {
 		return // shutting down: reads cut short are no missed round, and nothing is decided on them
 	}
-	var missed []clientConfig
-	for _, c := range unread {
-		if cfg, ok := gc.missedClientConfig(c); ok {
-			missed = append(missed, clientConfig{c, cfg})
-		}
-	}
-
-	now := time.Now()
-	for _, m := range missed {
-		if lag := forkScheduleLag(node, m.cfg); lag != nil && forkScheduleLagStopsNode(node, now, lag, true) {
-			gc.reportForkScheduleLag(m.client.Address(), node, lag, true)
-			return // tests may override Fatal's behavior
-		}
-	}
-
-	var backers []clientConfig
-	for _, m := range missed {
-		if node.AssertSame(m.cfg) == nil {
-			backers = append(backers, m)
-		}
-	}
-	if len(backers) > 0 && !sharesSchedule(node, read) && stopRestsOnBacking(node, now, read) {
-		read, backers = gc.rereadBackers(ctx, node, read, backers)
+	if len(unread) > 0 && stopHingesOnUnread(node, time.Now(), read, gc.lastReadConfigs(unread)) {
+		read, unread = gc.rereadClients(ctx, node, read, unread)
 		if ctx.Err() != nil {
 			return // shutting down
 		}
 	}
-	nodeBacked := sharesSchedule(node, read) || len(backers) > 0
+
+	nodeBacked := sharesSchedule(node, read)
+	for _, c := range unread {
+		if cfg, ok := gc.missedClientConfig(c); ok && node.AssertSame(cfg) == nil {
+			nodeBacked = true
+		}
+	}
 	for _, r := range read {
 		gc.checkForkSchedule(r.client.Address(), r.cfg, nodeBacked)
 	}
@@ -798,59 +784,80 @@ type clientConfig struct {
 	cfg    *networkconfig.Beacon
 }
 
-// forkScheduleBackerRereads is how many times recheckForkSchedules re-reads the clients backing the node's schedule
-// that it missed, when a stop rests on them; forkScheduleBackerRereadDelay is the wait before each re-read.
+// lastReadConfigs returns the configs the clients were last read with successfully, for those that ever were,
+// however many rechecks have missed them since.
+func (gc *GoClient) lastReadConfigs(clients []Client) []clientConfig {
+	gc.clientConfigReadsMu.Lock()
+	defer gc.clientConfigReadsMu.Unlock()
+	var configs []clientConfig
+	for _, c := range clients {
+		if read, ok := gc.clientConfigReads[c]; ok {
+			configs = append(configs, clientConfig{c, read.config})
+		}
+	}
+	return configs
+}
+
+// stopHingesOnUnread tells whether the recheck's decision at now could turn on a fresh read of the clients it
+// could not read, judging by their last reads (lastRead): no fresh read already stops the node regardless of the
+// others, and either one of those last reads schedules a fork the node lacks with its stop due, or a stop is due on
+// the fresh reads only because none of them shares the node's schedule while one of those last reads does.
+func stopHingesOnUnread(node *networkconfig.Beacon, now time.Time, read, lastRead []clientConfig) bool {
+	switch {
+	case lagStopsNode(node, now, read, true):
+		return false
+	case lagStopsNode(node, now, lastRead, true):
+		return true
+	default:
+		return !sharesSchedule(node, read) && sharesSchedule(node, lastRead) && lagStopsNode(node, now, read, false)
+	}
+}
+
+// lagStopsNode tells whether any of the configs lags the node's schedule in a way that stops the node at now
+// (forkScheduleLagStopsNode, given nodeBacked).
+func lagStopsNode(node *networkconfig.Beacon, now time.Time, configs []clientConfig, nodeBacked bool) bool {
+	return slices.ContainsFunc(configs, func(c clientConfig) bool {
+		lag := forkScheduleLag(node, c.cfg)
+		return lag != nil && forkScheduleLagStopsNode(node, now, lag, nodeBacked)
+	})
+}
+
+// forkScheduleRereads is how many times recheckForkSchedules re-reads the clients it could not read when its
+// decision could turn on them (stopHingesOnUnread); forkScheduleRereadPause is the wait before each re-read.
 const (
-	forkScheduleBackerRereads     = 3
-	forkScheduleBackerRereadDelay = 10 * time.Second
+	forkScheduleRereads     = 3
+	forkScheduleRereadPause = 10 * time.Second
 )
 
-// rereadBackers re-reads the missed clients backing the node's schedule, up to forkScheduleBackerRereads times,
-// forkScheduleRereadDelay apart, until one of the clients read shares the node's schedule or none is left unread. It
-// returns the clients read, the re-read ones added, and the backers still unread. It gives up when ctx is done.
-func (gc *GoClient) rereadBackers(ctx context.Context, node *networkconfig.Beacon, read, backers []clientConfig) ([]clientConfig, []clientConfig) {
-	for range forkScheduleBackerRereads {
+// rereadClients re-reads the unread clients up to forkScheduleRereads times, forkScheduleRereadDelay apart, until
+// none is left unread or the decision no longer turns on those that are (stopHingesOnUnread). It returns the clients
+// read, the re-read ones added, and those still unread. It gives up when ctx is done.
+func (gc *GoClient) rereadClients(ctx context.Context, node *networkconfig.Beacon, read []clientConfig, unread []Client) ([]clientConfig, []Client) {
+	for range forkScheduleRereads {
 		select {
 		case <-ctx.Done():
-			return read, backers
+			return read, unread
 		case <-time.After(gc.forkScheduleRereadDelay):
 		}
-		var unread []clientConfig
-		for _, b := range backers {
-			if cfg, ok := gc.recheckClientConfig(ctx, b.client); ok {
-				read = append(read, clientConfig{b.client, cfg})
+		var still []Client
+		for _, c := range unread {
+			if cfg, ok := gc.recheckClientConfig(ctx, c); ok {
+				read = append(read, clientConfig{c, cfg})
 			} else {
-				unread = append(unread, b)
+				still = append(still, c)
 			}
 		}
-		backers = unread
-		if len(backers) == 0 || sharesSchedule(node, read) {
+		unread = still
+		if len(unread) == 0 || !stopHingesOnUnread(node, time.Now(), read, gc.lastReadConfigs(unread)) {
 			break
 		}
 	}
-	return read, backers
+	return read, unread
 }
 
 // sharesSchedule tells whether any of the configs shares the node's schedule.
 func sharesSchedule(node *networkconfig.Beacon, configs []clientConfig) bool {
 	return slices.ContainsFunc(configs, func(c clientConfig) bool { return node.AssertSame(c.cfg) == nil })
-}
-
-// stopRestsOnBacking tells whether a stop is due at now for some freshly read config only if no client shares the
-// node's schedule, and none is due regardless.
-func stopRestsOnBacking(node *networkconfig.Beacon, now time.Time, read []clientConfig) bool {
-	due := false
-	for _, r := range read {
-		lag := forkScheduleLag(node, r.cfg)
-		if lag == nil {
-			continue
-		}
-		if forkScheduleLagStopsNode(node, now, lag, true) {
-			return false
-		}
-		due = due || forkScheduleLagStopsNode(node, now, lag, false)
-	}
-	return due
 }
 
 // forkScheduleLag returns the fork-schedule lag between the node's config and a client's, or nil if they don't
@@ -908,9 +915,9 @@ const forkScheduleLagStopEpochs = 2
 // opens; deciding with the current epoch instead would stop it up to a recheck interval into the margin, with
 // 6.4-minute epochs as little as 84 seconds before the pre-fork window. The lookahead is the bare interval, while the
 // next decision comes a little later, once that round has read its clients (each read bounded by the request
-// timeout, and up to forkScheduleBackerRereads re-reads of a missed backing client on top), so a stop can land that
-// much into the margin. A stop that only a missed backing client holds off comes a whole recheck later still, see
-// recheckForkSchedules.
+// timeout, and up to forkScheduleRereads re-reads of a client it could not read on top), so a stop can land that
+// much into the margin. A stop that only an unread backing client holds off comes a whole recheck later still, and
+// one for a fork that only an unread client schedules is left to the activation hook, see recheckForkSchedules.
 // It compares times, not epochs, so that before genesis a fork at a low epoch is still as far off as it really is
 // (a fork earlier than forkScheduleLagStopEpochs has its margin open before genesis).
 func forkScheduleLagStopDue(node *networkconfig.Beacon, now time.Time, epoch phase0.Epoch) bool {
@@ -952,14 +959,14 @@ func forkScheduleLagStopsNode(node *networkconfig.Beacon, now time.Time, lag *ne
 // When it lacks a fork the client schedules, the node is the stale side: it adopts the fork only on a
 // restart, as long as a client that schedules the fork reports in time. Crossing the fork on the old
 // schedule fails every duty, so this is an error, and the node stops before the fork comes within
-// forkScheduleLagStopEpochs.
+// forkScheduleLagStopEpochs (on the recheck, only on a fresh read of the client, see recheckForkSchedules).
 //
 // When the node schedules the fork and the client doesn't, or both schedule it differently, the node is the
-// stale side if no client still shares its schedule (nodeBacked is false; a client the recheck can't read counts
-// by its last successful read for one missed recheck, which can hold this stop off by one recheck while that client
-// is down, see recheckForkSchedules): the fork moved or was dropped after
-// the node started. Crossing the earlier of the two epochs on that schedule fails every duty, so
-// this is an error, and the node stops before that epoch comes within forkScheduleLagStopEpochs. Otherwise the
+// stale side if no client still shares its schedule (nodeBacked is false; a client the recheck can't read, even on
+// re-reads, counts by its last successful read for one missed recheck, which can hold this stop off by one recheck
+// while that client is down, see recheckForkSchedules): the fork moved or was dropped after the node started.
+// Crossing the earlier of the two epochs on that schedule fails every duty, so this is an error, and the node stops
+// before that epoch comes within forkScheduleLagStopEpochs. Otherwise the
 // client is the likely stale side. When it lacks the fork it needs upgrading before the fork: a warning, as the
 // node keeps serving from it until then; if only the config source reported the node's config at startup, the
 // warning says so, as the fork may then be one the network doesn't schedule. Two schedules that both name the

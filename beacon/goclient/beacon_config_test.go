@@ -709,11 +709,25 @@ func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
 		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+5min")
 		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
 
+		upgraded.activeChecks.Store(0)
 		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+10min")
 		stops := logs.FilterLevelExact(zapcore.FatalLevel)
 		require.Equal(t, 1, stops.Len())
 		require.Contains(t, stops.All()[0].Message, nodeStale)
 		require.Equal(t, "http://lagging:5052", stops.All()[0].ContextMap()["address"])
+		require.EqualValues(t, 1+forkScheduleRereads, upgraded.activeChecks.Load(), "re-read before the stop")
+	})
+
+	t.Run("grace used up, back on a re-read still sharing the node's schedule: no stop", func(t *testing.T) {
+		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+		upgraded.inactive.Store(true)
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+5min")
+		upgraded.inactive.Store(false)
+
+		upgraded.inactiveChecks.Store(1) // missed again at T+10min, back on the first re-read
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+10min")
+		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
+		require.Zero(t, gc.clientConfigReads[upgraded].missed, "the fresh read restarted the count")
 	})
 
 	t.Run("a read in between restarts the count", func(t *testing.T) {
@@ -789,7 +803,7 @@ func TestRecheckForkSchedules_RereadsAMissedBackingClient(t *testing.T) {
 
 		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
 		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
-		require.EqualValues(t, 1+forkScheduleBackerRereads, upgraded.activeChecks.Load())
+		require.EqualValues(t, 1+forkScheduleRereads, upgraded.activeChecks.Load())
 	})
 
 	t.Run("waits between re-reads, and gives up when the context is done", func(t *testing.T) {
@@ -827,24 +841,27 @@ func TestRecheckForkSchedules_RereadsAMissedBackingClient(t *testing.T) {
 	})
 }
 
-// A missed client is not reported, but if its last read schedules a fork the node started without and the stop for
-// that is due, the node still stops: missing the only upgraded client on the last recheck before the margin must not
-// push that stop a recheck interval into it. Not yet due, the missed client stays quiet.
-func TestRecheckForkSchedules_MissedClientSchedulesAForkTheNodeLacks(t *testing.T) {
+// A fork the node started without that only an unread client's last read schedules never stops the node by that
+// read: the recheck re-reads the client when the stop would be due, and goes by a fresh read — the fork still
+// scheduled stops the node, dropped meanwhile it does not. Still unread, the client stops nothing on the recheck: the
+// fork may have been dropped while it restarts, and a node restarted meanwhile would come up without the fork anyway;
+// the activation hook stops the node once the client is back with the fork still close. Not yet due, the unread
+// client is not re-read and stays quiet.
+func TestRecheckForkSchedules_UnreadClientSchedulesAForkTheNodeLacks(t *testing.T) {
 	const nodeLags = "a client schedules a fork the node started without"
-	setup := func(t *testing.T, epochsAhead phase0.Epoch) (*GoClient, *observer.ObservedLogs) {
+	setup := func(t *testing.T, epochsAhead phase0.Epoch) (gc *GoClient, upgraded, lagging *flakyClient, upgradedCfg *networkconfig.Beacon, logs *observer.ObservedLogs) {
 		core, logs := observer.New(zapcore.WarnLevel)
-		gc := &GoClient{log: zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic)), beaconConfigInit: make(chan struct{})}
+		gc = &GoClient{log: zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic)), beaconConfigInit: make(chan struct{})}
 
 		laggingSrv := mocks.NewServer(nil) // its spec leaves Gloas unscheduled, as the node's config does
 		t.Cleanup(laggingSrv.Close)
-		lagging := &flakyClient{Client: newHTTPService(t, laggingSrv.URL), address: "http://lagging:5052"}
+		lagging = &flakyClient{Client: newHTTPService(t, laggingSrv.URL), address: "http://lagging:5052"}
 		laggingCfg, err := gc.fetchBeaconConfig(t.Context(), lagging)
 		require.NoError(t, err)
 
 		upgradedSrv := newGloasBeaconNode(t, laggingCfg.EstimatedCurrentEpoch()+epochsAhead, 0)
-		upgraded := &flakyClient{Client: newHTTPService(t, upgradedSrv.URL), address: "http://upgraded:5052"}
-		upgradedCfg, err := gc.fetchBeaconConfig(t.Context(), upgraded)
+		upgraded = &flakyClient{Client: newHTTPService(t, upgradedSrv.URL), address: "http://upgraded:5052"}
+		upgradedCfg, err = gc.fetchBeaconConfig(t.Context(), upgraded)
 		require.NoError(t, err)
 
 		gc.clients = []Client{upgraded, lagging}
@@ -852,24 +869,49 @@ func TestRecheckForkSchedules_MissedClientSchedulesAForkTheNodeLacks(t *testing.
 		close(gc.beaconConfigInit)
 		gc.rememberClientConfig(upgraded, upgradedCfg) // read on the last recheck, before the stop was due
 		upgraded.inactive.Store(true)
-		return gc, logs
+		return gc, upgraded, lagging, upgradedCfg, logs
 	}
 
-	t.Run("due: stop", func(t *testing.T) {
-		gc, logs := setup(t, forkScheduleLagStopEpochs)
+	t.Run("due, back on a re-read with the fork: stop", func(t *testing.T) {
+		gc, upgraded, _, _, logs := setup(t, forkScheduleLagStopEpochs)
+		upgraded.inactive.Store(false)
+		upgraded.inactiveChecks.Store(1) // missed, back on the first re-read
 
 		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
 		stops := logs.FilterLevelExact(zapcore.FatalLevel)
 		require.Equal(t, 1, stops.Len())
 		require.Contains(t, stops.All()[0].Message, nodeLags)
 		require.Equal(t, "http://upgraded:5052", stops.All()[0].ContextMap()["address"])
+		require.EqualValues(t, 2, upgraded.activeChecks.Load())
 	})
 
-	t.Run("not yet due: quiet", func(t *testing.T) {
-		gc, logs := setup(t, 100)
+	t.Run("due, back on a re-read with the fork dropped: no stop", func(t *testing.T) {
+		gc, upgraded, lagging, _, logs := setup(t, forkScheduleLagStopEpochs)
+		upgraded.inactive.Store(false)
+		upgraded.inactiveChecks.Store(1)
+		upgraded.Client = lagging.Client // the fork was dropped; the upgraded client restarted on the corrected config
 
 		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
 		require.Zero(t, logs.Len())
+	})
+
+	t.Run("due, still down: no stop here, the activation hook stops once it is back", func(t *testing.T) {
+		gc, upgraded, _, upgradedCfg, logs := setup(t, forkScheduleLagStopEpochs)
+
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.Zero(t, logs.Len())
+		require.EqualValues(t, 1+forkScheduleRereads, upgraded.activeChecks.Load())
+
+		require.Panics(t, func() { _, _ = gc.applyBeaconConfig(t.Context(), upgraded, upgradedCfg) }, "back, the fork still close")
+		require.Equal(t, 1, logs.FilterMessageSnippet(nodeLags).FilterLevelExact(zapcore.FatalLevel).Len())
+	})
+
+	t.Run("not yet due: no re-read, quiet", func(t *testing.T) {
+		gc, upgraded, _, _, logs := setup(t, 100)
+
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.Zero(t, logs.Len())
+		require.EqualValues(t, 1, upgraded.activeChecks.Load())
 	})
 }
 
