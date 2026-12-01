@@ -481,6 +481,12 @@ func TestForkScheduleLagStopDue(t *testing.T) {
 		require.True(t, recheck.Before(marginStart), "phase %v: stopped at %v, inside the margin opening at %v", phase, recheck, marginStart)
 		require.False(t, recheck.Before(marginStart.Add(-forkScheduleRecheckInterval)), "phase %v: stopped at %v, more than a recheck interval before the margin opening at %v", phase, recheck, marginStart)
 	}
+
+	// Before genesis, as at the genesis epoch, rather than panic.
+	preGenesis := *beacon
+	preGenesis.GenesisTime = time.Now().Add(time.Hour)
+	require.True(t, forkScheduleLagStopDue(&preGenesis, time.Now(), forkScheduleLagStopEpochs))
+	require.False(t, forkScheduleLagStopDue(&preGenesis, time.Now(), forkScheduleLagStopEpochs+1))
 }
 
 // The periodic recheck reports through the same path as the activation hook, and stays quiet for a client
@@ -693,4 +699,38 @@ func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
 		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
 		require.Equal(t, 1, logs.FilterMessageSnippet(nodeStale).Len())
 	})
+}
+
+// A node may start before genesis (local testnets do): with a beacon node that already serves the genesis to come,
+// it takes its config and starts, rather than panic estimating the current epoch.
+func TestNew_BeforeGenesis(t *testing.T) {
+	srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
+		if r.URL.Path != genesisPath {
+			return resp, nil
+		}
+		var genesis struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(resp.Body, &genesis); err != nil {
+			return resp, err
+		}
+		genesis.Data["genesis_time"] = strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+		body, err := json.Marshal(genesis)
+		if err != nil {
+			return resp, err
+		}
+		resp.Body = body
+		return resp, nil
+	})
+	defer srv.Close()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	client, err := New(t.Context(), zap.New(core), Options{BeaconNodeAddr: srv.URL, CommonTimeout: 400 * time.Millisecond, LongTimeout: 2 * time.Second})
+	require.NoError(t, err)
+	require.True(t, client.getBeaconConfig().GenesisTime.After(time.Now()))
+	// The activation hook goes on past the check, to log the client's connection.
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("consensus client connected and retrieved beacon config").Len() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	client.recheckForkSchedules(t.Context())
 }

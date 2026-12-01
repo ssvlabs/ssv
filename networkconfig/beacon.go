@@ -111,6 +111,16 @@ func (b *Beacon) EstimatedEpochAtTime(t time.Time) phase0.Epoch {
 	return b.EstimatedEpochAtSlot(b.EstimatedSlotAtTime(t))
 }
 
+// EstimatedEpochAtTimeOrGenesis estimates epoch at the given time, or the genesis epoch (0) for a time before genesis,
+// where EstimatedEpochAtTime panics: a node may start before genesis (local testnets do), and until genesis no fork
+// past the genesis epoch is active.
+func (b *Beacon) EstimatedEpochAtTimeOrGenesis(t time.Time) phase0.Epoch {
+	if t.Before(b.GenesisTime) {
+		return 0
+	}
+	return b.EstimatedEpochAtTime(t)
+}
+
 // IsFirstSlotOfEpoch reports whether the slot is the first of its epoch
 func (b *Beacon) IsFirstSlotOfEpoch(slot phase0.Slot) bool {
 	return uint64(slot)%b.SlotsPerEpoch == 0
@@ -272,7 +282,7 @@ func (b *Beacon) AssertSame(other *Beacon) error {
 	if b.GenesisValidatorsRoot != other.GenesisValidatorsRoot {
 		return fmt.Errorf("different GenesisValidatorsRoot")
 	}
-	if err := assertSameForks(b.Forks, other.Forks, b.EstimatedCurrentEpoch()); err != nil {
+	if err := assertSameForks(b.Forks, other.Forks, b.EstimatedEpochAtTimeOrGenesis(time.Now())); err != nil {
 		return err
 	}
 

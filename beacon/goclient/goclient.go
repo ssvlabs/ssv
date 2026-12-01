@@ -480,7 +480,7 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 				return // tests may override Fatal's behavior, hence gotta return in addition to the Fatal call
 			}
 
-			dataVersion, _ := currentConfig.ForkAtEpoch(currentConfig.EstimatedCurrentEpoch())
+			dataVersion, _ := currentConfig.ForkAtEpoch(currentConfig.EstimatedEpochAtTimeOrGenesis(time.Now()))
 			logger.Info("consensus client connected and retrieved beacon config",
 				zap.String("client", string(parseNodeClient(nodeVersion))),
 				zap.String("version", nodeVersion),
@@ -790,7 +790,7 @@ const forkScheduleLagStopEpochs = 2
 // Deciding with the current epoch would stop it up to a recheck interval into that margin: with 6.4-minute epochs,
 // as little as 84 seconds before the pre-fork window.
 func forkScheduleLagStopDue(node *networkconfig.Beacon, now time.Time, epoch phase0.Epoch) bool {
-	nextRecheck := node.EstimatedEpochAtTime(now.Add(forkScheduleRecheckInterval))
+	nextRecheck := node.EstimatedEpochAtTimeOrGenesis(now.Add(forkScheduleRecheckInterval))
 	return nextRecheck+forkScheduleLagStopEpochs >= epoch
 }
 

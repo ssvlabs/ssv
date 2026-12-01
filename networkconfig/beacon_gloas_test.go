@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -128,6 +129,29 @@ func TestBeacon_AssertSame_Forks(t *testing.T) {
 		require.ErrorContains(t, err, "different Forks", name)
 		require.False(t, errors.As(err, &lag), "%s is not a lag", name)
 	}
+}
+
+// Before genesis, where the current epoch can't be estimated, configs compare as at the genesis epoch: a fork there
+// must match exactly, while one past it is still a lag, as no fork past genesis is active yet.
+func TestBeacon_AssertSame_BeforeGenesis(t *testing.T) {
+	genesis := time.Now().Add(time.Hour)
+	preGenesis := func(forks map[spec.DataVersion]phase0.Fork) *Beacon {
+		b := *TestNetwork.Beacon
+		b.GenesisTime = genesis
+		b.Forks = forks
+		return &b
+	}
+	gloasAt := func(epoch phase0.Epoch) *Beacon {
+		return preGenesis(map[spec.DataVersion]phase0.Fork{spec.DataVersionPhase0: {}, DataVersionGloas: {Epoch: epoch, CurrentVersion: phase0.Version{0x80}}})
+	}
+	omitted := preGenesis(map[spec.DataVersion]phase0.Fork{spec.DataVersionPhase0: {}})
+
+	require.Equal(t, phase0.Epoch(0), omitted.EstimatedEpochAtTimeOrGenesis(time.Now()))
+	require.NoError(t, gloasAt(5).AssertSame(gloasAt(5)))
+	var lag *ForkScheduleLagError
+	require.ErrorAs(t, gloasAt(5).AssertSame(omitted), &lag)
+	require.ErrorContains(t, gloasAt(0).AssertSame(omitted), "different Forks")
+	require.False(t, errors.As(gloasAt(0).AssertSame(omitted), &lag), "a fork at genesis is not a lag")
 }
 
 // A config extends another's fork schedule when it is that schedule plus forks, as a client's config becomes when the
