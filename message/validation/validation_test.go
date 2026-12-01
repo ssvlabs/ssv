@@ -3802,3 +3802,59 @@ func TestValidate_RecoversFromPanicUnderMessageLock(t *testing.T) {
 		t.Fatal("the next message with the same ID blocked on the per-message lock")
 	}
 }
+
+// A message received before genesis is validated without panicking: the checks that read the wall clock's slot or
+// epoch (the validator's attesting status, the proposer's first-slot RANDAO tolerance, the retirement of
+// validator registrations) count it as the genesis slot and epoch. Such a message for the genesis slot is early by
+// however long genesis is away.
+func TestValidate_BeforeGenesis(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	beacon := *networkconfig.TestNetwork.Beacon
+	beacon.GenesisTime = time.Now().Add(time.Hour)
+	ssvCfg := *networkconfig.TestNetwork.SSV
+	ssvCfg.Forks = networkconfig.SSVForks{Boole: phase0.Epoch(math.MaxUint64)}
+	netCfg := &networkconfig.Network{Beacon: &beacon, SSV: &ssvCfg}
+
+	ks := spectestingutils.Testing4SharesSet()
+	share := &ssvtypes.SSVShare{
+		Share:  *spectestingutils.TestingShare(ks, spectestingutils.TestingValidatorIndex),
+		Status: eth2apiv1.ValidatorStateActiveOngoing,
+	}
+	validatorStore := mocks.NewMockValidatorStore(ctrl)
+	validatorStore.EXPECT().Validator(gomock.Any()).Return(share, true).AnyTimes()
+	operators := mocks.NewMockOperators(ctrl)
+	operators.EXPECT().OperatorsExist(gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	signatureVerifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+	signatureVerifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	peerID, err := libp2ptest.RandPeerID()
+	require.NoError(t, err)
+	topic := commons.GetTopicFullName(commons.CommitteeTopicID(share.CommitteeID())[0])
+
+	for role, msgType := range map[spectypes.RunnerRole]spectypes.PartialSigMsgType{
+		spectypes.RoleValidatorRegistration: spectypes.ValidatorRegistrationPartialSig,
+		spectypes.RoleProposer:              spectypes.RandaoPartialSig,
+	} {
+		t.Run(message.RunnerRoleToString(role), func(t *testing.T) {
+			core, logs := observer.New(zapcore.ErrorLevel) // a validator of its own: panics are logged once a minute
+			validator := New(netCfg, validatorStore, operators, dutystore.New(), signatureVerifier, WithLogger(zap.New(core)))
+			messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+			messages.Type, messages.Slot = msgType, 0
+			data, err := messages.Encode()
+			require.NoError(t, err)
+			signed := spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], &spectypes.SSVMessage{
+				MsgType: spectypes.SSVPartialSignatureMsgType,
+				MsgID:   ssvtestingutils.NewMsgID(netCfg.DomainType, share.ValidatorPubKey[:], role),
+				Data:    data,
+			})
+			encoded, err := signed.Encode()
+			require.NoError(t, err)
+
+			validator.Validate(t.Context(), peerID, &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}})
+			require.Zero(t, logs.FilterMessageSnippet("recovered from panic").Len())
+			_, err = validator.(*messageValidator).handleSignedSSVMessage(t.Context(), signed, topic, peerID, time.Now())
+			require.ErrorIs(t, err, ErrEarlySlotMessage)
+		})
+	}
+}

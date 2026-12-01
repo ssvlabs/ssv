@@ -415,7 +415,7 @@ func (mv *messageValidator) getCommitteeAndValidatorIndices(msgID spectypes.Mess
 	}
 
 	// Rule: If validator is not active
-	if !share.IsAttesting(mv.netCfg.EstimatedCurrentEpoch()) {
+	if !share.IsAttesting(mv.netCfg.EstimatedEpochAtTimeOrGenesis(time.Now())) {
 		e := ErrValidatorNotAttesting
 		e.got = share.Status.String()
 		return CommitteeInfo{}, e

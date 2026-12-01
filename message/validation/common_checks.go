@@ -215,7 +215,9 @@ func (mv *messageValidator) validateBeaconDuty(
 		// while duties are still being fetched from the Beacon node.
 		//
 		// Note: we allow current slot to be lower because of the early-message margin (ErrEarlySlotMessage).
-		if randaoMsg && mv.netCfg.IsFirstSlotOfEpoch(slot) && mv.netCfg.EstimatedCurrentSlot() <= slot {
+		// Before genesis, where EstimatedCurrentSlot panics, the current slot counts as the genesis slot.
+		beforeGenesis := time.Now().Before(mv.netCfg.GenesisTime)
+		if randaoMsg && mv.netCfg.IsFirstSlotOfEpoch(slot) && (beforeGenesis || mv.netCfg.EstimatedCurrentSlot() <= slot) {
 			if !mv.dutyStore.Proposer.IsEpochSet(epoch) {
 				return nil
 			}
