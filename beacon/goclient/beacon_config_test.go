@@ -462,9 +462,10 @@ func TestNew_WaitsForTheOthersOnceAllAreDialed(t *testing.T) {
 	require.EqualValues(t, gloasEpoch, epoch)
 }
 
-// Whatever the phase of the recheck cadence, the node stops at the last recheck before the fork comes within
-// forkScheduleLagStopEpochs: before that margin opens, so the restarted node has a whole epoch ahead of the
-// pre-fork window, and no more than a recheck interval earlier.
+// Whatever the phase of the recheck cadence, the node stops at the last recheck that starts before the fork comes
+// within forkScheduleLagStopEpochs: before that margin opens, so the restarted node has a whole epoch ahead of the
+// pre-fork window (less the time that round takes to read its clients before it decides), and no more than a
+// recheck interval earlier. Before genesis the margin is as far off as it really is, however low the fork's epoch.
 func TestForkScheduleLagStopDue(t *testing.T) {
 	beacon := networkconfig.TestNetwork.Beacon
 	const fork = phase0.Epoch(1000)
@@ -482,11 +483,22 @@ func TestForkScheduleLagStopDue(t *testing.T) {
 		require.False(t, recheck.Before(marginStart.Add(-forkScheduleRecheckInterval)), "phase %v: stopped at %v, more than a recheck interval before the margin opening at %v", phase, recheck, marginStart)
 	}
 
-	// Before genesis, as at the genesis epoch, rather than panic.
+	require.False(t, forkScheduleLagStopDue(beacon, beacon.EpochStartTime(fork), networkconfig.FarFutureEpoch), "a fork never scheduled is never close")
+	require.True(t, forkScheduleLagStopDue(beacon, beacon.EpochStartTime(fork), 0), "nor does a fork long past overflow")
+
+	// Before genesis, by how far off the margin really is rather than as at the genesis epoch, and without panicking.
 	preGenesis := *beacon
 	preGenesis.GenesisTime = time.Now().Add(time.Hour)
-	require.True(t, forkScheduleLagStopDue(&preGenesis, time.Now(), forkScheduleLagStopEpochs))
-	require.False(t, forkScheduleLagStopDue(&preGenesis, time.Now(), forkScheduleLagStopEpochs+1))
+	epochDuration := preGenesis.EpochDuration()
+	for _, fork := range []phase0.Epoch{0, 1, forkScheduleLagStopEpochs, forkScheduleLagStopEpochs + 1} {
+		require.False(t, forkScheduleLagStopDue(&preGenesis, time.Now(), fork), "fork at epoch %d, an hour before genesis", fork)
+	}
+	marginStart = preGenesis.GenesisTime // a fork at forkScheduleLagStopEpochs has its margin open at genesis
+	require.True(t, forkScheduleLagStopDue(&preGenesis, marginStart.Add(-forkScheduleRecheckInterval), forkScheduleLagStopEpochs))
+	require.False(t, forkScheduleLagStopDue(&preGenesis, marginStart.Add(-forkScheduleRecheckInterval-time.Nanosecond), forkScheduleLagStopEpochs))
+	marginStart = preGenesis.GenesisTime.Add(-epochDuration) // and one at the epoch before, an epoch before genesis
+	require.True(t, forkScheduleLagStopDue(&preGenesis, marginStart.Add(-forkScheduleRecheckInterval), forkScheduleLagStopEpochs-1))
+	require.False(t, forkScheduleLagStopDue(&preGenesis, marginStart.Add(-forkScheduleRecheckInterval-time.Nanosecond), forkScheduleLagStopEpochs-1))
 }
 
 // The periodic recheck reports through the same path as the activation hook, and stays quiet for a client

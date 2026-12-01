@@ -785,13 +785,28 @@ func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beac
 const forkScheduleLagStopEpochs = 2
 
 // forkScheduleLagStopDue tells whether the node, its schedule the stale side about a fork at the epoch, has to stop
-// at now. The node might not look again before the next recheck, so it decides with that recheck's epoch and stops
-// at the last recheck before the fork comes within forkScheduleLagStopEpochs, whatever the recheck interval.
-// Deciding with the current epoch would stop it up to a recheck interval into that margin: with 6.4-minute epochs,
-// as little as 84 seconds before the pre-fork window.
+// at now: whether the next recheck, a recheck interval from now, falls inside the margin of forkScheduleLagStopEpochs
+// ahead of the fork. The node might not look again before then, so it stops at the last recheck before that margin
+// opens; deciding with the current epoch instead would stop it up to a recheck interval into the margin, with
+// 6.4-minute epochs as little as 84 seconds before the pre-fork window. The lookahead is the bare interval, while the
+// next decision comes a little later, once that round has read its clients (each read bounded by the request
+// timeout), so a stop can land that much into the margin.
+// It compares times, not epochs, so that before genesis a fork at a low epoch is still as far off as it really is
+// (a fork earlier than forkScheduleLagStopEpochs has its margin open before genesis).
 func forkScheduleLagStopDue(node *networkconfig.Beacon, now time.Time, epoch phase0.Epoch) bool {
-	nextRecheck := node.EstimatedEpochAtTimeOrGenesis(now.Add(forkScheduleRecheckInterval))
-	return nextRecheck+forkScheduleLagStopEpochs >= epoch
+	epochDuration := node.EpochDuration()
+	var marginStart time.Time
+	if epoch >= forkScheduleLagStopEpochs {
+		sinceGenesis := uint64(epoch - forkScheduleLagStopEpochs)
+		maxSinceGenesis := uint64(math.MaxInt64 / epochDuration) // #nosec G115 -- a positive quotient
+		if sinceGenesis > maxSinceGenesis {
+			return false // over ~292 years off (FarFutureEpoch among them): nowhere near
+		}
+		marginStart = node.GenesisTime.Add(time.Duration(sinceGenesis) * epochDuration) // #nosec G115 -- bounded above
+	} else {
+		marginStart = node.GenesisTime.Add(-time.Duration(forkScheduleLagStopEpochs-epoch) * epochDuration) // #nosec G115 -- below forkScheduleLagStopEpochs
+	}
+	return !now.Add(forkScheduleRecheckInterval).Before(marginStart)
 }
 
 // reportForkScheduleLag says which side of a fork-schedule disagreement has to move. Ours is the node's
