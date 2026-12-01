@@ -363,6 +363,28 @@ func TestChooseBeaconConfig_GasLimitSchedule(t *testing.T) {
 		}
 	})
 
+	t.Run("a schedule that extends another wins after the added entry took effect", func(t *testing.T) {
+		stale := []networkconfig.GasLimitScheduleEntry{{Epoch: now - 20, GasLimit: 36_000_000}}
+		upgraded := []networkconfig.GasLimitScheduleEntry{{Epoch: now - 20, GasLimit: 36_000_000}, {Epoch: now - 10, GasLimit: 60_000_000}}
+		for _, reportOrder := range [][]int{{0, 1}, {1, 0}} {
+			gc, logs := chooseInOrder(t, []*networkconfig.Beacon{withSchedule(stale...), withSchedule(upgraded...)}, reportOrder...)
+			require.Equal(t, upgraded, gc.getBeaconConfig().GasLimitSchedule, "report order %v", reportOrder)
+			require.Equal(t, "http://bn1:5052", gc.gasLimitScheduleSource)
+			require.Zero(t, logs.FilterMessageSnippet("conflicting GAS_LIMIT_SCHEDULEs").Len(), "not a conflict: one client lags")
+		}
+	})
+
+	t.Run("a schedule that extends another with an entry the next one repeats wins", func(t *testing.T) {
+		shorter := []networkconfig.GasLimitScheduleEntry{{Epoch: now - 20, GasLimit: 36_000_000}, {Epoch: now + 20, GasLimit: 60_000_000}}
+		longer := []networkconfig.GasLimitScheduleEntry{
+			{Epoch: now - 20, GasLimit: 36_000_000}, {Epoch: now + 10, GasLimit: 60_000_000}, {Epoch: now + 20, GasLimit: 60_000_000},
+		}
+		gc, logs := choose(t, withSchedule(shorter...), withSchedule(longer...))
+		require.Equal(t, longer, gc.getBeaconConfig().GasLimitSchedule)
+		require.Equal(t, "http://bn1:5052", gc.gasLimitScheduleSource)
+		require.Zero(t, logs.FilterMessageSnippet("conflicting GAS_LIMIT_SCHEDULEs").Len(), "not a conflict: one client lags")
+	})
+
 	t.Run("conflicting schedules: the first in the configured client order wins, whichever reports first", func(t *testing.T) {
 		configured := []*networkconfig.Beacon{withSchedule(), withSchedule(scheduleA...), withSchedule(scheduleB...)}
 		for _, reportOrder := range [][]int{{0, 2, 1}, {0, 1, 2}, {2, 1, 0}} {

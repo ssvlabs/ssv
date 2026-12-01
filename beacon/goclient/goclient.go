@@ -643,7 +643,7 @@ func (gc *GoClient) fixBeaconConfig() {
 // chosen config (AssertSame), so the choice doesn't depend on which client reports first: the schedule is the default
 // target gas limit of proposer preferences, which a cluster's operators threshold-sign. A client gains the schedule,
 // or an entry of it, by being upgraded, mirroring the fork rule, so a schedule beats none, and of two schedules the
-// one that extends the other (networkconfig.EffectiveGasLimitSchedule.Extends, at the current epoch) wins. Of
+// one that extends the other (networkconfig.Beacon.ExtendsGasLimitSchedule, on the whole schedules) wins. Of
 // schedules neither of which extends the other, the first by configured client order (gc.clients) wins, and each
 // such conflict is logged as an error (and recorded, so the client's activation hook doesn't log it again). It
 // returns the config, a copy of the chosen one if the schedule came from elsewhere (candidates' configs are never
@@ -674,7 +674,7 @@ func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candida
 	// The first schedule no other one extends. Extends is a strict partial order, so there is one.
 	best := eligible[0]
 	for _, candidate := range eligible {
-		if !slices.ContainsFunc(eligible, func(other scheduled) bool { return other.effective.Extends(candidate.effective) }) {
+		if !slices.ContainsFunc(eligible, func(other scheduled) bool { return other.config.ExtendsGasLimitSchedule(candidate.config) }) {
 			best = candidate
 			break
 		}
@@ -684,7 +684,7 @@ func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candida
 		// A client whose schedule the chosen one extends lags; its activation hook flags it
 		// (logGasLimitScheduleMismatch), as it does a client without a schedule.
 		if candidate.client == best.client || candidate.effective.Equal(best.effective) ||
-			best.effective.Extends(candidate.effective) {
+			best.config.ExtendsGasLimitSchedule(candidate.config) {
 			continue
 		}
 		if !gc.recordGasLimitScheduleMismatch(candidate.client, best.effective, candidate.effective) {

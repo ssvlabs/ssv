@@ -93,16 +93,18 @@ func (s EffectiveGasLimitSchedule) Equal(other EffectiveGasLimitSchedule) bool {
 	return s.Current == other.Current && slices.Equal(s.Upcoming, other.Upcoming)
 }
 
-// Extends reports whether s is other plus upcoming entries: the same current gas limit, each of other's upcoming
-// entries, and at least one more (both normalized). Analogous to Beacon.ExtendsForkSchedule: a client gains an entry
-// by being upgraded, so such an s is usually the more up-to-date schedule.
-func (s EffectiveGasLimitSchedule) Extends(other EffectiveGasLimitSchedule) bool {
-	s, other = s.normalized(), other.normalized()
-	if s.Current != other.Current || len(s.Upcoming) <= len(other.Upcoming) {
+// ExtendsGasLimitSchedule reports whether b's GasLimitSchedule is other's plus entries: each of other's entries, and
+// at least one more. Analogous to ExtendsForkSchedule: a client gains an entry by being upgraded, so such a b is
+// usually the more up-to-date schedule. It compares the whole schedules as served, not their effective views
+// (EffectiveGasLimitSchedule): once an added entry has taken effect, the effective views differ in the current value,
+// and an entry that repeats the value before it, which normalization drops, still makes one list contain another.
+// Entries are unique by epoch (NewGasLimitSchedule), so this is a strict partial order.
+func (b *Beacon) ExtendsGasLimitSchedule(other *Beacon) bool {
+	if len(b.GasLimitSchedule) <= len(other.GasLimitSchedule) {
 		return false
 	}
-	for _, entry := range other.Upcoming {
-		if !slices.Contains(s.Upcoming, entry) {
+	for _, entry := range other.GasLimitSchedule {
+		if !slices.Contains(b.GasLimitSchedule, entry) {
 			return false
 		}
 	}

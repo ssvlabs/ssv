@@ -123,21 +123,24 @@ func TestEffectiveGasLimitSchedule_EqualNormalizes(t *testing.T) {
 	require.Equal(t, "current: 60, from epoch 110: 100", b.EffectiveGasLimitSchedule(102).String())
 }
 
-func TestEffectiveGasLimitSchedule_Extends(t *testing.T) {
-	e1 := GasLimitScheduleEntry{Epoch: 110, GasLimit: 100}
-	e2 := GasLimitScheduleEntry{Epoch: 120, GasLimit: 200}
-	base := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1}}
-	more := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1, e2}}
+func TestBeacon_ExtendsGasLimitSchedule(t *testing.T) {
+	schedule := func(entries ...GasLimitScheduleEntry) *Beacon { return &Beacon{GasLimitSchedule: entries} }
+	e0 := GasLimitScheduleEntry{Epoch: 100, GasLimit: 36}
+	e1 := GasLimitScheduleEntry{Epoch: 110, GasLimit: 60}
+	e2 := GasLimitScheduleEntry{Epoch: 120, GasLimit: 60}
+	base, more := schedule(e0, e1), schedule(e0, e1, e2)
 
-	require.True(t, more.Extends(base))
-	require.True(t, base.Extends(EffectiveGasLimitSchedule{Current: 60}))
+	require.True(t, more.ExtendsGasLimitSchedule(base))
+	require.True(t, base.ExtendsGasLimitSchedule(schedule()))
+	require.True(t, schedule(e0, e1).ExtendsGasLimitSchedule(schedule(e0)), "whether or not the added entry took effect yet")
+	require.True(t, more.ExtendsGasLimitSchedule(schedule(e0, e2)),
+		"an added entry that the next one repeats: containment is on the schedules as served, not normalized")
 	for name, extends := range map[string]bool{
-		"less":                    base.Extends(more),
-		"the same":                base.Extends(base),
-		"another current value":   EffectiveGasLimitSchedule{Current: 70, Upcoming: []GasLimitScheduleEntry{e1, e2}}.Extends(base),
-		"an entry moved":          EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 111, GasLimit: 100}, e2}}.Extends(base),
-		"only a repeated value":   EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1, {Epoch: 130, GasLimit: 100}}}.Extends(base),
-		"a current value vs none": EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1}}.Extends(EffectiveGasLimitSchedule{Upcoming: []GasLimitScheduleEntry{e1}}),
+		"less":            base.ExtendsGasLimitSchedule(more),
+		"the same":        base.ExtendsGasLimitSchedule(base),
+		"none vs none":    schedule().ExtendsGasLimitSchedule(schedule()),
+		"an entry moved":  schedule(e0, GasLimitScheduleEntry{Epoch: 111, GasLimit: 60}, e2).ExtendsGasLimitSchedule(base),
+		"a value changed": schedule(GasLimitScheduleEntry{Epoch: 100, GasLimit: 40}, e1, e2).ExtendsGasLimitSchedule(base),
 	} {
 		require.False(t, extends, name)
 	}
