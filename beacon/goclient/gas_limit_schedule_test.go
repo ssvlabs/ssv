@@ -2,6 +2,7 @@ package goclient
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -183,5 +184,99 @@ func TestGasLimitScheduleMismatch(t *testing.T) {
 		gc.checkForkSchedule("http://upgraded:5052", withSchedule(scheduled), true)
 		require.Equal(t, 1, logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").Len())
 		require.Zero(t, logs.FilterMessageSnippet("no longer matches the node's").Len(), "not a config mismatch")
+	})
+}
+
+// At startup the gas-limit schedule doesn't depend on which client reports first: among the clients that share the
+// chosen config, a schedule beats none (a client gains it by being upgraded), and of two different schedules the one
+// taken is kept, with an error naming both clients.
+func TestChooseBeaconConfig_GasLimitSchedule(t *testing.T) {
+	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Beacon {
+		b := *networkconfig.TestNetwork.Beacon
+		b.GasLimitSchedule = entries
+		return &b
+	}
+	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
+	scheduleA := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 200_000_000}}
+	scheduleB := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 300_000_000}}
+
+	choose := func(t *testing.T, reported ...*networkconfig.Beacon) (*GoClient, *observer.ObservedLogs) {
+		t.Helper()
+		gc, logs := newChoiceTestClient(len(reported))
+		for i, cfg := range reported {
+			require.True(t, gc.offerBeaconConfig(clientAt(fmt.Sprintf("http://bn%d:5052", i)), cfg))
+		}
+		require.NoError(t, gc.chooseBeaconConfig(t.Context(), time.Minute, time.Minute))
+		return gc, logs
+	}
+
+	t.Run("the client without a schedule reports first", func(t *testing.T) {
+		none, scheduled := withSchedule(), withSchedule(scheduleA...)
+		gc, logs := choose(t, none, scheduled)
+
+		got := gc.getBeaconConfig()
+		require.Equal(t, scheduleA, got.GasLimitSchedule, "the schedule is taken from the other client")
+		require.NotSame(t, none, got, "a copy: the reported config is shared with its client's activation hook")
+		require.Nil(t, none.GasLimitSchedule, "the reported config is left as it was")
+		require.NoError(t, got.AssertSame(none), "otherwise the chosen config")
+		require.Equal(t, "http://bn0:5052", gc.beaconConfigSource)
+		require.Equal(t, "http://bn1:5052", gc.gasLimitScheduleSource)
+		require.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+
+		// The client without the schedule is the one flagged when checked against the node's config.
+		_, err := gc.applyBeaconConfig(t.Context(), clientAt("http://bn0:5052"), none)
+		require.NoError(t, err)
+		require.Equal(t, 1, logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").Len())
+	})
+
+	t.Run("the client with a schedule reports first", func(t *testing.T) {
+		scheduled := withSchedule(scheduleA...)
+		gc, logs := choose(t, scheduled, withSchedule())
+
+		require.Same(t, scheduled, gc.getBeaconConfig())
+		require.Equal(t, "http://bn0:5052", gc.gasLimitScheduleSource)
+		require.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+	})
+
+	t.Run("a client on another config doesn't lend its schedule", func(t *testing.T) {
+		other := withSchedule(scheduleA...)
+		other.Name = "devnet"
+		gc, _ := choose(t, withSchedule(), other)
+
+		require.Nil(t, gc.getBeaconConfig().GasLimitSchedule)
+		require.Equal(t, "http://bn0:5052", gc.gasLimitScheduleSource)
+	})
+
+	t.Run("two different schedules: the chosen client's is kept, with an error naming both", func(t *testing.T) {
+		for _, tc := range []struct {
+			reported []*networkconfig.Beacon
+			want     []networkconfig.GasLimitScheduleEntry
+			source   string
+			other    string
+		}{
+			{reported: []*networkconfig.Beacon{withSchedule(scheduleA...), withSchedule(scheduleB...)}, want: scheduleA, source: "http://bn0:5052", other: "http://bn1:5052"},
+			{reported: []*networkconfig.Beacon{withSchedule(), withSchedule(scheduleB...), withSchedule(scheduleA...)}, want: scheduleB, source: "http://bn1:5052", other: "http://bn2:5052"},
+		} {
+			gc, logs := choose(t, tc.reported...)
+
+			require.Equal(t, tc.want, gc.getBeaconConfig().GasLimitSchedule)
+			require.Equal(t, tc.source, gc.gasLimitScheduleSource)
+			alarms := logs.FilterMessageSnippet("serve different GAS_LIMIT_SCHEDULEs")
+			require.Equal(t, 1, alarms.Len())
+			require.Equal(t, zapcore.ErrorLevel, alarms.All()[0].Level)
+			fields := alarms.All()[0].ContextMap()
+			require.Equal(t, tc.source, fields["gas_limit_schedule_source"])
+			require.Equal(t, tc.other, fields["address"])
+		}
+	})
+
+	t.Run("schedules differing only in a superseded entry don't conflict", func(t *testing.T) {
+		current := networkconfig.GasLimitScheduleEntry{Epoch: now - 5, GasLimit: 60_000_000}
+		gc, logs := choose(t,
+			withSchedule(networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 50_000_000}, current),
+			withSchedule(current),
+		)
+		require.Len(t, gc.getBeaconConfig().GasLimitSchedule, 2)
+		require.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
 	})
 }

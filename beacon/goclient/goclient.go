@@ -124,6 +124,10 @@ type GoClient struct {
 	// beaconConfigMu, so a reader that has seen a non-nil beaconConfig reads them without the lock.
 	beaconConfigSource      string
 	beaconConfigSourceAlone bool
+	// gasLimitScheduleSource is the address of the client beaconConfig's GAS_LIMIT_SCHEDULE was taken from:
+	// beaconConfigSource, unless that client served none and another one with the same config did (see
+	// chooseGasLimitSchedule). Written once, like beaconConfigSource.
+	gasLimitScheduleSource string
 	// beaconConfigCandidates are the configs the clients reported at startup, one per client in the order they first
 	// reported, for chooseBeaconConfig to choose from; nil once it has. Guarded by beaconConfigMu.
 	beaconConfigCandidates []beaconConfigCandidate
@@ -578,6 +582,7 @@ func (gc *GoClient) fixBeaconConfig() {
 			chosen = candidate
 		}
 	}
+	nodeConfig, scheduleSource := gc.chooseGasLimitSchedule(chosen, candidates)
 	// How each client's report compares with the chosen config.
 	sharing, reports := 0, make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -595,15 +600,18 @@ func (gc *GoClient) fixBeaconConfig() {
 		reports = append(reports, candidate.client.Address()+": "+report)
 	}
 	source := chosen.client.Address()
-	gc.beaconConfig = chosen.config
+	gc.beaconConfig = nodeConfig
 	gc.beaconConfigSource = source
+	gc.gasLimitScheduleSource = scheduleSource.Address()
 	gc.beaconConfigSourceAlone = sharing == 1
 	gc.beaconConfigCandidates = nil
 	close(gc.beaconConfigInit)
 
 	gc.log.Info("beacon config has been initialized",
-		zap.Stringer("beacon_config", chosen.config),
+		zap.Stringer("beacon_config", nodeConfig),
 		fields.Address(source),
+		zap.Any("gas_limit_schedule", nodeConfig.GasLimitSchedule),
+		zap.String("gas_limit_schedule_source", gc.gasLimitScheduleSource),
 		zap.Int("clients_reported", len(candidates)),
 		zap.Int("clients", len(gc.clients)),
 	)
@@ -614,6 +622,45 @@ func (gc *GoClient) fixBeaconConfig() {
 			zap.Strings("reports", reports),
 		)
 	}
+}
+
+// chooseGasLimitSchedule picks the node's GAS_LIMIT_SCHEDULE (EIP-8261) among the startup candidates that share the
+// chosen config (AssertSame), so the choice doesn't depend on which client reports first: the schedule is the default
+// target gas limit of proposer preferences, which a cluster's operators threshold-sign. A client gains the schedule
+// by being upgraded, mirroring the fork rule, so when the chosen config has none and another candidate serves one,
+// the node takes it (from the earliest such report). It returns that config, a copy of the chosen one if the schedule
+// came from elsewhere (candidates' configs are never modified: their clients' activation hooks still hold them), and
+// the client the schedule came from. Of two non-empty schedules that differ in what can still change a signed value
+// (networkconfig.EffectiveGasLimitSchedule), the one taken is kept and the difference logged as an error.
+func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candidates []beaconConfigCandidate) (*networkconfig.Beacon, Client) {
+	config, source := chosen.config, chosen.client
+	epoch := config.EstimatedCurrentEpoch()
+	for _, candidate := range candidates {
+		if candidate.client == chosen.client || len(candidate.config.GasLimitSchedule) == 0 ||
+			chosen.config.AssertSame(candidate.config) != nil {
+			continue
+		}
+		if len(config.GasLimitSchedule) == 0 {
+			adopted := *config
+			adopted.GasLimitSchedule = slices.Clone(candidate.config.GasLimitSchedule)
+			config, source = &adopted, candidate.client
+			continue
+		}
+		ours, theirs := config.EffectiveGasLimitSchedule(epoch), candidate.config.EffectiveGasLimitSchedule(epoch)
+		if ours.Equal(theirs) {
+			continue
+		}
+		gc.log.Error("beacon config: clients that reported at startup serve different GAS_LIMIT_SCHEDULEs; the node "+
+			"keeps the schedule of gas_limit_schedule_source for the default gas limit of proposer preferences, so if "+
+			"the other client is right, fix that client and restart the node, or the cluster's operators may sign "+
+			"different preferences",
+			zap.String("gas_limit_schedule_source", source.Address()),
+			zap.Stringer("node_gas_limit_schedule", ours),
+			fields.Address(candidate.client.Address()),
+			zap.Stringer("client_gas_limit_schedule", theirs),
+		)
+	}
+	return config, source
 }
 
 // offerBeaconConfig records a client's config as a candidate, replacing the client's earlier one, and reports
@@ -739,7 +786,7 @@ func (gc *GoClient) logGasLimitScheduleMismatch(clientAddr string, node, cfg *ne
 		"the node's schedule for their default gas limit, so if the client is right, upgrade or fix the node's config "+
 		"source and restart the node, or the cluster's operators may sign different preferences",
 		zap.Any("node_gas_limit_schedule", node.GasLimitSchedule),
-		zap.String("node_config_source", gc.beaconConfigSource),
+		zap.String("gas_limit_schedule_source", gc.gasLimitScheduleSource),
 		zap.Any("client_gas_limit_schedule", cfg.GasLimitSchedule),
 		fields.Address(clientAddr),
 	)
