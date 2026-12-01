@@ -3,7 +3,10 @@ package goclient
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	client "github.com/attestantio/go-eth2-client"
@@ -14,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability/log/fields"
 )
 
 const (
@@ -159,6 +163,16 @@ func (gc *GoClient) fetchBeaconConfig(ctx context.Context, provider client.Servi
 		return nil, fmt.Errorf("fetch genesis: %w", err)
 	}
 
+	// A malformed schedule must not stop the node: it is only the default for proposer preferences, which then
+	// fall back to DefaultGasLimit. The schedule-difference check (logGasLimitScheduleMismatch) still flags a
+	// client whose schedule parses differently from the node's.
+	gasLimitSchedule, err := parseGasLimitSchedule(specResponse)
+	if err != nil {
+		gc.log.Warn("beacon node serves a malformed GAS_LIMIT_SCHEDULE, ignoring it: proposer preferences default to the built-in gas limit",
+			fields.Address(provider.Address()), zap.Error(err))
+		gasLimitSchedule = nil
+	}
+
 	beaconConfig := &networkconfig.Beacon{
 		Name:                                 networkName,
 		SlotDuration:                         slotDuration,
@@ -172,9 +186,85 @@ func (gc *GoClient) fetchBeaconConfig(ctx context.Context, provider client.Servi
 		GenesisTime:                          gen.GenesisTime,
 		GenesisValidatorsRoot:                gen.GenesisValidatorsRoot,
 		Forks:                                forkData,
+		GasLimitSchedule:                     gasLimitSchedule,
 	}
 
 	return beaconConfig, nil
+}
+
+// gasLimitScheduleKey is the EIP-8261 beacon config key: a list of {EPOCH, GAS_LIMIT} objects, possibly empty or
+// absent.
+const gasLimitScheduleKey = "GAS_LIMIT_SCHEDULE"
+
+// parseGasLimitSchedule reads GAS_LIMIT_SCHEDULE from a go-eth2-client spec map, where a JSON list of objects
+// arrives as []any of map[string]any, and each decimal-string value already converted to uint64 (go-eth2-client
+// http/spec.go parseSpecArray/parseSpecString); numeric JSON values arrive as float64 and unconverted strings are
+// accepted too. An absent, null or empty value is no schedule (nil, no error).
+func parseGasLimitSchedule(specResponse map[string]any) ([]networkconfig.GasLimitScheduleEntry, error) {
+	raw, ok := specResponse[gasLimitScheduleKey]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s of type %T is not a list", gasLimitScheduleKey, raw)
+	}
+	entries := make([]networkconfig.GasLimitScheduleEntry, 0, len(list))
+	for i, item := range list {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("entry %d of type %T is not an object", i, item)
+		}
+		epoch, err := specUint64Field(obj, "EPOCH")
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i, err)
+		}
+		gasLimit, err := specUint64Field(obj, "GAS_LIMIT")
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i, err)
+		}
+		entries = append(entries, networkconfig.GasLimitScheduleEntry{Epoch: phase0.Epoch(epoch), GasLimit: gasLimit})
+	}
+	return networkconfig.NewGasLimitSchedule(entries)
+}
+
+// maxExactFloat64Int is 2^53: integers above it don't all round-trip through a float64.
+const maxExactFloat64Int = 1 << 53
+
+// specUint64Field reads an unsigned integer field of a spec object, matching its key case-insensitively.
+func specUint64Field(obj map[string]any, key string) (uint64, error) {
+	var (
+		raw   any
+		found bool
+	)
+	for k, v := range obj {
+		if strings.EqualFold(k, key) {
+			if found {
+				return 0, fmt.Errorf("%s given more than once", key)
+			}
+			raw, found = v, true
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("missing %s", key)
+	}
+	switch v := raw.(type) {
+	case uint64:
+		return v, nil
+	case float64:
+		if v < 0 || v > maxExactFloat64Int || v != math.Trunc(v) {
+			return 0, fmt.Errorf("%s %v is not an exact unsigned integer", key, v)
+		}
+		return uint64(v), nil
+	case string:
+		parsed, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%s %q is not a decimal unsigned integer", key, v)
+		}
+		return parsed, nil
+	default:
+		return 0, fmt.Errorf("%s of type %T is not an unsigned integer", key, raw)
+	}
 }
 
 func (gc *GoClient) getForkData(specResponse map[string]any) (map[spec.DataVersion]phase0.Fork, error) {

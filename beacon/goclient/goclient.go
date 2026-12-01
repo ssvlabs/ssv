@@ -652,6 +652,8 @@ func (gc *GoClient) applyBeaconConfig(ctx context.Context, client Client, beacon
 	gc.beaconConfigMu.RLock()
 	defer gc.beaconConfigMu.RUnlock()
 
+	gc.logGasLimitScheduleMismatch(client.Address(), gc.beaconConfig, beaconConfig)
+
 	if err := gc.beaconConfig.AssertSame(beaconConfig); err != nil {
 		var lag *networkconfig.ForkScheduleLagError
 		if errors.As(err, &lag) {
@@ -711,6 +713,7 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 // client still shares the node's schedule.
 func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beacon, nodeBacked bool) {
 	node := gc.getBeaconConfig()
+	gc.logGasLimitScheduleMismatch(clientAddr, node, cfg)
 	err := node.AssertSame(cfg)
 	if err == nil {
 		return
@@ -721,6 +724,25 @@ func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beac
 		return
 	}
 	gc.log.Error("beacon config: a client's config no longer matches the node's", fields.Address(clientAddr), zap.Error(err))
+}
+
+// logGasLimitScheduleMismatch reports a client whose GAS_LIMIT_SCHEDULE (EIP-8261) differs from the node's. The node
+// keeps the schedule it started with: it is the default target gas limit of proposer preferences, which a cluster's
+// operators threshold-sign without a consensus round, so operators whose schedules differ build different
+// preferences and the cluster misses quorum on them. Not fatal, and not part of AssertSame: the client is on the
+// same chain, and an operator-configured gas limit doesn't depend on the schedule.
+func (gc *GoClient) logGasLimitScheduleMismatch(clientAddr string, node, cfg *networkconfig.Beacon) {
+	if node.SameGasLimitSchedule(cfg) {
+		return
+	}
+	gc.log.Error("beacon config: a client's GAS_LIMIT_SCHEDULE differs from the node's; proposer preferences keep "+
+		"the node's schedule for their default gas limit, so if the client is right, upgrade or fix the node's config "+
+		"source and restart the node, or the cluster's operators may sign different preferences",
+		zap.Any("node_gas_limit_schedule", node.GasLimitSchedule),
+		zap.String("node_config_source", gc.beaconConfigSource),
+		zap.Any("client_gas_limit_schedule", cfg.GasLimitSchedule),
+		fields.Address(clientAddr),
+	)
 }
 
 // forkScheduleLagStopEpochs is how close to a fork the node stops when its schedule is the stale side (it lacks
