@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
+	eth2clienthttp "github.com/attestantio/go-eth2-client/http"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/utils/hashmap"
 )
 
 // gloasScheduledAt is the test network's beacon config with Gloas scheduled at the epoch, or left out of
@@ -311,7 +314,7 @@ func TestOfferBeaconConfig_OnePerClient(t *testing.T) {
 
 // A client that reports at startup waits for the choice, then is checked against it as any client is: the lagging
 // client of a staggered upgrade, reporting first, gets the warning to upgrade it, and both activations go on with the
-// newer schedule the node took. An activation canceled before the choice just ends.
+// newer schedule the node took. An activation the node shuts down before the choice just ends.
 func TestApplyBeaconConfig_WaitsForTheChoice(t *testing.T) {
 	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
 	upgraded := gloasScheduledAt(now + 100)
@@ -356,22 +359,76 @@ func TestApplyBeaconConfig_WaitsForTheChoice(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	})
 
-	t.Run("the activation hook, canceled before the choice, just ends", func(t *testing.T) {
+	t.Run("the activation hook, shut down before the choice, just ends", func(t *testing.T) {
 		srv := mocks.NewServer(nil)
 		defer srv.Close()
 		s := newHTTPService(t, srv.URL)
 		gc, _ := newChoiceTestClient(2)
 		ctx, cancel := context.WithCancel(t.Context())
+		gc.ctx, gc.commonTimeout = ctx, 5*time.Second
 
 		ended := make(chan any)
 		go func() {
 			defer func() { ended <- recover() }()
-			gc.singleClientHooks().OnActive(ctx, s)
+			gc.singleClientHooks().OnActive(t.Context(), s)
 		}()
 		require.Eventually(t, func() bool { return gc.reportedBeaconConfigs() == 1 }, 5*time.Second, time.Millisecond)
 		cancel()
 		require.Nil(t, <-ended, "with no config chosen, there is nothing to report against")
 	})
+}
+
+// go-eth2-client runs the activation hook on the context of whichever call noticed the client is back, often a duty
+// call that returns, canceling its context, at once. The hook still checks the client's config against the node's:
+// once the client is active no other activation follows.
+func TestActivationHook_OutlivesTheReactivatingCall(t *testing.T) {
+	var up atomic.Bool
+	up.Store(true)
+	srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
+		if r.URL.Path == syncingPath && !up.Load() {
+			resp.StatusCode = http.StatusServiceUnavailable
+		}
+		return resp, nil
+	})
+	defer srv.Close()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	gc := &GoClient{
+		log:              zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic)),
+		ctx:              t.Context(),
+		commonTimeout:    5 * time.Second,
+		beaconConfigInit: make(chan struct{}),
+		activatedClients: hashmap.New[string, struct{}](),
+	}
+	node, err := gc.fetchBeaconConfig(t.Context(), newHTTPService(t, srv.URL))
+	require.NoError(t, err)
+	gc.beaconConfig = node
+
+	// The client starts out down.
+	up.Store(false)
+	service, err := eth2clienthttp.New(t.Context(),
+		eth2clienthttp.WithAddress(srv.URL),
+		eth2clienthttp.WithLogLevel(zerolog.Disabled),
+		eth2clienthttp.WithTimeout(5*time.Second),
+		eth2clienthttp.WithReducedMemoryUsage(true),
+		eth2clienthttp.WithAllowDelayedStart(true),
+		eth2clienthttp.WithHooks(gc.singleClientHooks()),
+	)
+	require.NoError(t, err)
+	s := service.(*eth2clienthttp.Service)
+	require.False(t, s.IsActive())
+
+	// It comes back, noticed by a call that returns at once.
+	up.Store(true)
+	callCtx, cancel := context.WithCancel(t.Context())
+	s.CheckConnectionState(callCtx)
+	cancel()
+	require.True(t, s.IsActive())
+
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("consensus client connected and retrieved beacon config").Len() == 1
+	}, 10*time.Second, 10*time.Millisecond, "the client's config is checked")
+	require.Zero(t, logs.FilterMessageSnippet("couldn't fetch").Len())
 }
 
 // newGloasBeaconNode is a mock beacon node whose spec schedules Gloas at the epoch, answered after specDelay.

@@ -204,6 +204,11 @@ type GoClient struct {
 	commonTimeout time.Duration
 	longTimeout   time.Duration
 
+	// ctx is the context New was given, done when the node shuts down. The activation hook runs on it rather than on
+	// the context go-eth2-client hands the hook, which belongs to whichever call noticed the client is back and is
+	// canceled as soon as that call returns.
+	ctx context.Context
+
 	withWeightedAttestationData bool
 	withParallelSubmissions     bool
 
@@ -251,6 +256,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		syncDistanceTolerance:              phase0.Slot(opt.SyncDistanceTolerance),
 		commonTimeout:                      opt.CommonTimeout,
 		longTimeout:                        opt.LongTimeout,
+		ctx:                                ctx,
 		withWeightedAttestationData:        opt.WithWeightedAttestationData,
 		withParallelSubmissions:            opt.WithParallelSubmissions,
 		weightedAttestationDataSoftTimeout: time.Duration(float64(opt.CommonTimeout) / 2.5),
@@ -448,10 +454,21 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 
 func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 	return &eth2clienthttp.Hooks{
-		OnActive: func(ctx context.Context, s *eth2clienthttp.Service) {
+		// The context go-eth2-client passes belongs to whichever call noticed the client is back - often a duty
+		// call, canceled as soon as it returns - so the hook ignores it and runs on the node's (gc.ctx), done only at
+		// shutdown. Were it to fail on a canceled caller's context, no further activation would follow, as the client
+		// is active by then, and the client would go unchecked until the next fork-schedule recheck.
+		OnActive: func(_ context.Context, s *eth2clienthttp.Service) {
+			ctx := gc.ctx
 			logger := gc.log.With(fields.Name(s.Name()), fields.Address(s.Address()))
 
-			nodeVersion, err := gc.fetchNodeVersion(ctx, s)
+			// Bounded, though each request is already bounded by its own timeout. The bound is the fetches' alone:
+			// at startup applyBeaconConfig below waits for the node's config to be chosen, which can take up to
+			// LongTimeout plus the choice wait (see New), longer than any bound fit for the fetches.
+			fetchCtx, cancelFetch := context.WithTimeout(ctx, activationFetchTimeouts*gc.commonTimeout)
+			defer cancelFetch()
+
+			nodeVersion, err := gc.fetchNodeVersion(fetchCtx, s)
 			if err != nil {
 				// Since connection can become active/inactive multiple times, we don't need to terminate
 				// the SSV node here. Unlike with the "unexpected beacon config" case below, here we might
@@ -460,7 +477,7 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 				return
 			}
 
-			beaconConfig, err := gc.fetchBeaconConfig(ctx, s)
+			beaconConfig, err := gc.fetchBeaconConfig(fetchCtx, s)
 			if err != nil {
 				// Since connection can become active/inactive multiple times, we don't need to terminate
 				// the SSV node here. Unlike with the "unexpected beacon config" case below, here we might
@@ -495,7 +512,8 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 			// Note, this also records that client in gc.activatedClients map.
 			_, isReconnection := gc.activatedClients.GetOrSet(s.Address(), struct{}{})
 			if isReconnection {
-				// Re-submit proposal preparations on reconnection
+				// Re-submit proposal preparations on reconnection. On the node's context too, not the caller's:
+				// each submission is bounded by its request timeout.
 				go gc.handleProposalPreparationsOnReconnect(ctx, s, logger)
 			}
 		},
@@ -516,6 +534,10 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 		},
 	}
 }
+
+// activationFetchTimeouts is how many request timeouts (Options.CommonTimeout) the activation hook allows for its two
+// requests, the node version and the spec.
+const activationFetchTimeouts = 2
 
 // beaconConfigChoiceWaitTimeouts is how many request timeouts (Options.CommonTimeout) the node waits at startup for
 // the other clients to report their configs, once all are dialed and one has reported.
