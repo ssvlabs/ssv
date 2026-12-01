@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"go.uber.org/zap"
@@ -599,7 +600,7 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 }
 
 // buildProposerPreferences assembles the preference for the proposal slot from this operator's own
-// view: fee recipient and target gas limit from validator config (matching validator registration),
+// view: fee recipient from validator config, target gas limit per proposerPreferencesGasLimit,
 // and the dependent_root of the proposer duties for the proposal slot's epoch — the seed that fixed
 // this proposal assignment (SIP #94 §5), fetched per-operator so convergence is over identical roots.
 func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Context, logger *zap.Logger, proposalSlot phase0.Slot) (*gloas.ProposerPreferences, error) {
@@ -610,12 +611,8 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		return nil, fmt.Errorf("could not get fee recipient for validator %x: %w", validatorPubKey, err)
 	}
 
-	gasLimit := r.gasLimit
-	if gasLimit == 0 {
-		gasLimit = DefaultGasLimit
-	}
-
 	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
+	gasLimit := proposerPreferencesGasLimit(logger, r.NetworkConfig.Beacon, r.gasLimit, epoch)
 	dependentRoot, err := r.beacon.ProposerDutiesDependentRoot(ctx, epoch)
 	if err != nil {
 		// The scheduler emitted this duty moments ago under a root it fetched through the same beacon
@@ -648,6 +645,59 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		FeeRecipient:   feeRecipient,
 		TargetGasLimit: gasLimit,
 	}, nil
+}
+
+// Where a proposer preference's target gas limit came from, for logs.
+const (
+	gasLimitSourceOperator = "operator_config"
+	gasLimitSourceSchedule = "gas_limit_schedule"
+	gasLimitSourceDefault  = "default"
+)
+
+// proposerPreferencesGasLimit is the target gas limit of the proposer preference for a proposal in epoch (EIP-8261):
+// the operator's configured gas limit (ExperimentalGasLimit) when set, as operator preferences are always honored;
+// otherwise the beacon config's GAS_LIMIT_SCHEDULE value for the proposal's epoch (not the current one: preferences
+// are emitted ahead, possibly across a schedule entry); otherwise DefaultGasLimit.
+//
+// A cluster's operators threshold-sign the preference without a consensus round, so they must all arrive at the same
+// value: the configured one is documented as having to match across the committee, and the schedule comes from
+// each operator's beacon node, which every node of a network serves identically.
+func proposerPreferencesGasLimit(logger *zap.Logger, beaconCfg *networkconfig.Beacon, configured uint64, epoch phase0.Epoch) uint64 {
+	scheduled, hasSchedule := beaconCfg.ScheduledGasLimit(epoch)
+	gasLimit, source := DefaultGasLimit, gasLimitSourceDefault
+	switch {
+	case configured != 0:
+		gasLimit, source = configured, gasLimitSourceOperator
+		if hasSchedule && configured > scheduled {
+			warnGasLimitAboveSchedule(logger, configured, scheduled, epoch)
+		}
+	case hasSchedule:
+		gasLimit, source = scheduled, gasLimitSourceSchedule
+	}
+	logger.Debug("proposer preferences: target gas limit",
+		fields.Epoch(epoch),
+		zap.Uint64("target_gas_limit", gasLimit),
+		zap.String("source", source))
+	return gasLimit
+}
+
+// gasLimitAboveScheduleWarned holds the (configured, scheduled) gas-limit pairs already warned about, so the warning
+// goes out once per pair per process rather than once per validator and proposal slot.
+var gasLimitAboveScheduleWarned sync.Map
+
+type gasLimitPair struct{ configured, scheduled uint64 }
+
+// warnGasLimitAboveSchedule warns, once per (configured, scheduled) pair, that the operator's configured gas limit
+// exceeds the scheduled one. EIP-8261 still honors the operator's value.
+func warnGasLimitAboveSchedule(logger *zap.Logger, configured, scheduled uint64, epoch phase0.Epoch) {
+	if _, warned := gasLimitAboveScheduleWarned.LoadOrStore(gasLimitPair{configured, scheduled}, struct{}{}); warned {
+		return
+	}
+	logger.Warn("configured gas limit (ExperimentalGasLimit) exceeds the network's scheduled gas limit; "+
+		"proposer preferences target the configured value",
+		zap.Uint64("configured_gas_limit", configured),
+		zap.Uint64("scheduled_gas_limit", scheduled),
+		fields.Epoch(epoch))
 }
 
 func (r *proposerPreferencesSlotRunner) GetNetwork() protocolp2p.Network { return r.network }
