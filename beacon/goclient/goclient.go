@@ -129,6 +129,9 @@ type GoClient struct {
 	// beaconConfigSource, unless that client served none and another one with the same config did (see
 	// chooseGasLimitSchedule). Written once, like beaconConfigSource.
 	gasLimitScheduleSource string
+	// gasLimitScheduleUnused is Options.GasLimitScheduleUnused: GAS_LIMIT_SCHEDULE problems are then logged at debug
+	// level rather than as errors.
+	gasLimitScheduleUnused bool
 	// gasLimitScheduleMismatches holds, per client, the schedule difference logGasLimitScheduleMismatch last
 	// reported for it, so each distinct difference is logged once rather than on every activation and recheck.
 	// Guarded by gasLimitScheduleMismatchMu.
@@ -262,6 +265,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		weightedAttestationDataSoftTimeout: time.Duration(float64(opt.CommonTimeout) / 2.5),
 		weightedAttestationDataHardTimeout: opt.CommonTimeout,
 		proposalSoftTimeout:                opt.ProposalSoftTimeout,
+		gasLimitScheduleUnused:             opt.GasLimitScheduleUnused,
 		supportedTopics:                    []eventTopic{eventTopicHead, eventTopicBlock},
 		activatedClients:                   hashmap.New[string, struct{}](),
 		clientAddresses:                    make(map[Client]unmaskedAddr),
@@ -686,7 +690,7 @@ func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candida
 		if !gc.recordGasLimitScheduleMismatch(candidate.client, best.effective, candidate.effective) {
 			continue
 		}
-		gc.log.Error("beacon config: clients that reported at startup serve conflicting "+
+		gc.logGasLimitScheduleProblem("beacon config: clients that reported at startup serve conflicting "+
 			"GAS_LIMIT_SCHEDULEs, neither extending the other; the node takes the schedule of "+
 			"gas_limit_schedule_source (the first of them in the configured client order) for the default gas limit of "+
 			"proposer preferences, so if the other client is right, fix that client and restart the node, or the "+
@@ -833,7 +837,7 @@ func (gc *GoClient) logGasLimitScheduleMismatch(client Client, node, cfg *networ
 	if !gc.recordGasLimitScheduleMismatch(client, ours, theirs) {
 		return
 	}
-	gc.log.Error("beacon config: a client's GAS_LIMIT_SCHEDULE differs from the node's; proposer "+
+	gc.logGasLimitScheduleProblem("beacon config: a client's GAS_LIMIT_SCHEDULE differs from the node's; proposer "+
 		"preferences keep the node's schedule for their default gas limit, so if the client is right, upgrade or fix "+
 		"the client the node took its schedule from (gas_limit_schedule_source; none if no client served one) and "+
 		"restart the node, or the cluster's operators may sign different preferences",
@@ -842,6 +846,20 @@ func (gc *GoClient) logGasLimitScheduleMismatch(client Client, node, cfg *networ
 		zap.Stringer("client_gas_limit_schedule", theirs),
 		fields.Address(client.Address()),
 	)
+}
+
+// gasLimitScheduleUnusedNote explains why a gas-limit schedule problem is only logged at debug level.
+const gasLimitScheduleUnusedNote = "this node doesn't use the gas-limit schedule (exporter mode, or ExperimentalGasLimit set)"
+
+// logGasLimitScheduleProblem logs a GAS_LIMIT_SCHEDULE problem: as an error, since it changes the gas limit the
+// operator signs in proposer preferences, or at debug level, with a note, on a node that doesn't use the schedule
+// (Options.GasLimitScheduleUnused).
+func (gc *GoClient) logGasLimitScheduleProblem(msg string, logFields ...zap.Field) {
+	if gc.gasLimitScheduleUnused {
+		gc.log.Debug(msg, append(logFields, zap.String("note", gasLimitScheduleUnusedNote))...)
+		return
+	}
+	gc.log.Error(msg, logFields...)
 }
 
 // recordGasLimitScheduleMismatch records the client's schedule difference from the node's, and reports whether it is

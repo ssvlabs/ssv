@@ -424,3 +424,46 @@ func TestChooseBeaconConfig_GasLimitSchedule(t *testing.T) {
 		require.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
 	})
 }
+
+// On a node that doesn't use the schedule (an exporter, or a configured gas limit), its problems are logged at debug
+// level, with a note, rather than as errors.
+func TestGasLimitScheduleProblems_Unused(t *testing.T) {
+	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Beacon {
+		b := *networkconfig.TestNetwork.Beacon
+		b.GasLimitSchedule = entries
+		return &b
+	}
+	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
+	scheduleA := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 200_000_000}}
+	scheduleB := []networkconfig.GasLimitScheduleEntry{{Epoch: now + 10, GasLimit: 300_000_000}}
+
+	for _, unused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unused=%v", unused), func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			gc := &GoClient{
+				log:                        zap.New(core),
+				clients:                    []Client{clientAt("http://bn0:5052"), clientAt("http://bn1:5052")},
+				beaconConfigInit:           make(chan struct{}),
+				beaconConfigCandidateAdded: make(chan struct{}, 1),
+				gasLimitScheduleUnused:     unused,
+			}
+			require.True(t, gc.offerBeaconConfig(gc.clients[0], withSchedule(scheduleA...)))
+			require.True(t, gc.offerBeaconConfig(gc.clients[1], withSchedule(scheduleB...)))
+			require.NoError(t, gc.chooseBeaconConfig(t.Context(), time.Minute, time.Minute))
+			gc.checkForkSchedule(clientAt("http://none:5052"), withSchedule(), true)
+			gc.reportMalformedGasLimitSchedule(gc.clients[0], errors.New("duplicate epoch 10"))
+
+			for _, snippet := range []string{"conflicting GAS_LIMIT_SCHEDULEs", "GAS_LIMIT_SCHEDULE differs from the node's", "malformed GAS_LIMIT_SCHEDULE"} {
+				found := logs.FilterMessageSnippet(snippet).All()
+				require.Len(t, found, 1, snippet)
+				if !unused {
+					require.Equal(t, zapcore.ErrorLevel, found[0].Level, snippet)
+					require.NotContains(t, found[0].ContextMap(), "note")
+					continue
+				}
+				require.Equal(t, zapcore.DebugLevel, found[0].Level, snippet)
+				require.Equal(t, gasLimitScheduleUnusedNote, found[0].ContextMap()["note"])
+			}
+		})
+	}
+}

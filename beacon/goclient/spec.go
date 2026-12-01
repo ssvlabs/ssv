@@ -213,7 +213,7 @@ func (gc *GoClient) reportMalformedGasLimitSchedule(provider client.Service, err
 	gc.malformedGasLimitSchedules[provider] = err.Error()
 	gc.malformedGasLimitScheduleMu.Unlock()
 
-	gc.log.Error("beacon node serves a malformed GAS_LIMIT_SCHEDULE: this client's schedule is "+
+	gc.logGasLimitScheduleProblem("beacon node serves a malformed GAS_LIMIT_SCHEDULE: this client's schedule is "+
 		"ignored, all of it; the node takes its schedule from another client that serves a valid one, and if none "+
 		"does, proposer preferences target the configured gas limit (ExperimentalGasLimit) or else the default one "+
 		"instead of the scheduled one, so the cluster may miss quorum on proposer preferences if other operators' "+
