@@ -773,7 +773,7 @@ func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
 	})
 }
 
-// A recheck cut short by shutdown decides nothing: the reads the shutdown cancelled are no missed round, so they
+// A recheck cut short by shutdown decides nothing: the reads the shutdown canceled are no missed round, so they
 // neither use up a client's grace nor end a graceful shutdown with a stop.
 func TestRecheckForkSchedules_ShutdownIsNoMissedRound(t *testing.T) {
 	gc, upgraded, lagging, logs := newStaggeredUpgradeClient(t)
@@ -786,7 +786,7 @@ func TestRecheckForkSchedules_ShutdownIsNoMissedRound(t *testing.T) {
 	gc.clients = []Client{lagging, upgraded}
 	require.NotPanics(t, func() { gc.recheckForkSchedules(ctx) })
 	require.Zero(t, logs.FilterLevelExact(zapcore.FatalLevel).Len())
-	require.Equal(t, 1, gc.clientConfigReads[upgraded].missed, "the cancelled read is not counted as missed")
+	require.Equal(t, 1, gc.clientConfigReads[upgraded].missed, "the canceled read is not counted as missed")
 }
 
 // When only a missed client backs the node's schedule and a stop would be due without it, the fork may really have
