@@ -319,8 +319,9 @@ func (mv *messageValidator) validatePartialSigMessagesByDutyLogic(
 
 // registrationsRetired reports whether receivedAt is past the Gloas fork epoch, from which no validator
 // registration is accepted. The fork epoch itself still admits those in flight from the last pre-fork slots.
+// Before genesis it counts as the genesis epoch, which retires nothing.
 func (mv *messageValidator) registrationsRetired(receivedAt time.Time) bool {
-	epoch := mv.netCfg.EstimatedEpochAtTime(receivedAt)
+	epoch := mv.netCfg.EstimatedEpochAtTimeOrGenesis(receivedAt)
 	return epoch > 0 && mv.netCfg.IsGloas(epoch-1)
 }
 

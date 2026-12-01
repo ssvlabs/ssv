@@ -227,6 +227,9 @@ func TestRegistrationsRetiredAfterGloas(t *testing.T) {
 	require.True(t, mv.registrationsRetired(at(gloasEpoch+1)))
 	require.True(t, mv.registrationsRetired(at(gloasEpoch+1000)))
 	require.False(t, (&messageValidator{netCfg: networkconfig.TestNetwork}).registrationsRetired(at(gloasEpoch+1)))
+	require.False(t, mv.registrationsRetired(netCfg.GenesisTime.Add(-time.Hour)), "before genesis, rather than panic")
+	require.False(t, (&messageValidator{netCfg: networkconfig.TestNetworkWithGloas(0)}).registrationsRetired(netCfg.GenesisTime.Add(-time.Hour)),
+		"before genesis even with Gloas at genesis: registrations end only from the epoch after it")
 
 	// Through the duty-logic checks: a registration stamped with a pre-fork slot passes during the fork epoch
 	// and is ignored (not rejected: the condition comes from the local clock) from the epoch after.
