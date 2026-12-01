@@ -103,6 +103,46 @@ func TestBeacon_EffectiveGasLimitSchedule(t *testing.T) {
 	require.True(t, (&Beacon{}).EffectiveGasLimitSchedule(5).Equal((&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{}}).EffectiveGasLimitSchedule(5)), "nil and empty are the same: no schedule")
 }
 
+// An upcoming entry that repeats the value before it changes no gas limit, so it doesn't make schedules differ.
+func TestEffectiveGasLimitSchedule_EqualNormalizes(t *testing.T) {
+	plain := EffectiveGasLimitSchedule{Current: 60}
+	repeating := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 105, GasLimit: 60}}}
+	require.True(t, plain.Equal(repeating))
+	require.True(t, repeating.Equal(plain))
+
+	stepped := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 110, GasLimit: 100}}}
+	steppedRepeating := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{
+		{Epoch: 105, GasLimit: 60}, {Epoch: 110, GasLimit: 100}, {Epoch: 120, GasLimit: 100},
+	}}
+	require.True(t, stepped.Equal(steppedRepeating))
+	require.False(t, plain.Equal(stepped))
+
+	// From a config: the repeating entry is left out, so logs and dedup keys are canonical too.
+	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 105, GasLimit: 60}, {Epoch: 110, GasLimit: 100}}}
+	require.Equal(t, stepped, b.EffectiveGasLimitSchedule(102))
+	require.Equal(t, "current: 60, from epoch 110: 100", b.EffectiveGasLimitSchedule(102).String())
+}
+
+func TestEffectiveGasLimitSchedule_Extends(t *testing.T) {
+	e1 := GasLimitScheduleEntry{Epoch: 110, GasLimit: 100}
+	e2 := GasLimitScheduleEntry{Epoch: 120, GasLimit: 200}
+	base := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1}}
+	more := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1, e2}}
+
+	require.True(t, more.Extends(base))
+	require.True(t, base.Extends(EffectiveGasLimitSchedule{Current: 60}))
+	for name, extends := range map[string]bool{
+		"less":                    base.Extends(more),
+		"the same":                base.Extends(base),
+		"another current value":   EffectiveGasLimitSchedule{Current: 70, Upcoming: []GasLimitScheduleEntry{e1, e2}}.Extends(base),
+		"an entry moved":          EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 111, GasLimit: 100}, e2}}.Extends(base),
+		"only a repeated value":   EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1, {Epoch: 130, GasLimit: 100}}}.Extends(base),
+		"a current value vs none": EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{e1}}.Extends(EffectiveGasLimitSchedule{Upcoming: []GasLimitScheduleEntry{e1}}),
+	} {
+		require.False(t, extends, name)
+	}
+}
+
 // A gas-limit schedule difference never fails AssertSame: it is reported separately (EffectiveGasLimitSchedule).
 func TestBeacon_AssertSameIgnoresGasLimitSchedule(t *testing.T) {
 	ours := *TestNetwork.Beacon

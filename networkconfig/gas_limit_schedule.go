@@ -59,7 +59,8 @@ type EffectiveGasLimitSchedule struct {
 	Upcoming []GasLimitScheduleEntry
 }
 
-// EffectiveGasLimitSchedule is the config's gas-limit schedule as seen from the epoch (see EffectiveGasLimitSchedule).
+// EffectiveGasLimitSchedule is the config's gas-limit schedule as seen from the epoch (see EffectiveGasLimitSchedule),
+// normalized: an upcoming entry that repeats the value before it changes nothing and is left out.
 func (b *Beacon) EffectiveGasLimitSchedule(epoch phase0.Epoch) EffectiveGasLimitSchedule {
 	current, _ := b.ScheduledGasLimit(epoch)
 	var upcoming []GasLimitScheduleEntry
@@ -68,12 +69,44 @@ func (b *Beacon) EffectiveGasLimitSchedule(epoch phase0.Epoch) EffectiveGasLimit
 			upcoming = append(upcoming, entry)
 		}
 	}
-	return EffectiveGasLimitSchedule{Current: current, Upcoming: upcoming}
+	return EffectiveGasLimitSchedule{Current: current, Upcoming: upcoming}.normalized()
 }
 
-// Equal reports whether two effective schedules yield the same gas limit at every epoch from theirs on.
+// normalized drops the upcoming entries that repeat the gas limit before them (Current for the first), which don't
+// change the gas limit at any epoch. Upcoming must be sorted by epoch.
+func (s EffectiveGasLimitSchedule) normalized() EffectiveGasLimitSchedule {
+	var upcoming []GasLimitScheduleEntry
+	previous := s.Current
+	for _, entry := range s.Upcoming {
+		if entry.GasLimit != previous {
+			upcoming = append(upcoming, entry)
+			previous = entry.GasLimit
+		}
+	}
+	return EffectiveGasLimitSchedule{Current: s.Current, Upcoming: upcoming}
+}
+
+// Equal reports whether two effective schedules yield the same gas limit at every epoch from theirs on: they are
+// compared normalized, so an upcoming entry that repeats the value before it doesn't make them differ.
 func (s EffectiveGasLimitSchedule) Equal(other EffectiveGasLimitSchedule) bool {
+	s, other = s.normalized(), other.normalized()
 	return s.Current == other.Current && slices.Equal(s.Upcoming, other.Upcoming)
+}
+
+// Extends reports whether s is other plus upcoming entries: the same current gas limit, each of other's upcoming
+// entries, and at least one more (both normalized). Analogous to Beacon.ExtendsForkSchedule: a client gains an entry
+// by being upgraded, so such an s is usually the more up-to-date schedule.
+func (s EffectiveGasLimitSchedule) Extends(other EffectiveGasLimitSchedule) bool {
+	s, other = s.normalized(), other.normalized()
+	if s.Current != other.Current || len(s.Upcoming) <= len(other.Upcoming) {
+		return false
+	}
+	for _, entry := range other.Upcoming {
+		if !slices.Contains(s.Upcoming, entry) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsEmpty reports whether no entry applies at the epoch or after it.
