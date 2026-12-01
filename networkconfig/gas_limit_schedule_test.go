@@ -1,0 +1,94 @@
+package networkconfig
+
+import (
+	"testing"
+
+	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewGasLimitSchedule(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		schedule, err := NewGasLimitSchedule(nil)
+		require.NoError(t, err)
+		require.Nil(t, schedule)
+
+		schedule, err = NewGasLimitSchedule([]GasLimitScheduleEntry{})
+		require.NoError(t, err)
+		require.Nil(t, schedule)
+	})
+
+	t.Run("sorted by epoch without touching the input", func(t *testing.T) {
+		input := []GasLimitScheduleEntry{{Epoch: 20, GasLimit: 300}, {Epoch: 10, GasLimit: 200}, {Epoch: 15, GasLimit: 250}}
+		schedule, err := NewGasLimitSchedule(input)
+		require.NoError(t, err)
+		require.Equal(t, []GasLimitScheduleEntry{{10, 200}, {15, 250}, {20, 300}}, schedule)
+		require.Equal(t, phase0.Epoch(20), input[0].Epoch)
+	})
+
+	t.Run("duplicate epoch", func(t *testing.T) {
+		_, err := NewGasLimitSchedule([]GasLimitScheduleEntry{{Epoch: 10, GasLimit: 200}, {Epoch: 5, GasLimit: 1}, {Epoch: 10, GasLimit: 300}})
+		require.ErrorContains(t, err, "duplicate epoch 10")
+	})
+
+	t.Run("zero gas limit", func(t *testing.T) {
+		_, err := NewGasLimitSchedule([]GasLimitScheduleEntry{{Epoch: 10, GasLimit: 0}})
+		require.ErrorContains(t, err, "zero gas limit")
+	})
+}
+
+func TestBeacon_ScheduledGasLimit(t *testing.T) {
+	t.Run("no schedule", func(t *testing.T) {
+		b := &Beacon{}
+		for _, epoch := range []phase0.Epoch{0, 143616, FarFutureEpoch} {
+			_, ok := b.ScheduledGasLimit(epoch)
+			require.False(t, ok, "epoch %d", epoch)
+		}
+	})
+
+	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60_000_000}, {Epoch: 200, GasLimit: 200_000_000}}}
+	tests := map[string]struct {
+		epoch    phase0.Epoch
+		gasLimit uint64
+		ok       bool
+	}{
+		"genesis":                  {epoch: 0},
+		"just before first entry":  {epoch: 99},
+		"exactly at first entry":   {epoch: 100, gasLimit: 60_000_000, ok: true},
+		"between entries":          {epoch: 150, gasLimit: 60_000_000, ok: true},
+		"just before second entry": {epoch: 199, gasLimit: 60_000_000, ok: true},
+		"exactly at second entry":  {epoch: 200, gasLimit: 200_000_000, ok: true},
+		"after last entry":         {epoch: 1_000_000, gasLimit: 200_000_000, ok: true},
+		"far future":               {epoch: FarFutureEpoch, gasLimit: 200_000_000, ok: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			gasLimit, ok := b.ScheduledGasLimit(tt.epoch)
+			require.Equal(t, tt.ok, ok)
+			require.Equal(t, tt.gasLimit, gasLimit)
+		})
+	}
+
+	t.Run("entry at genesis", func(t *testing.T) {
+		gasLimit, ok := (&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 0, GasLimit: 1}}}).ScheduledGasLimit(0)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), gasLimit)
+	})
+}
+
+func TestBeacon_SameGasLimitSchedule(t *testing.T) {
+	a := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}
+	require.True(t, a.SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}))
+	require.False(t, a.SameGasLimitSchedule(&Beacon{}))
+	require.False(t, a.SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 3}}}))
+	require.True(t, (&Beacon{}).SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{}}), "nil and empty are the same: no schedule")
+}
+
+// A gas-limit schedule difference never fails AssertSame: it is reported separately (SameGasLimitSchedule).
+func TestBeacon_AssertSameIgnoresGasLimitSchedule(t *testing.T) {
+	ours := *TestNetwork.Beacon
+	theirs := *TestNetwork.Beacon
+	theirs.GasLimitSchedule = []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 200_000_000}}
+	require.NoError(t, ours.AssertSame(&theirs))
+	require.False(t, ours.SameGasLimitSchedule(&theirs))
+}
