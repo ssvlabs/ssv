@@ -2,6 +2,7 @@ package goclient
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -104,7 +105,7 @@ func newGasLimitScheduleBeaconNode(t *testing.T, schedule json.RawMessage) strin
 }
 
 // Through go-eth2-client's real spec parsing: the list of objects the beacon API serves reaches the node's config,
-// and a malformed one is ignored with a warning rather than failing startup.
+// and a malformed one is ignored with an error log, once, rather than failing startup.
 func TestFetchBeaconConfig_GasLimitSchedule(t *testing.T) {
 	tests := map[string]struct {
 		schedule json.RawMessage
@@ -137,14 +138,52 @@ func TestFetchBeaconConfig_GasLimitSchedule(t *testing.T) {
 			})
 			require.NoError(t, err, "a gas-limit schedule never fails startup")
 			require.Equal(t, tt.want, client.BeaconConfig().GasLimitSchedule)
-			warnings := logs.FilterMessageSnippet("malformed GAS_LIMIT_SCHEDULE").Len()
-			if tt.warned {
-				require.Equal(t, 1, warnings)
-			} else {
-				require.Zero(t, warnings)
+			malformed := logs.FilterMessageSnippet("malformed GAS_LIMIT_SCHEDULE")
+			if !tt.warned {
+				require.Zero(t, malformed.Len())
+				return
 			}
+			require.Equal(t, 1, malformed.Len())
+			entry := malformed.All()[0]
+			require.Equal(t, zapcore.ErrorLevel, entry.Level, "dropping the schedule changes the value the operator signs")
+			require.Contains(t, entry.Message, "fall back to the default gas limit")
+			require.Contains(t, entry.Message, "prevent the cluster from reaching quorum on proposer preferences")
+
+			// The 5-minute recheck re-reads every client's config: the same error isn't logged again.
+			for range 3 {
+				cfg, err := client.fetchBeaconConfig(t.Context(), client.clients[0])
+				require.NoError(t, err)
+				require.Nil(t, cfg.GasLimitSchedule)
+			}
+			require.Equal(t, 1, malformed.Len())
 		})
 	}
+}
+
+// A malformed schedule is logged once per client and distinct error, and logged again after it was fixed and broke
+// again.
+func TestReportMalformedGasLimitSchedule(t *testing.T) {
+	gc, logs := newLagTestClient(networkconfig.TestNetwork.Beacon)
+	errorsLogged := func() int { return logs.FilterMessageSnippet("malformed GAS_LIMIT_SCHEDULE").Len() }
+	bn := clientAt("http://bn:5052")
+	duplicate := errors.New("duplicate epoch 10")
+
+	gc.reportMalformedGasLimitSchedule(bn, nil)
+	require.Zero(t, errorsLogged())
+
+	gc.reportMalformedGasLimitSchedule(bn, duplicate)
+	gc.reportMalformedGasLimitSchedule(bn, errors.New("duplicate epoch 10"))
+	require.Equal(t, 1, errorsLogged(), "the same error text is logged once")
+
+	gc.reportMalformedGasLimitSchedule(clientAt("http://bn:5052"), duplicate)
+	require.Equal(t, 2, errorsLogged(), "another client is logged on its own")
+
+	gc.reportMalformedGasLimitSchedule(bn, errors.New("zero gas limit at epoch 10"))
+	require.Equal(t, 3, errorsLogged(), "a different error is logged")
+
+	gc.reportMalformedGasLimitSchedule(bn, nil)
+	gc.reportMalformedGasLimitSchedule(bn, duplicate)
+	require.Equal(t, 4, errorsLogged(), "fixed, then broken again: logged again")
 }
 
 // A client whose gas-limit schedule differs from the node's is on the same chain, so it is served from as usual,

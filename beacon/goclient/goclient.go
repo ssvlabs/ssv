@@ -133,6 +133,11 @@ type GoClient struct {
 	// Guarded by gasLimitScheduleMismatchMu.
 	gasLimitScheduleMismatchMu sync.Mutex
 	gasLimitScheduleMismatches map[Client]string
+	// malformedGasLimitSchedules holds, per client, the GAS_LIMIT_SCHEDULE parse error fetchBeaconConfig last
+	// logged for it, so each distinct error is logged once rather than on every activation and recheck. Guarded by
+	// malformedGasLimitScheduleMu.
+	malformedGasLimitScheduleMu sync.Mutex
+	malformedGasLimitSchedules  map[eth2client.Service]string
 	// beaconConfigCandidates are the configs the clients reported at startup, one per client in the order they first
 	// reported, for chooseBeaconConfig to choose from; nil once it has. Guarded by beaconConfigMu.
 	beaconConfigCandidates []beaconConfigCandidate

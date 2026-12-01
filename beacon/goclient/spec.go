@@ -163,13 +163,12 @@ func (gc *GoClient) fetchBeaconConfig(ctx context.Context, provider client.Servi
 		return nil, fmt.Errorf("fetch genesis: %w", err)
 	}
 
-	// A malformed schedule must not stop the node: it is only the default for proposer preferences, which then
-	// fall back to DefaultGasLimit. The schedule-difference check (logGasLimitScheduleMismatch) still flags a
-	// client whose schedule parses differently from the node's.
+	// A malformed schedule must not stop the node: it is only the default for proposer preferences, which then fall
+	// back to DefaultGasLimit (or ExperimentalGasLimit when set). The schedule-difference check
+	// (logGasLimitScheduleMismatch) still flags a client whose schedule parses differently from the node's.
 	gasLimitSchedule, err := parseGasLimitSchedule(specResponse)
+	gc.reportMalformedGasLimitSchedule(provider, err)
 	if err != nil {
-		gc.log.Warn("beacon node serves a malformed GAS_LIMIT_SCHEDULE, ignoring it: proposer preferences default to the built-in gas limit",
-			fields.Address(provider.Address()), zap.Error(err))
 		gasLimitSchedule = nil
 	}
 
@@ -190,6 +189,34 @@ func (gc *GoClient) fetchBeaconConfig(ctx context.Context, provider client.Servi
 	}
 
 	return beaconConfig, nil
+}
+
+// reportMalformedGasLimitSchedule logs a client's GAS_LIMIT_SCHEDULE parse error, once per client and distinct error
+// (fetchBeaconConfig runs on every activation and every fork-schedule recheck), and forgets the client once its
+// schedule parses. An error, not a warning: the whole schedule is dropped (it is all-or-nothing, as the consensus
+// specs say duplicate epochs MUST NOT exist), which changes the gas limit the operator signs in proposer preferences.
+func (gc *GoClient) reportMalformedGasLimitSchedule(provider client.Service, err error) {
+	gc.malformedGasLimitScheduleMu.Lock()
+	if err == nil {
+		delete(gc.malformedGasLimitSchedules, provider)
+		gc.malformedGasLimitScheduleMu.Unlock()
+		return
+	}
+	if gc.malformedGasLimitSchedules[provider] == err.Error() {
+		gc.malformedGasLimitScheduleMu.Unlock()
+		return
+	}
+	if gc.malformedGasLimitSchedules == nil {
+		gc.malformedGasLimitSchedules = make(map[client.Service]string)
+	}
+	gc.malformedGasLimitSchedules[provider] = err.Error()
+	gc.malformedGasLimitScheduleMu.Unlock()
+
+	gc.log.Error("beacon node serves a malformed GAS_LIMIT_SCHEDULE, ignoring all of it: proposer preferences fall "+
+		"back to the default gas limit (36000000, or ExperimentalGasLimit when set) instead of the scheduled one, "+
+		"which can prevent the cluster from reaching quorum on proposer preferences if other operators' beacon "+
+		"nodes serve a valid schedule; fix or upgrade the beacon node",
+		fields.Address(provider.Address()), zap.Error(err))
 }
 
 // gasLimitScheduleKey is the EIP-8261 beacon config key: a list of {EPOCH, GAS_LIMIT} objects, possibly empty or
