@@ -178,12 +178,51 @@ func TestGasLimitScheduleMismatch(t *testing.T) {
 	t.Run("checkForkSchedule", func(t *testing.T) {
 		gc, logs := newLagTestClient(withSchedule())
 
-		gc.checkForkSchedule("http://same:5052", withSchedule(), true)
+		gc.checkForkSchedule(clientAt("http://same:5052"), withSchedule(), true)
 		require.Zero(t, logs.Len())
 
-		gc.checkForkSchedule("http://upgraded:5052", withSchedule(scheduled), true)
+		gc.checkForkSchedule(clientAt("http://upgraded:5052"), withSchedule(scheduled), true)
 		require.Equal(t, 1, logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").Len())
 		require.Zero(t, logs.FilterMessageSnippet("no longer matches the node's").Len(), "not a config mismatch")
+	})
+
+	t.Run("only what can still change a signed value, once per client and difference", func(t *testing.T) {
+		now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
+		current := networkconfig.GasLimitScheduleEntry{Epoch: now - 5, GasLimit: 60_000_000}
+		upcoming := networkconfig.GasLimitScheduleEntry{Epoch: now + 5, GasLimit: 100_000_000}
+		gc, logs := newLagTestClient(withSchedule(current, upcoming))
+		alarms := func() int { return logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").Len() }
+		client := clientAt("http://bn:5052")
+
+		superseded := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 30_000_000}
+		gc.checkForkSchedule(client, withSchedule(superseded, current, upcoming), true)
+		gc.checkForkSchedule(client, withSchedule(networkconfig.GasLimitScheduleEntry{Epoch: now - 1, GasLimit: 60_000_000}, upcoming), true)
+		require.Zero(t, alarms(), "a superseded entry, or when the current value took effect, can't change a signed value")
+
+		lacking := withSchedule(current)
+		gc.checkForkSchedule(client, lacking, true)
+		require.Equal(t, 1, alarms())
+		fields := logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").All()[0].ContextMap()
+		require.Equal(t, fmt.Sprintf("current: 60000000, from epoch %d: 100000000", upcoming.Epoch), fields["node_gas_limit_schedule"])
+		require.Equal(t, "current: 60000000", fields["client_gas_limit_schedule"])
+		require.Equal(t, "http://first:5052", fields["gas_limit_schedule_source"])
+
+		for range 3 {
+			gc.checkForkSchedule(client, lacking, true) // the 5-minute recheck
+		}
+		_, err := gc.applyBeaconConfig(t.Context(), client, lacking) // a reconnection
+		require.NoError(t, err)
+		require.Equal(t, 1, alarms(), "the same difference is logged once")
+
+		gc.checkForkSchedule(clientAt("http://bn:5052"), lacking, true)
+		require.Equal(t, 2, alarms(), "another client at the same (masked) address is logged on its own")
+
+		gc.checkForkSchedule(client, withSchedule(), true)
+		require.Equal(t, 3, alarms(), "a different difference is logged")
+
+		gc.checkForkSchedule(client, withSchedule(current, upcoming), true)
+		gc.checkForkSchedule(client, withSchedule(), true)
+		require.Equal(t, 4, alarms(), "back in line, then differing again: logged again")
 	})
 }
 

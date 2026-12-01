@@ -39,7 +39,13 @@ func gloasScheduledAt(epoch phase0.Epoch) *networkconfig.Beacon {
 func newLagTestClient(node *networkconfig.Beacon) (*GoClient, *observer.ObservedLogs) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	logger := zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic))
-	return &GoClient{log: logger, beaconConfig: node, beaconConfigSource: "http://first:5052", beaconConfigInit: make(chan struct{})}, logs
+	return &GoClient{
+		log:                    logger,
+		beaconConfig:           node,
+		beaconConfigSource:     "http://first:5052",
+		gasLimitScheduleSource: "http://first:5052",
+		beaconConfigInit:       make(chan struct{}),
+	}, logs
 }
 
 // addressedClient is a Client known by its address alone, the only method the beacon-config paths call on it.
@@ -465,16 +471,16 @@ func TestCheckForkSchedule(t *testing.T) {
 	ours := gloasScheduledAt(networkconfig.FarFutureEpoch)
 	gc, logs := newLagTestClient(ours)
 
-	gc.checkForkSchedule("http://same:5052", gloasScheduledAt(networkconfig.FarFutureEpoch), true)
+	gc.checkForkSchedule(clientAt("http://same:5052"), gloasScheduledAt(networkconfig.FarFutureEpoch), true)
 	require.Zero(t, logs.Len(), "an unchanged schedule reports nothing")
 
-	gc.checkForkSchedule("http://upgraded:5052", gloasScheduledAt(now+100), true)
+	gc.checkForkSchedule(clientAt("http://upgraded:5052"), gloasScheduledAt(now+100), true)
 	require.Equal(t, 1, logs.FilterMessageSnippet("restart the node before that fork").Len(), "a fork the node started without is the node's to adopt")
-	require.Panics(t, func() { gc.checkForkSchedule("http://upgraded:5052", gloasScheduledAt(now+1), true) }, "and close to it the node stops")
+	require.Panics(t, func() { gc.checkForkSchedule(clientAt("http://upgraded:5052"), gloasScheduledAt(now+1), true) }, "and close to it the node stops")
 
 	other := gloasScheduledAt(networkconfig.FarFutureEpoch)
 	other.Name = "another network"
-	gc.checkForkSchedule("http://other:5052", other, true)
+	gc.checkForkSchedule(clientAt("http://other:5052"), other, true)
 	require.Equal(t, 1, logs.FilterMessageSnippet("no longer matches the node's").Len(), "anything but a fork-schedule lag is an error of its own")
 }
 
@@ -489,7 +495,7 @@ func TestCheckForkSchedule_NoClientSharesTheNodesSchedule(t *testing.T) {
 	t.Run("dropped, far off: error", func(t *testing.T) {
 		gc, logs := newLagTestClient(gloasScheduledAt(now + 100))
 
-		gc.checkForkSchedule("http://only:5052", gloasScheduledAt(networkconfig.FarFutureEpoch), false)
+		gc.checkForkSchedule(clientAt("http://only:5052"), gloasScheduledAt(networkconfig.FarFutureEpoch), false)
 		alarms := logs.FilterMessageSnippet(nodeStale)
 		require.Equal(t, 1, alarms.Len())
 		require.Equal(t, zapcore.ErrorLevel, alarms.All()[0].Level)
@@ -499,7 +505,7 @@ func TestCheckForkSchedule_NoClientSharesTheNodesSchedule(t *testing.T) {
 	t.Run("postponed, close to the node's epoch: stop", func(t *testing.T) {
 		gc, logs := newLagTestClient(gloasScheduledAt(now + forkScheduleLagStopEpochs))
 
-		require.Panics(t, func() { gc.checkForkSchedule("http://only:5052", gloasScheduledAt(now+100), false) })
+		require.Panics(t, func() { gc.checkForkSchedule(clientAt("http://only:5052"), gloasScheduledAt(now+100), false) })
 		require.Equal(t, 1, logs.FilterLevelExact(zapcore.FatalLevel).Len())
 	})
 
@@ -507,14 +513,14 @@ func TestCheckForkSchedule_NoClientSharesTheNodesSchedule(t *testing.T) {
 		gc, _ := newLagTestClient(gloasScheduledAt(now + 100))
 
 		require.Panics(t, func() {
-			gc.checkForkSchedule("http://only:5052", gloasScheduledAt(now+forkScheduleLagStopEpochs), false)
+			gc.checkForkSchedule(clientAt("http://only:5052"), gloasScheduledAt(now+forkScheduleLagStopEpochs), false)
 		})
 	})
 
 	t.Run("another client shares the node's schedule: warn about this one", func(t *testing.T) {
 		gc, logs := newLagTestClient(gloasScheduledAt(now + forkScheduleLagStopEpochs))
 
-		gc.checkForkSchedule("http://lagging:5052", gloasScheduledAt(networkconfig.FarFutureEpoch), true)
+		gc.checkForkSchedule(clientAt("http://lagging:5052"), gloasScheduledAt(networkconfig.FarFutureEpoch), true)
 		require.Equal(t, 1, logs.FilterMessageSnippet("upgrade the client before that fork").Len())
 		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
 	})

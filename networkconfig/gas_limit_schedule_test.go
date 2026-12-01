@@ -100,21 +100,14 @@ func TestBeacon_EffectiveGasLimitSchedule(t *testing.T) {
 	require.False(t, b.EffectiveGasLimitSchedule(180).Equal(other.EffectiveGasLimitSchedule(180)), "current values differ")
 	sameNow := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 201, GasLimit: 200}}}
 	require.False(t, b.EffectiveGasLimitSchedule(120).Equal(sameNow.EffectiveGasLimitSchedule(120)), "upcoming entries differ")
+	require.True(t, (&Beacon{}).EffectiveGasLimitSchedule(5).Equal((&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{}}).EffectiveGasLimitSchedule(5)), "nil and empty are the same: no schedule")
 }
 
-func TestBeacon_SameGasLimitSchedule(t *testing.T) {
-	a := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}
-	require.True(t, a.SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 2}}}))
-	require.False(t, a.SameGasLimitSchedule(&Beacon{}))
-	require.False(t, a.SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 3}}}))
-	require.True(t, (&Beacon{}).SameGasLimitSchedule(&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{}}), "nil and empty are the same: no schedule")
-}
-
-// A gas-limit schedule difference never fails AssertSame: it is reported separately (SameGasLimitSchedule).
+// A gas-limit schedule difference never fails AssertSame: it is reported separately (EffectiveGasLimitSchedule).
 func TestBeacon_AssertSameIgnoresGasLimitSchedule(t *testing.T) {
 	ours := *TestNetwork.Beacon
 	theirs := *TestNetwork.Beacon
 	theirs.GasLimitSchedule = []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 200_000_000}}
 	require.NoError(t, ours.AssertSame(&theirs))
-	require.False(t, ours.SameGasLimitSchedule(&theirs))
+	require.False(t, ours.EffectiveGasLimitSchedule(0).Equal(theirs.EffectiveGasLimitSchedule(0)))
 }

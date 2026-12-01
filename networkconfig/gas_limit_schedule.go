@@ -94,10 +94,3 @@ func (s EffectiveGasLimitSchedule) String() string {
 	}
 	return b.String()
 }
-
-// SameGasLimitSchedule reports whether two configs carry the same gas-limit schedule. It is not part of AssertSame:
-// a schedule difference doesn't make two clients different chains, but operators whose beacon nodes disagree on it
-// default to different proposer-preference gas limits, and so sign different roots.
-func (b *Beacon) SameGasLimitSchedule(other *Beacon) bool {
-	return slices.Equal(b.GasLimitSchedule, other.GasLimitSchedule)
-}

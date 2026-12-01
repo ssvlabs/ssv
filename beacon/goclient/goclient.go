@@ -128,6 +128,11 @@ type GoClient struct {
 	// beaconConfigSource, unless that client served none and another one with the same config did (see
 	// chooseGasLimitSchedule). Written once, like beaconConfigSource.
 	gasLimitScheduleSource string
+	// gasLimitScheduleMismatches holds, per client, the schedule difference logGasLimitScheduleMismatch last
+	// reported for it, so each distinct difference is logged once rather than on every activation and recheck.
+	// Guarded by gasLimitScheduleMismatchMu.
+	gasLimitScheduleMismatchMu sync.Mutex
+	gasLimitScheduleMismatches map[Client]string
 	// beaconConfigCandidates are the configs the clients reported at startup, one per client in the order they first
 	// reported, for chooseBeaconConfig to choose from; nil once it has. Guarded by beaconConfigMu.
 	beaconConfigCandidates []beaconConfigCandidate
@@ -699,7 +704,7 @@ func (gc *GoClient) applyBeaconConfig(ctx context.Context, client Client, beacon
 	gc.beaconConfigMu.RLock()
 	defer gc.beaconConfigMu.RUnlock()
 
-	gc.logGasLimitScheduleMismatch(client.Address(), gc.beaconConfig, beaconConfig)
+	gc.logGasLimitScheduleMismatch(client, gc.beaconConfig, beaconConfig)
 
 	if err := gc.beaconConfig.AssertSame(beaconConfig); err != nil {
 		var lag *networkconfig.ForkScheduleLagError
@@ -732,8 +737,8 @@ const forkScheduleRecheckInterval = 5 * time.Minute
 func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	node := gc.getBeaconConfig()
 	type clientConfig struct {
-		addr string
-		cfg  *networkconfig.Beacon
+		client Client
+		cfg    *networkconfig.Beacon
 	}
 	var read []clientConfig
 	nodeBacked := false
@@ -746,11 +751,11 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 			gc.log.Debug("couldn't re-read a client's beacon config for the fork-schedule recheck", fields.Address(c.Address()), zap.Error(err))
 			continue
 		}
-		read = append(read, clientConfig{c.Address(), cfg})
+		read = append(read, clientConfig{c, cfg})
 		nodeBacked = nodeBacked || node.AssertSame(cfg) == nil
 	}
 	for _, r := range read {
-		gc.checkForkSchedule(r.addr, r.cfg, nodeBacked)
+		gc.checkForkSchedule(r.client, r.cfg, nodeBacked)
 	}
 }
 
@@ -758,9 +763,10 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 // side goes through reportForkScheduleLag; any other difference is reported as an error and the node carries
 // on (the activation hook, which admits a client, fatals on it instead). nodeBacked tells whether some active
 // client still shares the node's schedule.
-func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beacon, nodeBacked bool) {
+func (gc *GoClient) checkForkSchedule(client Client, cfg *networkconfig.Beacon, nodeBacked bool) {
+	clientAddr := client.Address()
 	node := gc.getBeaconConfig()
-	gc.logGasLimitScheduleMismatch(clientAddr, node, cfg)
+	gc.logGasLimitScheduleMismatch(client, node, cfg)
 	err := node.AssertSame(cfg)
 	if err == nil {
 		return
@@ -778,18 +784,46 @@ func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beac
 // operators threshold-sign without a consensus round, so operators whose schedules differ build different
 // preferences and the cluster misses quorum on them. Not fatal, and not part of AssertSame: the client is on the
 // same chain, and an operator-configured gas limit doesn't depend on the schedule.
-func (gc *GoClient) logGasLimitScheduleMismatch(clientAddr string, node, cfg *networkconfig.Beacon) {
-	if node.SameGasLimitSchedule(cfg) {
+//
+// Only what can still change a signed value is compared (networkconfig.EffectiveGasLimitSchedule at the current
+// epoch), and each distinct difference is logged once per client, not on every activation and recheck; a client
+// that comes back in line and later differs again is logged again. Clients are keyed by object, not Address(),
+// which masks paths and query values.
+func (gc *GoClient) logGasLimitScheduleMismatch(client Client, node, cfg *networkconfig.Beacon) {
+	epoch := node.EstimatedCurrentEpoch()
+	ours, theirs := node.EffectiveGasLimitSchedule(epoch), cfg.EffectiveGasLimitSchedule(epoch)
+	if !gc.recordGasLimitScheduleMismatch(client, ours, theirs) {
 		return
 	}
 	gc.log.Error("beacon config: a client's GAS_LIMIT_SCHEDULE differs from the node's; proposer preferences keep "+
 		"the node's schedule for their default gas limit, so if the client is right, upgrade or fix the node's config "+
 		"source and restart the node, or the cluster's operators may sign different preferences",
-		zap.Any("node_gas_limit_schedule", node.GasLimitSchedule),
+		zap.Stringer("node_gas_limit_schedule", ours),
 		zap.String("gas_limit_schedule_source", gc.gasLimitScheduleSource),
-		zap.Any("client_gas_limit_schedule", cfg.GasLimitSchedule),
-		fields.Address(clientAddr),
+		zap.Stringer("client_gas_limit_schedule", theirs),
+		fields.Address(client.Address()),
 	)
+}
+
+// recordGasLimitScheduleMismatch records the client's schedule difference from the node's, and reports whether it is
+// one not reported for the client yet. A client without a difference is forgotten.
+func (gc *GoClient) recordGasLimitScheduleMismatch(client Client, ours, theirs networkconfig.EffectiveGasLimitSchedule) bool {
+	gc.gasLimitScheduleMismatchMu.Lock()
+	defer gc.gasLimitScheduleMismatchMu.Unlock()
+
+	if ours.Equal(theirs) {
+		delete(gc.gasLimitScheduleMismatches, client)
+		return false
+	}
+	difference := ours.String() + " / " + theirs.String()
+	if gc.gasLimitScheduleMismatches[client] == difference {
+		return false
+	}
+	if gc.gasLimitScheduleMismatches == nil {
+		gc.gasLimitScheduleMismatches = make(map[Client]string)
+	}
+	gc.gasLimitScheduleMismatches[client] = difference
+	return true
 }
 
 // forkScheduleLagStopEpochs is how close to a fork the node stops when its schedule is the stale side (it lacks
