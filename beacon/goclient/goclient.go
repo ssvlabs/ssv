@@ -130,6 +130,12 @@ type GoClient struct {
 	// beaconConfigCandidateAdded wakes chooseBeaconConfig when a client reports. Sends never block, so one
 	// wake-up can stand for several reports.
 	beaconConfigCandidateAdded chan struct{}
+	// clientConfigReads remembers each client's config as last read successfully, by the activation hook
+	// (applyBeaconConfig) or the fork-schedule recheck, so that a recheck that misses a client can still count it
+	// as backing the node's schedule (see recheckForkSchedules). Keyed by client rather than Address(), which masks
+	// paths and query values, so two beacon nodes can share one. Created lazily; guarded by clientConfigReadsMu.
+	clientConfigReadsMu sync.Mutex
+	clientConfigReads   map[Client]clientConfigRead
 	// proposerDutiesDependentRoots remembers the dependent root each epoch's last successful
 	// ProposerDutiesDependentRoot call returned, for LastProposerDutiesDependentRoot.
 	proposerDutiesDependentRoots *ttlcache.Cache[phase0.Epoch, phase0.Root]
@@ -641,6 +647,7 @@ func (gc *GoClient) offerBeaconConfig(client Client, config *networkconfig.Beaco
 // applyBeaconConfig checks a client's config against the node's and returns the node's. At startup, before the
 // node's config is chosen, it first offers the client's config for the choice (chooseBeaconConfig) and waits for it.
 func (gc *GoClient) applyBeaconConfig(ctx context.Context, client Client, beaconConfig *networkconfig.Beacon) (*networkconfig.Beacon, error) {
+	gc.rememberClientConfig(client, beaconConfig, time.Now())
 	if gc.offerBeaconConfig(client, beaconConfig) {
 		select {
 		case <-ctx.Done():
@@ -673,13 +680,50 @@ func (gc *GoClient) applyBeaconConfig(ctx context.Context, client Client, beacon
 // clears every five minutes, so a faster poll would only re-read the cached copy.
 const forkScheduleRecheckInterval = 5 * time.Minute
 
+// clientConfigRead is a client's config as read successfully, and when.
+type clientConfigRead struct {
+	config *networkconfig.Beacon
+	at     time.Time
+}
+
+// clientConfigReadGrace is how long a client's last successful read still vouches for the node's schedule on a
+// recheck that can't read the client: a single missed recheck is tolerated, while a client gone for longer stops
+// vouching, so that a fork that really was dropped still stops the node while that client is down.
+const clientConfigReadGrace = 2 * forkScheduleRecheckInterval
+
+// rememberClientConfig records the client's config as read successfully at the time.
+func (gc *GoClient) rememberClientConfig(client Client, config *networkconfig.Beacon, at time.Time) {
+	gc.clientConfigReadsMu.Lock()
+	defer gc.clientConfigReadsMu.Unlock()
+	if gc.clientConfigReads == nil {
+		gc.clientConfigReads = make(map[Client]clientConfigRead)
+	}
+	gc.clientConfigReads[client] = clientConfigRead{config: config, at: at}
+}
+
+// rememberedClientConfig returns the client's config as last read successfully, if that read is no older than
+// clientConfigReadGrace at now.
+func (gc *GoClient) rememberedClientConfig(client Client, now time.Time) (*networkconfig.Beacon, bool) {
+	gc.clientConfigReadsMu.Lock()
+	defer gc.clientConfigReadsMu.Unlock()
+	read, ok := gc.clientConfigReads[client]
+	if !ok || now.Sub(read.at) > clientConfigReadGrace {
+		return nil, false
+	}
+	return read.config, true
+}
+
 // recheckForkSchedules re-reads every active client's config and reports any fork-schedule drift from the
 // node's. The node's schedule is fixed when its config is chosen at startup and cannot change while it runs, so a
 // client that learns of a fork later — the only client upgraded, or every client, while the connection came
 // back within one probe so the activation hook never re-read it — would otherwise carry the node across
 // that fork on the old schedule, failing every duty from then on with nothing in the logs naming the fork.
 // Every client is read before any is reported, since whether the node's schedule is the stale one depends on
-// whether any client still shares it (see reportForkScheduleLag).
+// whether any client still shares it (see reportForkScheduleLag). A client this recheck can't read (inactive, or
+// its read failing) is not reported, but still counts as sharing the node's schedule if its last successful read,
+// no older than clientConfigReadGrace, did: not reading a client is no evidence that a fork moved or was dropped,
+// and without this a single missed read of the only upgraded client of a staggered upgrade would stop the node
+// close to the fork.
 func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	node := gc.getBeaconConfig()
 	type clientConfig struct {
@@ -689,15 +733,12 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	var read []clientConfig
 	nodeBacked := false
 	for _, c := range gc.clients {
-		if !c.IsActive() {
+		cfg, ok := gc.recheckClientConfig(ctx, c)
+		if ok {
+			read = append(read, clientConfig{c.Address(), cfg})
+		} else if cfg, ok = gc.rememberedClientConfig(c, time.Now()); !ok {
 			continue
 		}
-		cfg, err := gc.fetchBeaconConfig(ctx, c)
-		if err != nil {
-			gc.log.Debug("couldn't re-read a client's beacon config for the fork-schedule recheck", fields.Address(c.Address()), zap.Error(err))
-			continue
-		}
-		read = append(read, clientConfig{c.Address(), cfg})
 		nodeBacked = nodeBacked || node.AssertSame(cfg) == nil
 	}
 	for _, r := range read {
@@ -705,10 +746,25 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	}
 }
 
+// recheckClientConfig reads an active client's config for the fork-schedule recheck and remembers it, reporting
+// whether it could.
+func (gc *GoClient) recheckClientConfig(ctx context.Context, c Client) (*networkconfig.Beacon, bool) {
+	if !c.IsActive() {
+		return nil, false
+	}
+	cfg, err := gc.fetchBeaconConfig(ctx, c)
+	if err != nil {
+		gc.log.Debug("couldn't re-read a client's beacon config for the fork-schedule recheck", fields.Address(c.Address()), zap.Error(err))
+		return nil, false
+	}
+	gc.rememberClientConfig(c, cfg, time.Now())
+	return cfg, true
+}
+
 // checkForkSchedule compares a client's freshly read config with the node's: a fork-schedule lag on either
 // side goes through reportForkScheduleLag; any other difference is reported as an error and the node carries
-// on (the activation hook, which admits a client, fatals on it instead). nodeBacked tells whether some active
-// client still shares the node's schedule.
+// on (the activation hook, which admits a client, fatals on it instead). nodeBacked tells whether some client
+// still shares the node's schedule, as read on this recheck or recently before it (see recheckForkSchedules).
 func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beacon, nodeBacked bool) {
 	node := gc.getBeaconConfig()
 	err := node.AssertSame(cfg)
@@ -748,8 +804,9 @@ func forkScheduleLagStopDue(node *networkconfig.Beacon, now time.Time, epoch pha
 // forkScheduleLagStopEpochs.
 //
 // When the node schedules the fork and the client doesn't, or both schedule it differently, the node is the
-// stale side if no active client still shares its schedule (nodeBacked is false): the fork moved or was
-// dropped after the node started. Crossing the earlier of the two epochs on that schedule fails every duty, so
+// stale side if no client still shares its schedule (nodeBacked is false; a client the recheck can't read counts
+// by its last successful read while that is recent, see recheckForkSchedules): the fork moved or was dropped after
+// the node started. Crossing the earlier of the two epochs on that schedule fails every duty, so
 // this is an error, and the node stops before that epoch comes within forkScheduleLagStopEpochs. Otherwise the
 // client is the likely stale side. When it lacks the fork it needs upgrading before the fork: a warning, as the
 // node keeps serving from it until then; if only the config source reported the node's config at startup, the

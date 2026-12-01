@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -577,4 +579,118 @@ func TestRecheckForkSchedules_QuietWhenUnchanged(t *testing.T) {
 
 	client.recheckForkSchedules(t.Context())
 	require.Zero(t, logs.FilterMessageSnippet("beacon config").Len())
+}
+
+// flakyClient is a real client under another address, which can be made to go inactive or to fail its spec reads.
+type flakyClient struct {
+	Client
+	address   string
+	inactive  atomic.Bool
+	specFails atomic.Bool
+}
+
+func (c *flakyClient) Address() string { return c.address }
+func (c *flakyClient) IsActive() bool  { return !c.inactive.Load() && c.Client.IsActive() }
+func (c *flakyClient) Spec(ctx context.Context, opts *api.SpecOpts) (*api.Response[map[string]any], error) {
+	if c.specFails.Load() {
+		return nil, fmt.Errorf("spec read failed")
+	}
+	return c.Client.Spec(ctx, opts)
+}
+
+// newStaggeredUpgradeClient is a node mid-way through a staggered upgrade, close to the fork: it took its config,
+// Gloas scheduled within forkScheduleLagStopEpochs, from the upgraded client, and its other client is not upgraded
+// yet. Both clients went through the activation hook's check. A Fatal log panics instead of exiting.
+func newStaggeredUpgradeClient(t *testing.T) (gc *GoClient, upgraded, lagging *flakyClient, logs *observer.ObservedLogs) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	gc = &GoClient{log: zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic)), beaconConfigInit: make(chan struct{})}
+
+	laggingSrv := mocks.NewServer(nil) // its spec leaves Gloas unscheduled
+	t.Cleanup(laggingSrv.Close)
+	lagging = &flakyClient{Client: newHTTPService(t, laggingSrv.URL), address: "http://lagging:5052"}
+	laggingCfg, err := gc.fetchBeaconConfig(t.Context(), lagging)
+	require.NoError(t, err)
+
+	upgradedSrv := newGloasBeaconNode(t, laggingCfg.EstimatedCurrentEpoch()+forkScheduleLagStopEpochs, 0)
+	upgraded = &flakyClient{Client: newHTTPService(t, upgradedSrv.URL), address: "http://upgraded:5052"}
+	upgradedCfg, err := gc.fetchBeaconConfig(t.Context(), upgraded)
+	require.NoError(t, err)
+
+	gc.clients = []Client{upgraded, lagging}
+	gc.beaconConfig, gc.beaconConfigSource = upgradedCfg, upgraded.address
+	close(gc.beaconConfigInit)
+	_, err = gc.applyBeaconConfig(t.Context(), upgraded, upgradedCfg)
+	require.NoError(t, err)
+	_, err = gc.applyBeaconConfig(t.Context(), lagging, laggingCfg)
+	require.NoError(t, err)
+	require.Equal(t, 1, logs.FilterMessageSnippet("upgrade the client before that fork").Len())
+	return gc, upgraded, lagging, logs
+}
+
+// A recheck that misses the client backing the node's schedule — briefly inactive, or its spec read failing — has
+// no evidence the fork moved or was dropped: that client's last read still vouches for the node's schedule, and the
+// client that is not upgraded yet only gets the usual warning, even within the stop margin.
+func TestRecheckForkSchedules_BackingClientBlip(t *testing.T) {
+	for name, blip := range map[string]func(c *flakyClient){
+		"inactive":          func(c *flakyClient) { c.inactive.Store(true) },
+		"spec read failing": func(c *flakyClient) { c.specFails.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+
+			gc.recheckForkSchedules(t.Context())
+			require.Equal(t, 2, logs.FilterMessageSnippet("upgrade the client before that fork").Len())
+
+			blip(upgraded)
+			require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
+			require.Zero(t, logs.FilterMessageSnippet("no client schedules a fork as the node's config does").Len())
+			warnings := logs.FilterMessageSnippet("upgrade the client before that fork")
+			require.Equal(t, 3, warnings.Len(), "the client not upgraded yet is still warned about, the unread one is not reported")
+			require.Equal(t, "http://lagging:5052", warnings.All()[2].ContextMap()["address"])
+		})
+	}
+}
+
+// The backing client's last read vouches for the node's schedule for clientConfigReadGrace only: unread for longer,
+// it no longer does, and with no other client sharing the node's schedule the recheck stops the node close to the
+// fork as before. A fresh read always replaces the remembered one: once every client is read and none shares the
+// node's schedule, the recheck stops the node.
+func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
+	const nodeStale = "no client schedules a fork as the node's config does"
+	backdate := func(gc *GoClient, c Client, age time.Duration) {
+		gc.clientConfigReadsMu.Lock()
+		defer gc.clientConfigReadsMu.Unlock()
+		read := gc.clientConfigReads[c]
+		read.at = time.Now().Add(-age)
+		gc.clientConfigReads[c] = read
+	}
+
+	t.Run("unread within the grace: no stop", func(t *testing.T) {
+		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+		upgraded.inactive.Store(true)
+		backdate(gc, upgraded, clientConfigReadGrace-time.Minute)
+
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
+	})
+
+	t.Run("unread beyond the grace: stop", func(t *testing.T) {
+		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+		upgraded.inactive.Store(true)
+		backdate(gc, upgraded, clientConfigReadGrace+time.Second)
+
+		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		stops := logs.FilterLevelExact(zapcore.FatalLevel)
+		require.Equal(t, 1, stops.Len())
+		require.Contains(t, stops.All()[0].Message, nodeStale)
+		require.Equal(t, "http://lagging:5052", stops.All()[0].ContextMap()["address"])
+	})
+
+	t.Run("every client read, none shares the node's schedule: stop", func(t *testing.T) {
+		gc, upgraded, lagging, logs := newStaggeredUpgradeClient(t)
+		upgraded.Client = lagging.Client // the upgraded client's beacon node has since dropped the fork
+
+		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.Equal(t, 1, logs.FilterMessageSnippet(nodeStale).Len())
+	})
 }
