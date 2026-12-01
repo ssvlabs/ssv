@@ -340,7 +340,21 @@ func TestChooseBeaconConfig_GasLimitSchedule(t *testing.T) {
 		gc, _ := choose(t, withSchedule(), other)
 
 		require.Nil(t, gc.getBeaconConfig().GasLimitSchedule)
-		require.Equal(t, "http://bn0:5052", gc.gasLimitScheduleSource)
+		require.Equal(t, "none", gc.gasLimitScheduleSource, "no client the node's config came from served a schedule")
+	})
+
+	t.Run("no client serves a schedule: no source, logged as none", func(t *testing.T) {
+		gc, logs := choose(t, withSchedule(), withSchedule())
+		require.Nil(t, gc.getBeaconConfig().GasLimitSchedule)
+		require.Equal(t, "none", gc.gasLimitScheduleSource)
+		initialized := logs.FilterMessageSnippet("beacon config has been initialized").All()
+		require.Len(t, initialized, 1)
+		require.Equal(t, "none", initialized[0].ContextMap()["gas_limit_schedule_source"])
+
+		gc.checkForkSchedule(clientAt("http://bn2:5052"), withSchedule(scheduleA...), true)
+		mismatches := logs.FilterMessageSnippet("GAS_LIMIT_SCHEDULE differs from the node's").All()
+		require.Len(t, mismatches, 1)
+		require.Equal(t, "none", mismatches[0].ContextMap()["gas_limit_schedule_source"])
 	})
 
 	t.Run("a schedule that extends another wins, whichever reports first", func(t *testing.T) {

@@ -125,9 +125,9 @@ type GoClient struct {
 	// beaconConfigMu, so a reader that has seen a non-nil beaconConfig reads them without the lock.
 	beaconConfigSource      string
 	beaconConfigSourceAlone bool
-	// gasLimitScheduleSource is the address of the client beaconConfig's GAS_LIMIT_SCHEDULE was taken from:
-	// beaconConfigSource, unless that client served none and another one with the same config did (see
-	// chooseGasLimitSchedule). Written once, like beaconConfigSource.
+	// gasLimitScheduleSource is the address of the client beaconConfig's GAS_LIMIT_SCHEDULE was taken from (see
+	// chooseGasLimitSchedule), or noGasLimitScheduleSource if no client served one. Written once, like
+	// beaconConfigSource.
 	gasLimitScheduleSource string
 	// gasLimitScheduleUnused is Options.GasLimitScheduleUnused: GAS_LIMIT_SCHEDULE problems are then logged at debug
 	// level rather than as errors.
@@ -617,7 +617,10 @@ func (gc *GoClient) fixBeaconConfig() {
 	source := chosen.client.Address()
 	gc.beaconConfig = nodeConfig
 	gc.beaconConfigSource = source
-	gc.gasLimitScheduleSource = scheduleSource.Address()
+	gc.gasLimitScheduleSource = noGasLimitScheduleSource
+	if scheduleSource != nil {
+		gc.gasLimitScheduleSource = scheduleSource.Address()
+	}
 	gc.beaconConfigSourceAlone = sharing == 1
 	gc.beaconConfigCandidates = nil
 	close(gc.beaconConfigInit)
@@ -639,6 +642,9 @@ func (gc *GoClient) fixBeaconConfig() {
 	}
 }
 
+// noGasLimitScheduleSource is gasLimitScheduleSource when no client served a GAS_LIMIT_SCHEDULE at startup.
+const noGasLimitScheduleSource = "none"
+
 // chooseGasLimitSchedule picks the node's GAS_LIMIT_SCHEDULE (EIP-8261) among the startup candidates that share the
 // chosen config (AssertSame), so the choice doesn't depend on which client reports first: the schedule is the default
 // target gas limit of proposer preferences, which a cluster's operators threshold-sign. A client gains the schedule,
@@ -647,7 +653,8 @@ func (gc *GoClient) fixBeaconConfig() {
 // schedules neither of which extends the other, the first by configured client order (gc.clients) wins, and each
 // such conflict is logged as an error (and recorded, so the client's activation hook doesn't log it again). It
 // returns the config, a copy of the chosen one if the schedule came from elsewhere (candidates' configs are never
-// modified: their clients' activation hooks still hold them), and the client the schedule came from.
+// modified: their clients' activation hooks still hold them), and the client the schedule came from, nil if no
+// client served one.
 func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candidates []beaconConfigCandidate) (*networkconfig.Beacon, Client) {
 	type scheduled struct {
 		beaconConfigCandidate
@@ -667,7 +674,7 @@ func (gc *GoClient) chooseGasLimitSchedule(chosen beaconConfigCandidate, candida
 		eligible = append(eligible, scheduled{candidate, candidate.config.EffectiveGasLimitSchedule(epoch), order})
 	}
 	if len(eligible) == 0 {
-		return chosen.config, chosen.client
+		return chosen.config, nil
 	}
 	slices.SortFunc(eligible, func(a, b scheduled) int { return cmp.Compare(a.order, b.order) })
 
