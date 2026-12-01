@@ -608,6 +608,8 @@ type flakyClient struct {
 	inactiveChecks atomic.Int32
 	activeChecks   atomic.Int32
 	specFails      atomic.Bool
+	// onSpec, if set, runs at the start of each spec read; a read whose context is done by then fails.
+	onSpec func()
 }
 
 func (c *flakyClient) Address() string { return c.address }
@@ -619,6 +621,12 @@ func (c *flakyClient) IsActive() bool {
 	return !c.inactive.Load() && c.Client.IsActive()
 }
 func (c *flakyClient) Spec(ctx context.Context, opts *api.SpecOpts) (*api.Response[map[string]any], error) {
+	if c.onSpec != nil {
+		c.onSpec()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if c.specFails.Load() {
 		return nil, fmt.Errorf("spec read failed")
 	}
@@ -727,6 +735,22 @@ func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
 		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
 		require.Equal(t, 1, logs.FilterMessageSnippet(nodeStale).Len())
 	})
+}
+
+// A recheck cut short by shutdown decides nothing: the reads the shutdown cancelled are no missed round, so they
+// neither use up a client's grace nor end a graceful shutdown with a stop.
+func TestRecheckForkSchedules_ShutdownIsNoMissedRound(t *testing.T) {
+	gc, upgraded, lagging, logs := newStaggeredUpgradeClient(t)
+	upgraded.inactive.Store(true)
+	require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "the one missed round tolerated")
+	upgraded.inactive.Store(false)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	upgraded.onSpec = cancel // the node shuts down while the recheck reads the backing client
+	gc.clients = []Client{lagging, upgraded}
+	require.NotPanics(t, func() { gc.recheckForkSchedules(ctx) })
+	require.Zero(t, logs.FilterLevelExact(zapcore.FatalLevel).Len())
+	require.Equal(t, 1, gc.clientConfigReads[upgraded].missed, "the cancelled read is not counted as missed")
 }
 
 // When only a missed client backs the node's schedule and a stop would be due without it, the fork may really have

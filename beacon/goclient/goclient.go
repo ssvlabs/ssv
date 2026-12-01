@@ -743,13 +743,25 @@ func (gc *GoClient) missedClientConfig(client Client) (*networkconfig.Beacon, bo
 // apart) and goes by any fresh read, which stops the node now if it no longer shares the node's schedule. A backing
 // client still unread after that keeps the node going for this round, so a fork really dropped while its client
 // is down stops the node one recheck later, up to a recheck interval into the margin.
+//
+// A recheck cut short by shutdown (ctx done) decides nothing and counts no client as missed.
 func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	node := gc.getBeaconConfig()
-	var read, missed []clientConfig
+	var read []clientConfig
+	var unread []Client
 	for _, c := range gc.clients {
 		if cfg, ok := gc.recheckClientConfig(ctx, c); ok {
 			read = append(read, clientConfig{c, cfg})
-		} else if cfg, ok := gc.missedClientConfig(c); ok {
+		} else {
+			unread = append(unread, c)
+		}
+	}
+	if ctx.Err() != nil {
+		return // shutting down: reads cut short are no missed round, and nothing is decided on them
+	}
+	var missed []clientConfig
+	for _, c := range unread {
+		if cfg, ok := gc.missedClientConfig(c); ok {
 			missed = append(missed, clientConfig{c, cfg})
 		}
 	}
@@ -770,6 +782,9 @@ func (gc *GoClient) recheckForkSchedules(ctx context.Context) {
 	}
 	if len(backers) > 0 && !sharesSchedule(node, read) && stopRestsOnBacking(node, now, read) {
 		read, backers = gc.rereadBackers(ctx, node, read, backers)
+		if ctx.Err() != nil {
+			return // shutting down
+		}
 	}
 	nodeBacked := sharesSchedule(node, read) || len(backers) > 0
 	for _, r := range read {
