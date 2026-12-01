@@ -669,39 +669,39 @@ func TestRecheckForkSchedules_BackingClientBlip(t *testing.T) {
 	}
 }
 
-// The backing client's last read vouches for the node's schedule for clientConfigReadGrace only: unread for longer,
-// it no longer does, and with no other client sharing the node's schedule the recheck stops the node close to the
-// fork as before. A fresh read always replaces the remembered one: once every client is read and none shares the
-// node's schedule, the recheck stops the node.
+// The backing client's last read vouches for the node's schedule through clientConfigMissedRechecks missed rechecks
+// only, counted in rounds at the real cadence: read at startup (T), missed by the rechecks at T+5min and T+10min, it
+// still vouches on the first and no longer on the second, and with no other client sharing the node's schedule the
+// recheck then stops the node close to the fork as before, whatever the reads' latency. A fresh read restarts the
+// count, and always replaces the remembered config: once every client is read and none shares the node's schedule,
+// the recheck stops the node.
 func TestRecheckForkSchedules_BackingClientGone(t *testing.T) {
 	const nodeStale = "no client schedules a fork as the node's config does"
-	backdate := func(gc *GoClient, c Client, age time.Duration) {
-		gc.clientConfigReadsMu.Lock()
-		defer gc.clientConfigReadsMu.Unlock()
-		read := gc.clientConfigReads[c]
-		read.at = time.Now().Add(-age)
-		gc.clientConfigReads[c] = read
-	}
 
-	t.Run("unread within the grace: no stop", func(t *testing.T) {
-		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+	t.Run("one missed recheck tolerated, the second stops", func(t *testing.T) {
+		gc, upgraded, _, logs := newStaggeredUpgradeClient(t) // read by the activation hook: T
 		upgraded.inactive.Store(true)
-		backdate(gc, upgraded, clientConfigReadGrace-time.Minute)
 
-		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+5min")
 		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
-	})
 
-	t.Run("unread beyond the grace: stop", func(t *testing.T) {
-		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
-		upgraded.inactive.Store(true)
-		backdate(gc, upgraded, clientConfigReadGrace+time.Second)
-
-		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) })
+		require.Panics(t, func() { gc.recheckForkSchedules(t.Context()) }, "T+10min")
 		stops := logs.FilterLevelExact(zapcore.FatalLevel)
 		require.Equal(t, 1, stops.Len())
 		require.Contains(t, stops.All()[0].Message, nodeStale)
 		require.Equal(t, "http://lagging:5052", stops.All()[0].ContextMap()["address"])
+	})
+
+	t.Run("a read in between restarts the count", func(t *testing.T) {
+		gc, upgraded, _, logs := newStaggeredUpgradeClient(t)
+
+		for range 3 {
+			upgraded.inactive.Store(true)
+			require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "missed")
+			upgraded.inactive.Store(false)
+			require.NotPanics(t, func() { gc.recheckForkSchedules(t.Context()) }, "read")
+		}
+		require.Zero(t, logs.FilterMessageSnippet(nodeStale).Len())
 	})
 
 	t.Run("every client read, none shares the node's schedule: stop", func(t *testing.T) {
