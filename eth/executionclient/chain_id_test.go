@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 )
@@ -53,4 +54,7 @@ func TestExecutionClient_ChainIDReturnsRPCError(t *testing.T) {
 	require.ErrorContains(t, err, "fetch chain ID")
 	require.ErrorContains(t, err, "chain id unavailable")
 	require.NotContains(t, err.Error(), "chain id response is nil")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, -32000, rpcErr.ErrorCode())
 }

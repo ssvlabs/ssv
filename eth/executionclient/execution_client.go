@@ -519,7 +519,6 @@ func (ec *ExecutionClient) ChainID(ctx context.Context) (*big.Int, error) {
 	start := time.Now()
 	chainID, err := ec.client.ChainID(ctx)
 	recordRequest(ctx, ec.logger, "ChainID", ec, time.Since(start), err)
-	// The error first: on failure the client returns a nil chain ID with it, and the error is the cause.
 	if err != nil {
 		return nil, ec.errSingleClient(fmt.Errorf("fetch chain ID: %w", err), "eth_chainId")
 	}
