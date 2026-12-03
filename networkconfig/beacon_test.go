@@ -239,6 +239,30 @@ func TestSyncCommitteePeriodHelpers(t *testing.T) {
 	}
 }
 
+// EstimatedEpochAtTime counts the whole epochs since genesis: an epoch begins at its first slot's start and lasts
+// to the last nanosecond before the next epoch's. A time before genesis has no epoch and panics.
+func TestEstimatedEpochAtTime(t *testing.T) {
+	config := &Beacon{SlotDuration: 12 * time.Second, SlotsPerEpoch: 32, GenesisTime: time.Unix(1606824023, 0)}
+	const epochDuration = 32 * 12 * time.Second
+
+	for _, tc := range []struct {
+		sinceGenesis time.Duration
+		want         phase0.Epoch
+	}{
+		{sinceGenesis: 0, want: 0},
+		{sinceGenesis: 12 * time.Second, want: 0},
+		{sinceGenesis: epochDuration - time.Nanosecond, want: 0},
+		{sinceGenesis: epochDuration, want: 1},
+		{sinceGenesis: 1000*epochDuration + 31*12*time.Second, want: 1000},
+		{sinceGenesis: 1001*epochDuration - time.Nanosecond, want: 1000},
+		{sinceGenesis: 1001 * epochDuration, want: 1001},
+	} {
+		require.Equal(t, tc.want, config.EstimatedEpochAtTime(config.GenesisTime.Add(tc.sinceGenesis)), "%v after genesis", tc.sinceGenesis)
+	}
+
+	require.Panics(t, func() { config.EstimatedEpochAtTime(config.GenesisTime.Add(-time.Nanosecond)) })
+}
+
 // SlotStartTime panics, rather than wrap around, on a slot whose offset from genesis overflows time.Duration:
 // at 12s slots, slot 2^62 would wrap to exactly the genesis time.
 func TestSlotStartTime_Range(t *testing.T) {
