@@ -41,6 +41,10 @@ type (
 	// SignedBuilderRequestAuth is a BuilderRequestAuth with the validator's signature, carried in
 	// builder-API request bodies and forwarded unchanged by every hop.
 	SignedBuilderRequestAuth = eth2gloas.SignedBuilderRequestAuth
+	// BuilderPreferencesEntry is one entry of the beacon-APIs#630 submitBuilderPreferences body: the
+	// ahead-of-time preference the beacon node forwards, by URL, to that builder's submitBuilderPreferences,
+	// so the builder holds MaxExecutionPayment, authenticated by Auth, before the bid request arrives.
+	BuilderPreferencesEntry = eth2gloas.BuilderPreferencesEntry
 
 	// GloasBeaconVote is the committee runner's consensus value on Gloas slots (SIP #94 §2): the
 	// Gloas-only spec's BeaconVote, which carries the BN-supplied payload-status AttestationData.Index in
