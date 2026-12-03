@@ -25,7 +25,7 @@ func NetworkIDFilter(networkIDs ...string) HandshakeFilter {
 	}
 }
 
-// BadPeerFilter avoids connecting to a peer isBadPeer reports as bad
+// BadPeerFilter rejects a peer isBadPeer reports as bad.
 func BadPeerFilter(isBadPeer IsBadPeerF) HandshakeFilter {
 	return func(senderID peer.ID, sni *records.NodeInfo) error {
 		if isBadPeer(senderID) {

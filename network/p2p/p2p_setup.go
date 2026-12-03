@@ -123,7 +123,7 @@ func (n *p2pNetwork) initCfg() error {
 	return nil
 }
 
-// IsBadPeer returns whether a peer is bad. A trusted peer never is, so the node keeps it whatever its score.
+// IsBadPeer reports whether a peer is bad. A trusted peer never is, whatever its score.
 func (n *p2pNetwork) IsBadPeer(peerID peer.ID) bool {
 	if n.isTrustedPeer(peerID) || !n.isIdxSet.Load() {
 		return false
@@ -168,6 +168,10 @@ func (n *p2pNetwork) SetupHost() error {
 	}
 	n.host.Store(&h)
 	n.libConnManager = h.ConnManager()
+	// libp2p's connection manager trims connections on its own past its high watermark, skipping protected peers.
+	for id := range n.trustedPeers {
+		n.libConnManager.Protect(id, trustedPeerTag)
+	}
 
 	backoffFactory := libp2pdiscbackoff.NewExponentialDecorrelatedJitter(
 		backoffLow,

@@ -9,6 +9,8 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/network/peers"
 	p2ptesting "github.com/ssvlabs/ssv/network/testing"
@@ -51,8 +53,8 @@ func TestTrustedPeers_Redialed(t *testing.T) {
 	require.NoError(t, err)
 	trusted := newTrustedPeersTestNode(t, keys, 0)
 	require.NoError(t, trusted.Start())
-	// Start would run keepTrustedPeersConnected too, so the node stays set up but unstarted: its connections are
-	// handled all the same, and the loop under test is the only one dialing.
+	// The node stays unstarted, as Start would run keepTrustedPeersConnected too: its connections are still handled,
+	// and the loop under test is the only one dialing.
 	node := newTrustedPeersTestNode(t, keys, 1, trusted)
 	trustedID := trusted.Host().ID()
 
@@ -69,6 +71,43 @@ func TestTrustedPeers_Redialed(t *testing.T) {
 		conns := node.Host().Network().ConnsToPeer(trustedID)
 		return len(conns) == 1 && conns[0].ID() != firstConn && node.idx.State(trustedID) == peers.StateConnected
 	}, 10*time.Second, 50*time.Millisecond, "the trusted peer wasn't dialed again")
+}
+
+// TestTrustedPeers_ProtectedInLibp2pConnManager checks that libp2p's connection manager, which trims connections on
+// its own, protects the trusted peers and no others.
+func TestTrustedPeers_ProtectedInLibp2pConnManager(t *testing.T) {
+	keys, err := p2ptesting.CreateKeys(2)
+	require.NoError(t, err)
+	trusted := newTrustedPeersTestNode(t, keys, 0)
+	node := newTrustedPeersTestNode(t, keys, 1, trusted)
+
+	require.True(t, node.libConnManager.IsProtected(trusted.Host().ID(), trustedPeerTag))
+	require.False(t, trusted.libConnManager.IsProtected(node.Host().ID(), ""))
+}
+
+// TestDialTrustedPeers_LogLevels checks that a failed dial to a trusted peer is a warning, and that a dial libp2p then
+// skips while it backs off the address is logged at debug level only.
+func TestDialTrustedPeers_LogLevels(t *testing.T) {
+	gone := newTestHost(t)
+	trustedID, trustedAddrs := gone.ID(), gone.Addrs()
+	require.NoError(t, gone.Close())
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	h := newTestHost(t)
+	n := &p2pNetwork{
+		ctx:          t.Context(),
+		logger:       zap.New(core),
+		trustedPeers: map[peer.ID]peer.AddrInfo{trustedID: {ID: trustedID, Addrs: trustedAddrs}},
+	}
+	n.host.Store(&h)
+
+	for _, level := range []zapcore.Level{zapcore.WarnLevel, zapcore.DebugLevel} {
+		n.dialTrustedPeers()
+		entries := logs.TakeAll()
+		require.Len(t, entries, 1)
+		require.Equal(t, "could not connect to trusted peer", entries[0].Message)
+		require.Equal(t, level, entries[0].Level)
+	}
 }
 
 // newTrustedPeersTestNode creates and sets up node i of a local net, trusting the given nodes. Its cleanup closes it.
