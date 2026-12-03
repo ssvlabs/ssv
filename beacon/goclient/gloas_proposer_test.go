@@ -2,6 +2,7 @@ package goclient
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -366,65 +367,52 @@ func TestRequestGloasBeaconBlock_FallbackGETFailure(t *testing.T) {
 	}, requests)
 }
 
+const blocksRoute = "/eth/v2/beacon/blocks"
+
+// Every beacon node gets the signed block, as SSZ, not just the first to accept it, and one accepting it is
+// enough. A builder URL is echoed as Eth-Builder-Url (owner-match forwarding, beacon-APIs#630) so the beacon
+// node forwards the block to the winning builder; without one the header is absent.
 func TestSubmitGloasBeaconBlock(t *testing.T) {
-	var gotMethod, gotPath, gotVersion, gotAccept, gotContentType string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotVersion = r.Header.Get("Eth-Consensus-Version")
-		gotAccept = r.Header.Get("Accept")
-		gotContentType = r.Header.Get("Content-Type")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	err := submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil)
+	block := &gloas.SignedBeaconBlock{Message: gloas.TestingBeaconBlock(9), Signature: phase0.BLSSignature{0x01}}
+	want, err := block.MarshalSSZ()
 	require.NoError(t, err)
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v2/beacon/blocks", gotPath)
-	require.Equal(t, consensusVersionGloas, gotVersion)
-	// the route answers with no content and JSON errors; Prysm refuses an SSZ-only Accept with 406.
-	require.Equal(t, contentTypeJSON, gotAccept)
-	require.Equal(t, contentTypeSSZ, gotContentType)
-	require.Equal(t, []byte{0x01, 0x02}, gotBody)
+
+	for name, builderURL := range map[string]string{"builder URL": "https://builder.example.com", "no builder URL": ""} {
+		t.Run(name, func(t *testing.T) {
+			accepting := []*fakeNode{
+				newStatusNode(t, blocksRoute, http.StatusOK),
+				newStatusNode(t, blocksRoute, http.StatusOK),
+			}
+			failing := newStatusNode(t, blocksRoute, http.StatusInternalServerError)
+			client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
+
+			require.NoError(t, client.SubmitGloasBeaconBlock(t.Context(), block, builderURL))
+
+			failing.lastRequest(t)
+			for _, node := range accepting {
+				req, body := node.lastRequest(t)
+				require.Equal(t, http.MethodPost, req.Method)
+				require.Equal(t, contentTypeSSZ, req.Header.Get("Content-Type"))
+				require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+				// The route answers with no content and JSON errors; Prysm refuses an SSZ-only Accept with 406.
+				require.Equal(t, contentTypeJSON, req.Header.Get("Accept"))
+				require.Equal(t, builderURL, req.Header.Get("Eth-Builder-Url"))
+				require.Equal(t, want, body)
+			}
+		})
+	}
 }
 
-// The Eth-Builder-Url echo (owner-match forwarding, beacon-APIs#630) must reach the publish POST as a
-// request header so the beacon node forwards the block to the winning builder.
-func TestSubmitGloasBeaconBlock_EchoesBuilderURL(t *testing.T) {
-	var gotBuilderURL string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotBuilderURL = r.Header.Get("Eth-Builder-Url")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
+// A block the beacon node already knows is a successful submit: every operator submits the decided block for
+// redundancy, so non-leader duplicates must not surface as errors. A genuine rejection still fails.
+func TestSubmitGloasBeaconBlockRejections(t *testing.T) {
+	block := &gloas.SignedBeaconBlock{Message: gloas.TestingBeaconBlock(9)}
+	submit := func(status int, message string) error {
+		node := newFakeNode(t, blocksRoute, mocks.NewResponse(json.RawMessage(message), mocks.WithStatusCode(status)))
+		return newFakeNodeClient(t, node).SubmitGloasBeaconBlock(t.Context(), block, "")
+	}
 
-	err := submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02},
-		map[string]string{"Eth-Builder-Url": "https://builder.example.com"})
-	require.NoError(t, err)
-	require.Equal(t, "https://builder.example.com", gotBuilderURL)
-}
-
-// A block the beacon node already knows is treated as a successful submit: every operator submits the
-// decided block for redundancy, so non-leader duplicates must not surface as errors.
-func TestSubmitGloasBeaconBlock_AlreadyKnownIsSuccess(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"code":500,"message":"BLOCK_ERROR_ALREADY_KNOWN"}`) // Lodestar's response before v1.47
-	}))
-	defer srv.Close()
-
-	require.NoError(t, submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil))
-}
-
-// A genuine rejection (not "already known") still propagates as an error.
-func TestSubmitGloasBeaconBlock_RealErrorPropagates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"code":400,"message":"invalid block"}`)
-	}))
-	defer srv.Close()
-
-	require.Error(t, submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil))
+	// Lodestar's response before v1.47.
+	require.NoError(t, submit(http.StatusInternalServerError, `{"code":500,"message":"BLOCK_ERROR_ALREADY_KNOWN"}`))
+	require.Error(t, submit(http.StatusBadRequest, `{"code":400,"message":"invalid block"}`))
 }

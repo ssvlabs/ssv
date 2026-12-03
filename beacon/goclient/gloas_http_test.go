@@ -2,7 +2,6 @@ package goclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +14,7 @@ import (
 // With no beacon clients, firstClientResult fails instead of returning the zero result as a success.
 func TestFirstClientResult_NoClients(t *testing.T) {
 	called := false
-	_, err := firstClientResult(context.Background(), &GoClient{}, "Route", http.MethodGet, func(context.Context, unmaskedAddr) (int, error) {
+	_, err := firstClientResult(context.Background(), &GoClient{}, "Route", http.MethodGet, func(context.Context, Client) (int, error) {
 		called = true
 		return 1, nil
 	})
@@ -23,20 +22,10 @@ func TestFirstClientResult_NoClients(t *testing.T) {
 	require.False(t, called)
 }
 
-func TestGloasPublishSSZ_Non2xxIsError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte("bad block"))
-	}))
-	defer srv.Close()
-
-	err := gloasPublishSSZ(context.Background(), unmaskedAddr{srv.URL}, gloasPublishBlockPath, []byte{0x01}, nil)
-	require.ErrorContains(t, err, "status 400")
-}
-
-// TestHTTPDoErrorsOmitBeaconAddr pins that a failed hand-rolled request names only its route: the unmasked
-// beacon address it is sent to may carry basic-auth credentials or an API key in its path.
-func TestHTTPDoErrorsOmitBeaconAddr(t *testing.T) {
+// TestGloasHTTPDoErrorsOmitBeaconAddr pins that a failed hand-rolled request names only its route: the
+// unmasked beacon address it is sent to may carry basic-auth credentials or an API key in its path.
+func TestGloasHTTPDoErrorsOmitBeaconAddr(t *testing.T) {
+	const path = "/eth/v4/validator/blocks/1"
 	const password, apiKey = "s3cret-password", "s3cret-api-key"
 
 	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,8 +49,8 @@ func TestHTTPDoErrorsOmitBeaconAddr(t *testing.T) {
 		"malformed address": "http://user:" + password + "@host:port/rpc/" + apiKey,
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, _, err := httpDo(t.Context(), http.DefaultClient, http.MethodPost, unmaskedAddr{addr}, payloadAttestationsPath, nil, contentTypeJSON, "", nil)
-			require.ErrorContains(t, err, http.MethodPost+" "+payloadAttestationsPath)
+			_, _, err := gloasHTTPDo(t.Context(), http.MethodPost, unmaskedAddr{addr}, path, nil, contentTypeSSZ, "")
+			require.ErrorContains(t, err, http.MethodPost+" "+path)
 			require.NotContains(t, err.Error(), password)
 			require.NotContains(t, err.Error(), apiKey)
 		})
@@ -75,17 +64,4 @@ func TestUnmaskedAddrString(t *testing.T) {
 	addr := unmaskedAddr{raw}
 	require.Equal(t, raw, addr.UnmaskedAddress())
 	require.Equal(t, "http://user:xxxxx@host:5052/xxxxx", fmt.Sprint(addr))
-}
-
-func TestIsAlreadyKnown(t *testing.T) {
-	require.False(t, isAlreadyKnown(nil))
-	require.False(t, isAlreadyKnown(errors.New("some other error")))
-	require.False(t, isAlreadyKnown(&httpStatusError{status: http.StatusBadRequest, body: "invalid block"}))
-	// Lighthouse's equivocation rejection: a conflicting block, not a repeat, so it must stay an error.
-	require.False(t, isAlreadyKnown(&httpStatusError{status: http.StatusBadRequest, body: `{"code":400,"message":"BAD_REQUEST: proposal for this slot and proposer has already been seen","stacktraces":[]}`}))
-	require.True(t, isAlreadyKnown(&httpStatusError{status: http.StatusInternalServerError, body: `{"message":"BLOCK_ERROR_ALREADY_KNOWN"}`}))
-	require.True(t, isAlreadyKnown(&httpStatusError{status: http.StatusInternalServerError, body: `{"message":"EXECUTION_PAYLOAD_ENVELOPE_ERROR_ALREADY_KNOWN"}`}))
-	require.True(t, isAlreadyKnown(&httpStatusError{status: http.StatusBadRequest, body: "block already known"}))
-	// Lighthouse with --http-duplicate-block-status set to a non-2xx.
-	require.True(t, isAlreadyKnown(&httpStatusError{status: http.StatusConflict, body: `{"code":409,"message":"duplicate block","stacktraces":[]}`}))
 }

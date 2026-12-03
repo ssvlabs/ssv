@@ -13,7 +13,7 @@ import (
 // canonical, fork-maintained Ethereum types (progressive-SSZ correct) — rather than hand-rolled here, and
 // the SSV wire types shared with other implementations (the §2 consensus value and the §6 blinded
 // envelope) from ssv-spec. Only the §4 consensus value (GloasProposalData) and the SSV-node types
-// (BuilderConfig, PTCDuty, ...) live in this package.
+// (BuilderConfig, PTCDuties, ...) live in this package.
 type (
 	BeaconBlock                    = eth2gloas.BeaconBlock
 	BeaconBlockBody                = eth2gloas.BeaconBlockBody
