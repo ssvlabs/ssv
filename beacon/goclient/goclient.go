@@ -78,6 +78,9 @@ type Client interface {
 	eth2client.BlindedProposalSubmitter
 	eth2client.ProposerPreferencesSubmitter
 	eth2client.BuilderPreferencesSubmitter
+	eth2client.PayloadAttestationDataProvider
+	eth2client.PayloadAttestationMessagesSubmitter
+	eth2client.ExecutionPayloadEnvelopeSubmitter
 }
 
 type MultiClient interface {
@@ -94,6 +97,7 @@ type MultiClient interface {
 	eth2client.AttesterDutiesProvider
 	eth2client.ProposerDutiesProvider
 	eth2client.ProposerDutiesV2Provider
+	eth2client.PTCDutiesProvider
 	eth2client.SyncCommitteeDutiesProvider
 	eth2client.NodeSyncingProvider
 	eth2client.ProposalProvider
@@ -140,8 +144,8 @@ type GoClient struct {
 	clients     []Client
 	multiClient MultiClient
 
-	// clientAddresses holds each client's address for the hand-rolled Gloas requests, which can't be sent to
-	// the log-masked Client.Address(). Drop it once those requests become typed go-eth2-client calls.
+	// clientAddresses holds each client's address for the hand-rolled Gloas block production, which can't be
+	// sent to the log-masked Client.Address().
 	clientAddresses map[Client]unmaskedAddr
 
 	syncDistanceTolerance phase0.Slot
@@ -388,8 +392,8 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 }
 
 // normalizeBeaconAddr ensures the configured beacon address carries an http(s) scheme, mirroring
-// go-eth2-client's parseAddress. eth2clienthttp normalizes internally, but the hand-rolled Gloas/PTC
-// requests concatenate this stored address into request URLs, so a scheme-less config (e.g. "host:port")
+// go-eth2-client's parseAddress. eth2clienthttp normalizes internally, but the hand-rolled Gloas block
+// production concatenates this stored address into request URLs, so a scheme-less config (e.g. "host:port")
 // would otherwise fail http.NewRequest. Basic-auth credentials and any path prefix are preserved.
 func normalizeBeaconAddr(addr string) string {
 	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {

@@ -31,3 +31,21 @@ func TestResponseStatusCode(t *testing.T) {
 		})
 	}
 }
+
+func TestIsAlreadyKnown(t *testing.T) {
+	rejection := func(status int, body string) error {
+		// As go-eth2-client's publish calls return it.
+		return errors.Join(errors.New("failed to submit proposal"), &api.Error{StatusCode: status, Data: []byte(body)})
+	}
+
+	require.False(t, isAlreadyKnown(nil))
+	require.False(t, isAlreadyKnown(errors.New("some other error")))
+	require.False(t, isAlreadyKnown(rejection(http.StatusBadRequest, "invalid block")))
+	// Lighthouse's equivocation rejection: a conflicting block, not a repeat, so it must stay an error.
+	require.False(t, isAlreadyKnown(rejection(http.StatusBadRequest, `{"code":400,"message":"BAD_REQUEST: proposal for this slot and proposer has already been seen","stacktraces":[]}`)))
+	require.True(t, isAlreadyKnown(rejection(http.StatusInternalServerError, `{"message":"BLOCK_ERROR_ALREADY_KNOWN"}`)))
+	require.True(t, isAlreadyKnown(rejection(http.StatusInternalServerError, `{"message":"EXECUTION_PAYLOAD_ENVELOPE_ERROR_ALREADY_KNOWN"}`)))
+	require.True(t, isAlreadyKnown(rejection(http.StatusBadRequest, "block already known")))
+	// Lighthouse with --http-duplicate-block-status set to a non-2xx.
+	require.True(t, isAlreadyKnown(rejection(http.StatusConflict, `{"code":409,"message":"duplicate block","stacktraces":[]}`)))
+}

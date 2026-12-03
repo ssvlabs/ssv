@@ -40,12 +40,12 @@ func testProposerPreferences() []*gloas.SignedProposerPreferences {
 // is enough.
 func TestSubmitProposerPreferences(t *testing.T) {
 	prefs := testProposerPreferences()
-	accepting := []*preferencesNode{
-		newPreferencesNode(t, proposerPreferencesRoute, http.StatusOK),
-		newPreferencesNode(t, proposerPreferencesRoute, http.StatusOK),
+	accepting := []*fakeNode{
+		newStatusNode(t, proposerPreferencesRoute, http.StatusOK),
+		newStatusNode(t, proposerPreferencesRoute, http.StatusOK),
 	}
-	failing := newPreferencesNode(t, proposerPreferencesRoute, http.StatusInternalServerError)
-	client := newPreferencesClient(t, accepting[0], failing, accepting[1])
+	failing := newStatusNode(t, proposerPreferencesRoute, http.StatusInternalServerError)
+	client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
 
 	require.NoError(t, client.SubmitProposerPreferences(t.Context(), prefs))
 
@@ -65,11 +65,11 @@ func TestSubmitProposerPreferences(t *testing.T) {
 // A beacon node without the route (predating the merged beacon-APIs#608 endpoint) is flagged as lacking
 // the endpoint; other failures are not.
 func TestSubmitProposerPreferencesFailures(t *testing.T) {
-	err := newPreferencesClient(t, newPreferencesNode(t, proposerPreferencesRoute, http.StatusNotFound)).
+	err := newFakeNodeClient(t, newStatusNode(t, proposerPreferencesRoute, http.StatusNotFound)).
 		SubmitProposerPreferences(t.Context(), testProposerPreferences())
 	require.ErrorContains(t, err, "beacon node lacks the gloas proposer_preferences endpoint (beacon-APIs#608)")
 
-	err = newPreferencesClient(t, newPreferencesNode(t, proposerPreferencesRoute, http.StatusInternalServerError)).
+	err = newFakeNodeClient(t, newStatusNode(t, proposerPreferencesRoute, http.StatusInternalServerError)).
 		SubmitProposerPreferences(t.Context(), testProposerPreferences())
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "beacon node lacks")

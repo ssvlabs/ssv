@@ -114,9 +114,7 @@ type ProposerPreferencesCalls interface {
 }
 
 // GloasProposerCalls is the beacon-node surface for producing and publishing Gloas (ePBS) blocks
-// (SIP #94 §4). These are hand-rolled over HTTP against the merged produce-block-v4 / publish endpoints
-// (beacon-APIs#580) plus the direct-builder produceBlockV4 POST (beacon-APIs#630): go-eth2-client's ePBS
-// proposal call is the pre-#630 GET, with no typed equivalent for the POST body or the Eth-Builder-Url echo.
+// (SIP #94 §4).
 type GloasProposerCalls interface {
 	// GetGloasBeaconBlock produces a Gloas beacon block for the slot via produceBlockV4 with
 	// include_payload=true (SIP #94 §6): a self-build response also carries the envelope, blobs, and KZG
@@ -131,8 +129,7 @@ type GloasProposerCalls interface {
 	SubmitGloasBeaconBlock(ctx context.Context, block *gloas.SignedBeaconBlock, builderURL string) error
 }
 
-// GloasEnvelopeCalls is the beacon-node surface for publishing the §6 reveal (SIP #94 §6). Like the block
-// calls, it is hand-rolled over HTTP against the merged beacon-APIs#624 endpoint.
+// GloasEnvelopeCalls is the beacon-node surface for publishing the §6 reveal (SIP #94 §6).
 type GloasEnvelopeCalls interface {
 	// SubmitExecutionPayloadEnvelope publishes the threshold-signed envelope with its blobs and KZG proofs.
 	SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error

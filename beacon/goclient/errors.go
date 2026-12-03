@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/attestantio/go-eth2-client/api"
 )
@@ -34,7 +35,7 @@ func isMethodOrPathMissing(err error) bool {
 
 // responseStatusCode returns the HTTP status of a beacon-API error response, or 0 when err carries none.
 // It reads both transports this package speaks: go-eth2-client's typed *api.Error, and the
-// *httpStatusError of the hand-rolled Gloas requests.
+// *httpStatusError of the hand-rolled Gloas block production.
 func responseStatusCode(err error) int {
 	var apiErr *api.Error
 	if errors.As(err, &apiErr) {
@@ -45,4 +46,19 @@ func responseStatusCode(err error) int {
 		return statusErr.status
 	}
 	return 0
+}
+
+// isAlreadyKnown reports whether err is a beacon node refusing a published object it already has. Most
+// beacon nodes answer a repeat with a 2xx, and beacon-APIs has no standard code for those that don't, so
+// match on the message: Lodestar's 500 "BLOCK_ERROR_ALREADY_KNOWN" (before v1.47) and
+// "EXECUTION_PAYLOAD_ENVELOPE_ERROR_ALREADY_KNOWN" (before v1.46), and Lighthouse's "duplicate block" when
+// --http-duplicate-block-status is not a 2xx.
+func isAlreadyKnown(err error) bool {
+	var apiErr *api.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	body := strings.ToLower(string(apiErr.Data))
+	return strings.Contains(body, "already known") || strings.Contains(body, "already_known") ||
+		strings.Contains(body, "duplicate block")
 }
