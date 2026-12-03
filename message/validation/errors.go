@@ -42,6 +42,7 @@ func (e Error) Error() string {
 const (
 	validationTimeoutReason  = "validation_timeout"
 	validationCanceledReason = "validation_canceled"
+	validationPanicReason    = "validation_panic"
 )
 
 func (e Error) Reject() bool {
@@ -73,7 +74,8 @@ var (
 	ErrValidatorLiquidated              = Error{text: "validator is liquidated"}
 	ErrValidatorNotAttesting            = Error{text: "validator is not attesting"}
 	ErrEarlySlotMessage                 = Error{text: "message was sent before slot starts"}
-	ErrLateSlotMessage                  = Error{text: "current time is above duty's start +34(committee, aggregator, and aggregator committee) or +3(proposer, sync committee contribution) slots"}
+	ErrSlotTooFarAhead                  = Error{text: "slot is too far in the future"}
+	ErrLateSlotMessage                  = Error{text: "current time is above duty's start +34 (committee, aggregator, aggregator committee), +3 (proposer, sync committee contribution, PTC attestation) or +2 (proposer preferences) slots"}
 	ErrSlotAlreadyAdvanced              = Error{text: "signer has already advanced to a later slot"}
 	ErrRoundAlreadyAdvanced             = Error{text: "signer has already advanced to a later round"}
 	ErrPubSubDataTooBig                 = Error{text: "pub-sub message data too big"}
@@ -91,6 +93,16 @@ var (
 	ErrDifferentProposalData            = Error{text: "got different proposal data"}
 	ErrDecidedMessageWithTooFewSigners  = Error{text: "got decided message with too few signers (same number or less)"}
 	ErrValidatorRegistrationRetired     = Error{text: "validator registrations ended with the Gloas fork"}
+	// Ignored rather than rejected until all nodes enforce this rule, since older nodes still relay such
+	// commits. Switch to reject once everyone has upgraded.
+	ErrUnexpectedDataRound = Error{text: "data round unexpected for commit message"}
+	// Ignored for now rather than rejected, since older nodes still relay padded messages.
+	// Move to the rejected block once all nodes enforce it.
+	ErrMsgIDPadding = Error{text: "non-zero message ID padding"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrUnpreparedRoundChangeWithFullData = Error{text: "unprepared round change with full data"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrMissingFullData = Error{text: "proposal, prepared round change or decided message without full data"}
 )
 
 // Messages with these errors are rejected (regardless of what peer they come from).

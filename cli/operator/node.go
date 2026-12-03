@@ -46,6 +46,7 @@ import (
 	"github.com/ssvlabs/ssv/operator/validator/metadata"
 	"github.com/ssvlabs/ssv/operator/validators"
 	beaconprotocol "github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
+	"github.com/ssvlabs/ssv/protocol/v2/message"
 	qbftcontroller "github.com/ssvlabs/ssv/protocol/v2/qbft/controller"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
@@ -246,9 +247,9 @@ func newNode(
 		return nil, err
 	}
 	operatorPrivKey := identity.privKey
-	operatorPrivKeyPEM := identity.privKeyPEM
+	operatorPrivKeyBase64 := identity.privKeyBase64
 	ssvSignerClient := identity.ssvSigner
-	operatorPubKeyBase64 := identity.pubKeyB64
+	operatorPubKeyBase64 := identity.pubKeyBase64
 
 	cfg.DBOptions.Ctx = ctx
 	db, err := openNodeDB(logger, cfg, res, networkConfig.Beacon, operatorPrivKey)
@@ -274,8 +275,8 @@ func newNode(
 				return nil, fmt.Errorf("could not save base64-encoded operator public key: %w", err)
 			}
 		} else {
-			if err := ensureOperatorPrivateKey(nodeStorage, operatorPrivKey, operatorPrivKeyPEM); err != nil {
-				return nil, fmt.Errorf("could not save operator private key: %w", err)
+			if err := ensureOperatorPrivateKey(logger, nodeStorage, operatorPrivKey, operatorPrivKeyBase64); err != nil {
+				return nil, fmt.Errorf("could not check operator private key: %w", err)
 			}
 		}
 
@@ -356,21 +357,9 @@ func newNode(
 		decidedStreamPublisherFn = decided.NewDecidedListener(logger, networkConfig, ws, nodeStorage.ValidatorStore())
 	}
 
-	storageRoles := []spectypes.BeaconRole{
-		spectypes.BNRoleAttester,
-		spectypes.BNRoleProposer,
-		spectypes.BNRoleSyncCommittee,
-		spectypes.BNRoleAggregator,
-		spectypes.BNRoleSyncCommitteeContribution,
-		spectypes.BNRoleValidatorRegistration,
-		spectypes.BNRoleVoluntaryExit,
-		spectypes.BNRolePTCAttester,
-		spectypes.BNRoleProposerPreferences,
-	}
-
 	storageMap := ibftstorage.NewStores()
 
-	for _, storageRole := range storageRoles {
+	for _, storageRole := range message.BeaconRoles() {
 		s := ibftstorage.New(logger, db, storageRole)
 		storageMap.Add(storageRole, s)
 	}
