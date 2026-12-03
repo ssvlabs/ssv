@@ -822,8 +822,8 @@ github.com/spf13/viper v1.0.0/go.mod h1:A8kyI5cUJhb8N+3pkfONlcEcZbueH6nhAm0Fq7Sr
 github.com/spf13/viper v1.8.1/go.mod h1:o0Pch8wJ9BVSWGQMbra6iw0oQ5oktSIBaujf1rJH9Ns=
 github.com/ssvlabs/eth2-key-manager v1.5.7-0.20260901124029-39a18877e131 h1:qafgob3ZWLi/m0ABHKYW+E3UCWaNF0NIwujUxb0fufs=
 github.com/ssvlabs/eth2-key-manager v1.5.7-0.20260901124029-39a18877e131/go.mod h1:tjzhmMzrc0Lzc/OMW1h9Mz8AhmKH7FQC/nFiMNJ0bd8=
-github.com/ssvlabs/go-eth2-client v0.6.31-0.20261111102804-718d8acfd021 h1:ZHBD3ftoY0t7ag1wV6aejMB2y6njSsyw6aBQK/d6hJw=
-github.com/ssvlabs/go-eth2-client v0.6.31-0.20261111102804-718d8acfd021/go.mod h1:IcbypY5iD/c/T5OLWVuZyWS8kM8HXkGc0ZW12uikfys=
+github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a h1:0KN9sj5Us0WVFcqr1NLqTc7xBRYE8HlIBGZNvOR/rKA=
+github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a/go.mod h1:IcbypY5iD/c/T5OLWVuZyWS8kM8HXkGc0ZW12uikfys=
 github.com/ssvlabs/ssv-spec v1.2.3-0.20261126175247-910d655153a9 h1:XyQFzH129jjbL9irx/J0HVd1p6iwSJhsHKwVhBUo0ZA=
 github.com/ssvlabs/ssv-spec v1.2.3-0.20261126175247-910d655153a9/go.mod h1:21yIyz7OFz7t0w4K4EpQoFNuZc/s833F71mAyz3EhO4=
 github.com/status-im/keycard-go v0.2.0 h1:QDLFswOQu1r5jsycloeQh3bVU8n/NatHHaZobtDnDzA=

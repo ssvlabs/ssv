@@ -8,7 +8,7 @@ require (
 	github.com/OffchainLabs/go-bitfield v0.0.0-20260504143531-5cbb6d0f5f2e
 	github.com/RoaringBitmap/roaring/v2 v2.10.0
 	github.com/aquasecurity/table v1.8.0
-	github.com/attestantio/go-eth2-client v0.30.3
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/brianvoe/gofakeit/v7 v7.2.1
 	github.com/btcsuite/btcd/btcec/v2 v2.3.4
 	github.com/cespare/xxhash/v2 v2.3.0
@@ -291,9 +291,9 @@ replace github.com/google/flatbuffers => github.com/google/flatbuffers v1.11.0
 // Renovate is disabled for this module in .github/renovate.json; re-enable it there if this replace is removed.
 replace github.com/dgraph-io/ristretto => github.com/dgraph-io/ristretto v0.1.1-0.20211108053508-297c39e6640f
 
-// SSV fork of go-eth2-client (its fork branch): upstream v0.30.3, which includes Gloas, plus SSV-specific changes.
+// SSV fork of go-eth2-client (its fork branch): upstream v0.30.4, which includes Gloas, plus SSV-specific changes.
 // Renovate is disabled for both module paths in .github/renovate.json; re-enable them there if this replace is removed.
-replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261111102804-718d8acfd021
+replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a
 
 // Renovate is disabled for own modules in .github/renovate.json; re-enable it there if this replace is removed.
 replace github.com/ssvlabs/ssv/ssvsigner => ./ssvsigner

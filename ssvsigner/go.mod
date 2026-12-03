@@ -18,7 +18,7 @@ toolchain go1.26.10
 require (
 	github.com/OffchainLabs/go-bitfield v0.0.0-20260504143531-5cbb6d0f5f2e
 	github.com/alecthomas/kong v1.8.1
-	github.com/attestantio/go-eth2-client v0.30.3
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/carlmjohnson/requests v0.24.3
 	github.com/ethereum/go-ethereum v1.17.8
 	github.com/fasthttp/router v1.5.4
@@ -119,4 +119,4 @@ require (
 )
 
 // Renovate is disabled for both module paths in ../.github/renovate.json; re-enable them there if this replace is removed.
-replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261111102804-718d8acfd021
+replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a
