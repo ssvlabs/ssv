@@ -33,6 +33,23 @@ func TestBeacon_IsGloas(t *testing.T) {
 	require.True(t, scheduled.IsGloas(101))
 }
 
+// TestNetworkWithGloas keeps the forks in order: ForkAtEpoch names Gloas exactly where IsGloas holds, even
+// with Gloas scheduled before TestNetwork's other forks, and the epochs before Gloas keep TestNetwork's forks.
+func TestNetworkWithGloas_KeepsForksInOrder(t *testing.T) {
+	for _, gloasEpoch := range []phase0.Epoch{0, 3, 6, 10} {
+		cfg := TestNetworkWithGloas(gloasEpoch).Beacon
+		for epoch := phase0.Epoch(0); epoch <= 12; epoch++ {
+			version, _ := cfg.ForkAtEpoch(epoch)
+			require.Equal(t, cfg.IsGloas(epoch), version == DataVersionGloas, "gloas at %d, epoch %d: %s", gloasEpoch, epoch, version)
+			if epoch < gloasEpoch {
+				want, _ := TestNetwork.ForkAtEpoch(epoch)
+				require.Equal(t, want, version, "gloas at %d, epoch %d", gloasEpoch, epoch)
+			}
+		}
+	}
+	require.Equal(t, phase0.Epoch(6), TestNetwork.Beacon.Forks[spec.DataVersionFulu].Epoch, "TestNetwork itself is unchanged")
+}
+
 func TestBeacon_GloasForkEpoch(t *testing.T) {
 	_, ok := (&Beacon{Forks: map[spec.DataVersion]phase0.Fork{}}).GloasForkEpoch()
 	require.False(t, ok)

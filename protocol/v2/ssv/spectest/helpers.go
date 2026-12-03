@@ -50,10 +50,7 @@ func testNetworkConfig(needsAggregator bool) *networkconfig.Network {
 // config the ssvtesting constructors build with, or the config-embedding post-state roots diverge
 // (see gloasSpecRunnerSkipReason).
 func gloasTestBeaconConfig() *networkconfig.Beacon {
-	beaconCfg := *networkconfig.TestNetwork.Beacon
-	beaconCfg.Forks = maps.Clone(beaconCfg.Forks)
-	beaconCfg.Forks[networkconfig.DataVersionGloas] = phase0.Fork{Epoch: specGloasForkEpoch}
-	return &beaconCfg
+	return networkconfig.TestNetworkWithGloas(specGloasForkEpoch).Beacon
 }
 
 func decodeDutyFromMap(m map[string]any) (spectypes.Duty, error) {
