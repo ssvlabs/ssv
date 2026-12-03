@@ -76,6 +76,8 @@ type Client interface {
 	eth2client.NodeVersionProvider
 	eth2client.NodeClientProvider
 	eth2client.BlindedProposalSubmitter
+	eth2client.ProposerPreferencesSubmitter
+	eth2client.BuilderPreferencesSubmitter
 }
 
 type MultiClient interface {
@@ -91,6 +93,7 @@ type MultiClient interface {
 	eth2client.SyncCommitteeSubscriptionsSubmitter
 	eth2client.AttesterDutiesProvider
 	eth2client.ProposerDutiesProvider
+	eth2client.ProposerDutiesV2Provider
 	eth2client.SyncCommitteeDutiesProvider
 	eth2client.NodeSyncingProvider
 	eth2client.ProposalProvider

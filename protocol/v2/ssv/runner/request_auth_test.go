@@ -164,7 +164,7 @@ func TestProposerPreferencesRunner_requestAuthConvergence(t *testing.T) {
 	submittedURLs := make([]string, 0, 3) // the three configured builders asserted below
 	for _, batch := range bn.submittedBuilderPrefs {
 		for _, e := range batch {
-			submittedURLs = append(submittedURLs, e.URL)
+			submittedURLs = append(submittedURLs, string(e.URL))
 			require.NotNil(t, e.Auth, "each submitted preference carries the reconstructed auth")
 		}
 	}
@@ -342,6 +342,7 @@ func TestProposerPreferencesRunner_requestAuthAfterPreferenceSuccess(t *testing.
 // URL masked, while the builder-preferences submit still gets it verbatim.
 func TestProposerPreferencesRunner_requestAuthLogsRedactedURL(t *testing.T) {
 	const password, apiKey = "s3cret-password", "s3cret-api-key"
+	const maxExecutionPayment = 1_000_000_000 // Gwei
 	builderURL := "https://user:" + password + "@builder-a.example.com/rpc/" + apiKey
 
 	keySet := spectestingutils.Testing4SharesSet()
@@ -362,7 +363,7 @@ func TestProposerPreferencesRunner_requestAuthLogsRedactedURL(t *testing.T) {
 		},
 		FeeRecipientProvider: fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xfe}},
 		GasLimit:             36_000_000,
-		Builders:             gloas.BuilderConfig{Entries: []gloas.BuilderEntry{{URL: builderURL}}},
+		Builders:             gloas.BuilderConfig{Entries: []gloas.BuilderEntry{{URL: builderURL, MaxExecutionPayment: maxExecutionPayment}}},
 		RequestAuthCache:     cache,
 	})
 	require.NoError(t, err)
@@ -411,7 +412,10 @@ func TestProposerPreferencesRunner_requestAuthLogsRedactedURL(t *testing.T) {
 
 	require.Len(t, bn.submittedBuilderPrefs, 1)
 	require.Len(t, bn.submittedBuilderPrefs[0], 1)
-	require.Equal(t, builderURL, bn.submittedBuilderPrefs[0][0].URL, "the builder-preferences submit gets the URL verbatim")
+	submitted := bn.submittedBuilderPrefs[0][0]
+	require.Equal(t, builderURL, string(submitted.URL), "the builder-preferences submit gets the URL verbatim")
+	require.Equal(t, phase0.Gwei(maxExecutionPayment), submitted.MaxExecutionPayment)
+	require.Equal(t, phase0.BLSPubKey(share.ValidatorPubKey), submitted.ProposerPubkey)
 }
 
 // A re-emission that concludes immediately (unchanged preference → not-required, e.g. an
