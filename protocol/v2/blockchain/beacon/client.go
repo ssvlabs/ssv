@@ -96,11 +96,10 @@ type PTCCalls interface {
 }
 
 // ProposerPreferencesCalls is the beacon-node surface for Gloas (ePBS) proposer preferences (SIP #94 §5)
-// and the direct-builder preferences the §5 dispatcher submits (beacon-APIs#630). go-eth2-client has
-// no calls for these endpoints, so they are hand-rolled over HTTP.
+// and the direct-builder preferences the §5 dispatcher submits (beacon-APIs#630).
 type ProposerPreferencesCalls interface {
 	// ProposerDutiesDependentRoot returns the proposer-duties dependent root for the epoch — the
-	// seed the proposer-lookahead is pinned to. go-eth2-client drops it, so it's fetched via raw HTTP.
+	// seed the proposer-lookahead is pinned to.
 	ProposerDutiesDependentRoot(ctx context.Context, epoch phase0.Epoch) (phase0.Root, error)
 	// LastProposerDutiesDependentRoot returns the root the epoch's last successful
 	// ProposerDutiesDependentRoot call returned, while it is still remembered (the proposer lookahead).
