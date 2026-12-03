@@ -709,9 +709,9 @@ func TestScheduler_Committee_Reorg_Previous_Epoch_Transition_Indices_Changed_Att
 		waitForNoActionCommittee(t, fetchDutiesCall, executeDutiesCall, noActionTimeout)
 
 		// STEP 5: trigger indices change
+		attDuties.Delete(phase0.Epoch(2))
 		scheduler.indicesChgCh <- struct{}{}
 		waitForNoActionCommittee(t, fetchDutiesCall, executeDutiesCall, noActionTimeout)
-		attDuties.Delete(phase0.Epoch(2))
 
 		// STEP 6: wait for attester duties to be re-fetched for the current epoch
 		waitForSlotN(scheduler.netCfg.Beacon, phase0.Slot(testSlotsPerEpoch*2+1))
