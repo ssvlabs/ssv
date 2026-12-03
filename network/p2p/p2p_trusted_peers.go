@@ -2,6 +2,7 @@ package p2pv1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,17 +11,22 @@ import (
 
 	p2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/utils/async"
 )
 
-// trustedPeersRedialInterval is how often the node re-dials the trusted peers it isn't connected to.
-const trustedPeersRedialInterval = 30 * time.Second
+const (
+	// trustedPeersRedialInterval is how often the node re-dials the trusted peers it isn't connected to.
+	trustedPeersRedialInterval = 30 * time.Second
+	// trustedPeerTag is the tag the trusted peers are protected under in libp2p's connection manager.
+	trustedPeerTag = "trusted"
+)
 
-// parseTrustedPeers parses Config.TrustedPeers, each a comma-separated list of multiaddrs ending in a peer ID, into
-// trustedPeers, merging the addresses of a peer listed more than once.
+// parseTrustedPeers parses Config.TrustedPeers into trustedPeers. Each entry is a comma-separated list of multiaddrs
+// ending in /p2p/<peer ID>; a peer listed more than once gets all of its addresses.
 func (n *p2pNetwork) parseTrustedPeers() error {
 	n.trustedPeers = make(map[peer.ID]peer.AddrInfo)
 	for _, addrs := range n.cfg.TrustedPeers {
@@ -38,7 +44,7 @@ func (n *p2pNetwork) parseTrustedPeers() error {
 	return nil
 }
 
-// isTrustedPeer reports whether id is one of the node's TrustedPeers.
+// isTrustedPeer reports whether id is one of the trusted peers.
 func (n *p2pNetwork) isTrustedPeer(id peer.ID) bool {
 	_, ok := n.trustedPeers[id]
 	return ok
@@ -52,8 +58,8 @@ func (n *p2pNetwork) untrustedPeers(peers []peer.ID) []peer.ID {
 	return slices.DeleteFunc(slices.Clone(peers), n.isTrustedPeer)
 }
 
-// keepTrustedPeersConnected dials the trusted peers once startDelay has passed, and from then on, every interval,
-// re-dials any of them the node isn't connected to, until the network closes.
+// keepTrustedPeersConnected dials the trusted peers after startDelay, then re-dials any disconnected one every
+// interval, until the network closes.
 func (n *p2pNetwork) keepTrustedPeersConnected(startDelay, interval time.Duration) {
 	if len(n.trustedPeers) == 0 {
 		return
@@ -69,8 +75,9 @@ func (n *p2pNetwork) keepTrustedPeersConnected(startDelay, interval time.Duratio
 	}()
 }
 
-// dialTrustedPeers dials every trusted peer the node isn't connected to, and waits for the dials to end. An address
-// that keeps failing isn't re-dialed every time: libp2p backs off dialing it, for up to 5 minutes.
+// dialTrustedPeers dials every trusted peer the node isn't connected to, and waits for the dials to finish. A failed
+// dial is logged as a warning; libp2p then backs off re-dialing the address, for up to 5 minutes, and a dial skipped
+// for the backoff is logged at debug level.
 func (n *p2pNetwork) dialTrustedPeers() {
 	h := n.Host()
 	var wg sync.WaitGroup
@@ -81,12 +88,18 @@ func (n *p2pNetwork) dialTrustedPeers() {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(n.ctx, connectTimeout)
 			defer cancel()
-			if err := h.Connect(ctx, addrInfo); err != nil {
-				n.logger.Debug("could not connect to trusted peer",
-					fields.PeerID(id),
-					zap.Stringers("addrs", addrInfo.Addrs),
-					zap.Error(err))
+			err := h.Connect(ctx, addrInfo)
+			if err == nil || n.ctx.Err() != nil { // connected, or the network is closing
+				return
 			}
+			level := zap.WarnLevel
+			if errors.Is(err, swarm.ErrDialBackoff) {
+				level = zap.DebugLevel
+			}
+			n.logger.Log(level, "could not connect to trusted peer",
+				fields.PeerID(id),
+				zap.Stringers("addrs", addrInfo.Addrs),
+				zap.Error(err))
 		})
 	}
 	wg.Wait()

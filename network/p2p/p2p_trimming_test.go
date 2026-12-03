@@ -248,8 +248,8 @@ func TestChoosePeersToTrim_SkipsTrustedPeers(t *testing.T) {
 	assert.Equal(t, map[peer.ID]struct{}{valuablePeer.ID(): {}}, trimmed)
 }
 
-// TestPeersTrimming_KeepsTrustedPeers puts a trusted and an untrusted peer in the same position for each way a
-// trimming round drops a peer before choosing any to trim, and requires the round to drop only the untrusted one.
+// TestPeersTrimming_KeepsTrustedPeers runs a trimming round with a trusted and an untrusted peer alike, once for each
+// way the round drops peers before choosing which to trim, and requires only the untrusted one to go.
 func TestPeersTrimming_KeepsTrustedPeers(t *testing.T) {
 	ctx := t.Context()
 	localHost := newTestHost(t)

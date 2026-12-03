@@ -55,8 +55,8 @@ const (
 	peersReportingInterval          = 60 * time.Second
 	peerIdentitiesReportingInterval = 5 * time.Minute
 	topicsReportingInterval         = 60 * time.Second
-	// dialStartDelay is how long a starting node waits before dialing any peer, for its own subnets to be subscribed
-	// to and updated first: the handshake hands them to the peer, which may drop a peer sharing none of its subnets.
+	// dialStartDelay delays a starting node's first dials until its subnets are set: its handshake sends them, and a
+	// peer may drop a node sharing none of its subnets.
 	dialStartDelay = 8 * time.Second
 )
 
@@ -107,8 +107,8 @@ type p2pNetwork struct {
 	msgValidator    validation.MessageValidator
 	connHandler     connections.ConnHandler
 	connGater       connmgrcore.ConnectionGater
-	// trustedPeers holds Config.TrustedPeers by peer ID; it doesn't change once New returns. The node re-dials these
-	// peers whenever they disconnect, and never drops one over the peer limits, a bad score or trimming.
+	// trustedPeers is Config.TrustedPeers by peer ID, fixed once New returns. The node re-dials them whenever they
+	// disconnect, and never drops one over the peer limits, a bad score or trimming.
 	trustedPeers map[peer.ID]peer.AddrInfo
 
 	state int32

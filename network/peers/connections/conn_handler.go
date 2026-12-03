@@ -42,8 +42,8 @@ type connHandler struct {
 	isTrustedPeer       IsTrustedPeerF
 }
 
-// NewConnHandler creates a new connection handler. It keeps the peers isTrustedPeer reports even past the peers
-// limit or sharing no subnet with the node.
+// NewConnHandler creates a new connection handler. It keeps a peer isTrustedPeer reports even past the peers limit,
+// or sharing no subnet with the node.
 func NewConnHandler(
 	ctx context.Context,
 	logger *zap.Logger,
