@@ -48,7 +48,7 @@ func (n *p2pNetwork) startDiscovery() error {
 		return err
 	}
 
-	// Spawn a goroutine to deduplicate discovered peers by peer ID.
+	// Spawn a goroutine to store discovered peers in the pool, which keeps one entry per peer.
 	connectorProposals := make(chan discovery.DiscoveredPeer, connectorQueueSize)
 	go n.bootstrapDiscovery(connectorProposals)
 	go func() {
@@ -175,8 +175,8 @@ func (n *p2pNetwork) startDiscovery() error {
 			)
 		}
 
-		// Forward the selected peers for connection, incrementing their retry counters; markTried skips any
-		// whose pool entry changed after selection.
+		// Forward the selected peers for connection, counting each attempt; markTried skips a peer whose entry has
+		// since been removed or moved to another address.
 		proposed := 0
 		for _, p := range peersToConnect {
 			if n.markTried(p) {
@@ -199,11 +199,11 @@ func (n *p2pNetwork) startDiscovery() error {
 	return nil
 }
 
-// addDiscoveredPeer stores p, a peer discovery passed on, in the pool. checkPeer passes on only records newer than
-// the pooled one, but it checks the pool before this goroutine, which may be behind, has stored the earlier records,
-// so the comparison is repeated here: an older record than the pooled one is dropped. A newer record at the same
-// address only updates the entry's sequence number, keeping its retry count; one at another address replaces it.
-// An mDNS peer has no record, so its sequence number is always 0 and never older than the pooled one.
+// addDiscoveredPeer stores p, a peer discovery passed on, in the pool. checkPeer passes on only records newer than the
+// pooled one, but it may check before earlier records reach the pool, so the check is repeated here: p is dropped if
+// its record is older. Otherwise, at the pooled address, p only updates the entry's sequence number, keeping its retry
+// count; at another address, p replaces the entry. Equal sequence numbers don't count as older, so that a peer without
+// a record (sequence number 0) can still move.
 func (n *p2pNetwork) addDiscoveredPeer(p discovery.DiscoveredPeer) {
 	n.discoveredPeersMu.Lock()
 	defer n.discoveredPeersMu.Unlock()
@@ -222,18 +222,19 @@ func (n *p2pNetwork) addDiscoveredPeer(p discovery.DiscoveredPeer) {
 	}
 }
 
-// markTried counts a connection attempt to p, a pool entry copied during selection. It returns false and
-// changes nothing if the entry has since been removed or updated from a newer record: writing p back would undo that.
+// markTried counts a connection attempt to p, which selection copied from the pool, in p's current pool entry. It
+// reports whether to make the attempt: not if the entry has since been removed or moved to another address.
 func (n *p2pNetwork) markTried(p discovery.DiscoveredPeer) bool {
 	n.discoveredPeersMu.Lock()
 	defer n.discoveredPeersMu.Unlock()
 
-	if current, ok := n.discoveredPeersPool.Get(p.ID); !ok || current.Seq != p.Seq {
+	current, ok := n.discoveredPeersPool.Get(p.ID)
+	if !ok || !slices.EqualFunc(current.Addrs, p.Addrs, ma.Multiaddr.Equal) {
 		return false
 	}
-	p.Tries++
-	p.LastTry = time.Now()
-	n.discoveredPeersPool.Set(p.ID, p)
+	current.Tries++
+	current.LastTry = time.Now()
+	n.discoveredPeersPool.Set(p.ID, current)
 	return true
 }
 

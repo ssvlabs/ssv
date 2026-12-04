@@ -220,7 +220,7 @@ func TestBootstrap_MovedPeerReplacesStaleAddress(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				// Adds every peer it's handed to the pool. p2p's startDiscovery also compares the records it stores,
+				// Adds every peer it's handed to the pool. p2p's addDiscoveredPeer also compares the records it stores,
 				// which doesn't change the outcome here, as each record is stored before the next one is checked.
 				assert.NoError(t, dvs.Bootstrap(func(e PeerEvent) {
 					dvs.discoveredPeersPool.Set(e.AddrInfo.ID, DiscoveredPeer{AddrInfo: e.AddrInfo, Seq: e.Node.Seq()})

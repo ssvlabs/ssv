@@ -139,7 +139,8 @@ type p2pNetwork struct {
 	// the best candidates to connect to.
 	discoveredPeersPool *ttl.Map[peer.ID, discovery.DiscoveredPeer]
 	// discoveredPeersMu serializes addDiscoveredPeer and markTried, which each check a pool entry before writing it,
-	// so that neither overwrites a newer record the other stored in between.
+	// so that neither overwrites what the other wrote in between. Removals (on connect, or on expiry) don't take it,
+	// so either can restore an entry removed meanwhile; removing a connected peer is best effort anyway.
 	discoveredPeersMu sync.Mutex
 	// trimmedRecently keeps track of recently trimmed peers so we don't try to connect to these
 	// shortly after we've trimmed these (we still might consider connecting to these once they
@@ -524,9 +525,9 @@ func (n *p2pNetwork) choosePeersToTrim(trimCnt int, trimInboundOnly bool) map[pe
 	return result
 }
 
-// bootstrapDiscovery runs discovery, making up to 3 attempts while Bootstrap fails, and sends each peer it finds to
-// connector, which feeds discoveredPeersPool, unless the peers index rules out connecting to it. It closes connector
-// on return.
+// bootstrapDiscovery runs discovery, making up to 3 attempts while Bootstrap fails, and sends the peers it finds to
+// connector, which feeds discoveredPeersPool. It skips peers the peers index rules out connecting to, and closes
+// connector on return.
 func (n *p2pNetwork) bootstrapDiscovery(connector chan discovery.DiscoveredPeer) {
 	defer close(connector)
 	err := tasks.Retry(func() error {
@@ -536,7 +537,7 @@ func (n *p2pNetwork) bootstrapDiscovery(connector chan discovery.DiscoveredPeer)
 				return
 			}
 			p := discovery.DiscoveredPeer{AddrInfo: e.AddrInfo}
-			if e.Node != nil { // nil for peers found via mDNS
+			if e.Node != nil {
 				p.Seq = e.Node.Seq()
 			}
 			select {

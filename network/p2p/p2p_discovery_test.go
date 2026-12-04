@@ -429,64 +429,86 @@ func TestPeerSelectionScore(t *testing.T) {
 }
 
 func TestMarkTried(t *testing.T) {
-	selected := discovery.DiscoveredPeer{
-		AddrInfo: peer.AddrInfo{ID: "peer", Addrs: []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.1/tcp/13001")}},
-		Seq:      1,
+	addrA := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.1/tcp/13001")}
+	addrB := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.2/tcp/13001")}
+	discovered := func(addrs []ma.Multiaddr, seq uint64) discovery.DiscoveredPeer {
+		return discovery.DiscoveredPeer{AddrInfo: peer.AddrInfo{ID: "peer", Addrs: addrs}, Seq: seq}
 	}
 	newNetwork := func(t *testing.T) *p2pNetwork {
 		return &p2pNetwork{discoveredPeersPool: ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Hour, time.Hour)}
 	}
 
-	t.Run("counts the attempt", func(t *testing.T) {
-		n := newNetwork(t)
-		n.discoveredPeersPool.Set(selected.ID, selected)
+	tests := []struct {
+		name     string
+		selected discovery.DiscoveredPeer
+		pooled   *discovery.DiscoveredPeer // the entry when markTried runs, nil if removed
+		tried    bool
+	}{
+		{
+			name:     "unchanged entry",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrA, 1)),
+			tried:    true,
+		},
+		{
+			name:     "newer record at the same address",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrA, 2)),
+			tried:    true,
+		},
+		{
+			name:     "newer record at another address",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrB, 2)),
+		},
+		{
+			// As for a peer without a record, whose sequence number is always 0.
+			name:     "another address at the same sequence number",
+			selected: discovered(addrA, 0),
+			pooled:   new(discovered(addrB, 0)),
+		},
+		{
+			// No addresses, like the zero value Get returns for a missing entry, so that only markTried's check for
+			// a missing entry stops the write.
+			name:     "removed entry",
+			selected: discovered(nil, 1),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newNetwork(t)
+			if tt.pooled != nil {
+				n.discoveredPeersPool.Set(tt.pooled.ID, *tt.pooled)
+			}
 
-		require.True(t, n.markTried(selected))
-		pooled, ok := n.discoveredPeersPool.Get(selected.ID)
-		require.True(t, ok)
-		require.Equal(t, 1, pooled.Tries)
-		require.False(t, pooled.LastTry.IsZero())
-	})
+			require.Equal(t, tt.tried, n.markTried(tt.selected))
 
-	t.Run("keeps a newer record added after selection", func(t *testing.T) {
-		n := newNetwork(t)
-		n.discoveredPeersPool.Set(selected.ID, selected)
-		moved := discovery.DiscoveredPeer{
-			AddrInfo: peer.AddrInfo{ID: selected.ID, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.2/tcp/13001")}},
-			Seq:      2,
-		}
-		n.discoveredPeersPool.Set(moved.ID, moved)
-
-		require.False(t, n.markTried(selected))
-		pooled, ok := n.discoveredPeersPool.Get(selected.ID)
-		require.True(t, ok)
-		require.Equal(t, moved, pooled)
-	})
-
-	t.Run("doesn't restore a removed entry", func(t *testing.T) {
-		n := newNetwork(t)
-		// Sequence number 0, as an mDNS peer has, is also what Get returns for a missing entry.
-		mdnsPeer := selected
-		mdnsPeer.Seq = 0
-
-		require.False(t, n.markTried(mdnsPeer))
-		require.False(t, n.discoveredPeersPool.Has(mdnsPeer.ID))
-	})
+			pooled, ok := n.discoveredPeersPool.Get(tt.selected.ID)
+			if tt.pooled == nil {
+				require.False(t, ok)
+				return
+			}
+			require.True(t, ok)
+			want := *tt.pooled
+			if tt.tried {
+				require.False(t, pooled.LastTry.IsZero())
+				want.Tries++
+				want.LastTry = pooled.LastTry
+			}
+			require.Equal(t, want, pooled)
+		})
+	}
 
 	t.Run("doesn't overwrite a newer record stored concurrently", func(t *testing.T) {
 		n := newNetwork(t)
+		selected := discovered(addrA, 1)
+		moved := discovered(addrB, 2)
 
-		// Without discoveredPeersMu, markTried can write its copy back after addDiscoveredPeer stored the newer
-		// record, which happens in a fraction of a percent of the rounds.
+		// Without discoveredPeersMu, addDiscoveredPeer can store the newer record between markTried's read and write.
+		// Only some rounds hit that window, hence their number.
 		const rounds = 20_000
-		for i := range uint64(rounds) {
-			selected := selected
-			selected.Seq = 2 * i
+		for i := range rounds {
 			n.discoveredPeersPool.Set(selected.ID, selected)
-			moved := discovery.DiscoveredPeer{
-				AddrInfo: peer.AddrInfo{ID: selected.ID, Addrs: []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.2/tcp/13001")}},
-				Seq:      2*i + 1,
-			}
 
 			var wg sync.WaitGroup
 			start := make(chan struct{})
@@ -556,7 +578,7 @@ func TestAddDiscoveredPeer(t *testing.T) {
 			want:     discovered(addrB, 2, 0),
 		},
 		{
-			name:     "mDNS peer at another address",
+			name:     "peer without a record at another address",
 			pooled:   new(discovered(addrA, 0, 3)),
 			proposal: discovered(addrB, 0, 0),
 			want:     discovered(addrB, 0, 0),
@@ -579,7 +601,7 @@ func TestAddDiscoveredPeer(t *testing.T) {
 }
 
 // TestBootstrapDiscovery_RecordSeq checks that bootstrapDiscovery passes each peer on with its record's sequence
-// number, which checkPeer and markTried compare pool entries by, or with 0 for an mDNS peer, which has no record.
+// number, which checkPeer and addDiscoveredPeer compare records by, or with 0 for an mDNS peer, which has no record.
 func TestBootstrapDiscovery_RecordSeq(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
