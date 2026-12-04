@@ -24,8 +24,8 @@ testnet is tracked in [ssvlabs/aetheria#173](https://github.com/ssvlabs/aetheria
 Configuration is the `Builders` block (see `config.example.yaml`), using the ecosystem's
 [keymanager-APIs#88](https://github.com/ethereum/keymanager-APIs/pull/88) `BuilderConfig` vocabulary:
 top-level `MinBid` and `BuilderBoostFactor` (applied to p2p bids, and the default for any entry that omits
-its own) plus an `Entries` list — each entry `URL`, `AuthData`, optional `BuilderPubKeys`,
-`MaxExecutionPayment`, `MinBid`, `BuilderBoostFactor`.
+its own) plus an `Entries` list — each entry `URL`, `AuthData`, optional `BuilderPubKeys` (at most
+64), `MaxExecutionPayment`, `MinBid`, `BuilderBoostFactor`.
 
 **Every operator of every committee sharing a validator MUST configure the identical list — all `n`
 operators, not just a quorum.** The builder authenticates the cluster by one BLS signature over
