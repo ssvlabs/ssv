@@ -120,9 +120,8 @@ type GloasProposerCalls interface {
 	// include_payload=true (SIP #94 §6): a self-build response also carries the envelope, blobs, and KZG
 	// proofs the operator reveals in §6, an external-build one only the bid-carrying block. builderConfig
 	// is sent as the POST body (beacon-APIs#630) — the direct-builder overlay when configured, else a
-	// neutral local-build config — with a GET fallback for beacon nodes that predate it; the result's
-	// BuilderURL is the Eth-Builder-Url of the winning builder-API bid, empty when
-	// self-built or won by a p2p bid.
+	// neutral local-build config; the result's BuilderURL is the Eth-Builder-Url of the winning builder-API
+	// bid, empty when self-built or won by a p2p bid.
 	GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error)
 	// SubmitGloasBeaconBlock publishes a signed Gloas block. A non-empty builderURL is echoed as the
 	// Eth-Builder-Url header so the beacon node forwards the block to the winning builder (beacon-APIs#630).

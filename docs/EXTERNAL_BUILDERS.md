@@ -47,9 +47,7 @@ byte-identical `data`:
   explicitly (see [MEV-Boost and commit-boost after Gloas](#mev-boost-and-commit-boost-after-gloas)).
 - The unsigned knobs (`MinBid`, `BuilderBoostFactor`, `MaxExecutionPayment`) don't affect signing, but
   divergence makes the cluster's effective bid policy depend on which operator leads the round — keep them
-  identical too. They are sent on the `produceBlockV4` POST and honored by beacon nodes that implement it
-  (beacon-APIs#630); against an older node the request falls back to GET, where only `BuilderBoostFactor`
-  still applies (the GET's long-standing knob) — `MinBid` and the per-entry knobs are POST-only.
+  identical too. They are sent on the `produceBlockV4` POST (beacon-APIs#630).
 - Remote-signing operators sign request auths through Web3Signer's `BUILDER_REQUEST_AUTH` request, which
   needs Web3Signer 26.9.0+ and an ssv-signer release with Gloas support. With older versions their auth
   partials fail, and the cluster still reconstructs auths while at most `f` of its operators can't sign them.
@@ -75,10 +73,11 @@ local-build config (empty `builders`, `builder_boost_factor` 100). The 100 weigh
 with the local build — profit maximization, the same default beacon nodes applied to the pre-#630 GET — so
 an unconfigured cluster behaves as before, which also means it follows p2p bids as soon as staked builders
 gossip any. A cluster that prefers its own local build instead sets a knobs-only config —
-`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable". A
-beacon node that predates the #630 POST answers it with 404/405; the node falls back to the legacy GET for
-that node, still carrying `BuilderBoostFactor` (the one knob that GET honors) — `MinBid` and the per-entry
-knobs are POST-only.
+`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable".
+
+Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse v8.3.0, Prysm v7.2.0, Teku
+26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
+404/405, and the node moves on to its next beacon node.
 
 ### MEV-Boost and commit-boost after Gloas
 

@@ -43,25 +43,11 @@ func (a unmaskedAddr) UnmaskedAddress() string { return a.addr }
 // String returns the address masked by RedactBeaconAddr.
 func (a unmaskedAddr) String() string { return RedactBeaconAddr(a.addr) }
 
-// requestRecorder records one HTTP request a route made to a beacon node. As on the go-eth2-client routes,
-// took includes decoding the response.
-type requestRecorder func(httpMethod string, took time.Duration, err error)
-
 // firstClientResult runs fn against each beacon client in turn, each under its own common-timeout
 // budget, and returns the first success. When every client fails it returns their joined errors; with no
-// clients it fails outright. Each attempt is recorded as one request under httpMethod.
+// clients it fails outright. Each attempt is recorded as one request under httpMethod; as on the
+// go-eth2-client routes, its duration includes decoding the response.
 func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
-	return firstClientResultWithRecorder(ctx, gc, routeName, func(ctx context.Context, client Client, record requestRecorder) (T, error) {
-		start := time.Now()
-		res, err := fn(ctx, client)
-		record(httpMethod, time.Since(start), err)
-		return res, err
-	})
-}
-
-// firstClientResultWithRecorder is firstClientResult for a route that can make more than one request to a
-// beacon node, such as a POST with a GET fallback: fn records each request it makes through record.
-func firstClientResultWithRecorder[T any](ctx context.Context, gc *GoClient, routeName string, fn func(ctx context.Context, client Client, record requestRecorder) (T, error)) (T, error) {
 	var zero T
 	if len(gc.clients) == 0 {
 		// Without this, the loop below would return the zero result with a nil error, read as a success.
@@ -71,10 +57,9 @@ func firstClientResultWithRecorder[T any](ctx context.Context, gc *GoClient, rou
 	for _, client := range gc.clients {
 		// Per-client timeout so a hung primary doesn't starve the fallbacks.
 		clientCtx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
-		record := func(httpMethod string, took time.Duration, err error) {
-			recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, took, err)
-		}
-		res, err := fn(clientCtx, client, record)
+		start := time.Now()
+		res, err := fn(clientCtx, client)
+		recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
 		cancel()
 		if err != nil {
 			errs = errors.Join(errs, errSingleClient(err, client.Address(), routeName))
