@@ -16,7 +16,7 @@ The tests validate that each database correctly prevents slashable operations in
 
 ## Test Environment
 
-- **Web3Signer 26.10.2** with PostgreSQL slashing protection database
+- **Web3Signer 26.12.0** with PostgreSQL slashing protection database
 - **Gloas fork** scheduled at `testenv.GloasForkEpoch` in both the test beacon config and Web3Signer (`--Xnetwork-gloas-fork-epoch`), since mainnet hasn't scheduled it; only suites that move the clock past it run on Gloas
 - **TLS Security**: Mandatory HTTPS with self-signed certificates
 - **Docker containers** managed via testcontainers-go
@@ -28,7 +28,7 @@ The E2E tests use **mandatory TLS** for all connections:
 - **SSV-Signer**: TLS client with certificate fingerprint verification
 - **Certificates**: Auto-generated for each test run
 
-> **Note**: Database migrations in `testdata/migrations/` are copied from Web3Signer. When upgrading Web3Signer versions, check for new migrations at: https://github.com/Consensys/web3signer/tree/26.10.2/slashing-protection/src/main/resources/migrations/postgresql
+> **Note**: Database migrations in `testdata/migrations/` are copied from Web3Signer. When upgrading Web3Signer versions, check for new migrations at: https://github.com/Consensys/web3signer/tree/26.12.0/slashing-protection/src/main/resources/migrations/postgresql
 
 ## Test Structure
 

@@ -139,7 +139,7 @@ func (env *TestEnvironment) startWeb3Signer() error {
 
 	web3SignerReq := testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "consensys/web3signer:26.10.2",
+			Image:        "consensys/web3signer:26.12.0",
 			ExposedPorts: []string{"9000/tcp"},
 			Networks:     []string{env.networkName},
 			NetworkAliases: map[string][]string{
