@@ -188,3 +188,47 @@ func TestBootNodeHealth_Handler(t *testing.T) {
 	getOnly(h.handler())(rr, httptest.NewRequest(http.MethodHead, "/healthz", nil))
 	require.Equal(t, http.StatusOK, rr.Code)
 }
+
+// TestBootNodeHealth_LogRateLimit: /healthz is public, so a probe flood must not
+// flood the log. Each health log line goes out at most once per
+// bootHealthLogInterval, counting the probes it held back.
+func TestBootNodeHealth_LogRateLimit(t *testing.T) {
+	tests := []struct {
+		name     string
+		lister   nodeLister
+		socket   socketDrainState
+		wantCode int
+		wantLog  string
+	}{
+		{name: "unhealthy", lister: fakeLister{count: 5}, socket: staleSocket, wantCode: http.StatusServiceUnavailable, wantLog: "healthz check failed"},
+		{name: "empty table but drained", lister: fakeLister{count: 0}, socket: freshSocket, wantCode: http.StatusOK, wantLog: "restart cannot fix"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := time.Now()
+			now := base
+			h := newTestHealth(tt.lister, tt.socket, func() time.Time { return now })
+			core, logs := observer.New(zap.WarnLevel)
+			h.logger = zap.New(core)
+			now = base.Add(bootEmptyTableGrace + time.Minute) // past the empty-table grace
+
+			probe := func() {
+				rr := httptest.NewRecorder()
+				h.handler()(rr, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+				require.Equal(t, tt.wantCode, rr.Code)
+			}
+
+			const probes = 10
+			for range probes {
+				probe()
+			}
+			require.Equal(t, 1, logs.FilterMessageSnippet(tt.wantLog).Len())
+
+			now = now.Add(bootHealthLogInterval)
+			probe()
+			entries := logs.FilterMessageSnippet(tt.wantLog).AllUntimed()
+			require.Len(t, entries, 2)
+			require.EqualValues(t, probes-1, entries[1].ContextMap()["probes_not_logged"])
+		})
+	}
+}

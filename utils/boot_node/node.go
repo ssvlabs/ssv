@@ -73,8 +73,7 @@ func New(logger *zap.Logger, ssvConfig *networkconfig.SSV, opts Options) (Node, 
 }
 
 type handler struct {
-	logger   *zap.Logger
-	listener discovery.Listener
+	listener nodeLister
 }
 
 // getOnly rejects methods other than GET/HEAD: both endpoints are read-only
@@ -90,23 +89,19 @@ func getOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (h *handler) httpHandler() func(w http.ResponseWriter, _ *http.Request) {
+// httpHandler serves /p2p, a dump of the routing table. A failed write means
+// the client hung up or stalled, so it stops there without logging.
+func (h *handler) httpHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		write := func(w io.Writer, b []byte) {
-			if _, err := w.Write(b); err != nil {
-				h.logger.Error("failed to write to HTTP response", zap.Error(err))
-			}
+		if _, err := io.WriteString(w, "Nodes stored in the table:\n"); err != nil {
+			return
 		}
-		allNodes := h.listener.AllNodes()
-		write(w, []byte("Nodes stored in the table:\n"))
-		for i, n := range allNodes {
-			write(w, fmt.Appendf(nil, "Node %d\n", i))
-			write(w, []byte(n.String()+"\n"))
-			write(w, []byte("Node ID: "+n.ID().String()+"\n"))
-			write(w, []byte("IP: "+n.IP().String()+"\n"))
-			write(w, fmt.Appendf(nil, "UDP Port: %d\n", n.UDP()))
-			write(w, fmt.Appendf(nil, "TCP Port: %d\n\n", n.TCP()))
+		for i, n := range h.listener.AllNodes() {
+			_, err := fmt.Fprintf(w, "Node %d\n%s\nNode ID: %s\nIP: %s\nUDP Port: %d\nTCP Port: %d\n\n",
+				i, n, n.ID(), n.IP(), n.UDP(), n.TCP())
+			if err != nil {
+				return
+			}
 		}
 	}
 }
@@ -131,10 +126,7 @@ func (n *bootNode) Start(ctx context.Context) error {
 		fields.ProtocolID(n.ssvConfig.DiscoveryProtocolID),
 	)
 
-	handler := &handler{
-		logger:   n.logger,
-		listener: listener,
-	}
+	handler := &handler{listener: listener}
 	health := newBootNodeHealth(n.logger, listener, socketConn)
 	health.start(ctx)
 	mux := http.NewServeMux()
