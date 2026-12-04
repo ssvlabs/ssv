@@ -26,17 +26,12 @@ func isNotFound(err error) bool {
 	return responseStatusCode(err) == http.StatusNotFound
 }
 
-// responseStatusCode returns the HTTP status of a beacon-API error response, or 0 when err carries none.
-// It reads both transports this package speaks: go-eth2-client's typed *api.Error, and the
-// *httpStatusError of the hand-rolled Gloas block production.
+// responseStatusCode returns the HTTP status of a beacon-API error response, as go-eth2-client's *api.Error
+// carries it, or 0 when err carries none.
 func responseStatusCode(err error) int {
 	var apiErr *api.Error
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode
-	}
-	var statusErr *httpStatusError
-	if errors.As(err, &statusErr) {
-		return statusErr.status
 	}
 	return 0
 }

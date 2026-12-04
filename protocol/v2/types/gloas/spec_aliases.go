@@ -45,6 +45,14 @@ type (
 	// ahead-of-time preference the beacon node forwards, by URL, to that builder's submitBuilderPreferences,
 	// so the builder holds MaxExecutionPayment, authenticated by Auth, before the bid request arrives.
 	BuilderPreferencesEntry = eth2gloas.BuilderPreferencesEntry
+	// ProduceBuilderConfig is the beacon-APIs#630 produceBlockV4 request body: one entry per builder-API bid
+	// request, and the top-level MinBid and BuilderBoostFactor that govern p2p bids (see BuildProduceConfig).
+	// It is distinct from this package's keymanager-APIs#88 BuilderConfig, the operator config it is
+	// resolved from.
+	ProduceBuilderConfig = eth2gloas.BuilderConfig
+	// ProduceBuilderEntry is one builder-API bid request in a ProduceBuilderConfig: the builder URL, the
+	// reconstructed auth, and the per-builder knobs, already resolved against the config defaults.
+	ProduceBuilderEntry = eth2gloas.BuilderEntry
 
 	// GloasBeaconVote is the committee runner's consensus value on Gloas slots (SIP #94 §2): the
 	// Gloas-only spec's BeaconVote, which carries the BN-supplied payload-status AttestationData.Index in
