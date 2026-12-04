@@ -1,6 +1,7 @@
 package goclient
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -70,6 +71,20 @@ func recordedCLRequests(t *testing.T, routeName string, since map[recordedReques
 	return counts
 }
 
+// waitForRecordedCLRequest waits until routeName has recorded series once, beyond the requests counted in
+// since. GetGloasBeaconBlock asks its beacon nodes at once, so a test that needs their requests to end in a
+// set order waits for one to be on record before it lets the next node answer. The wait is a loop rather
+// than require.Eventually, which runs its condition off the test's goroutine, where recordedCLRequests
+// must not assert.
+func waitForRecordedCLRequest(t *testing.T, routeName string, since map[recordedRequest]uint64, series recordedRequest) {
+	t.Helper()
+	deadline := time.Now().Add(defaultCommonTimeout)
+	for recordedCLRequests(t, routeName, since)[series] != 1 {
+		require.True(t, time.Now().Before(deadline), "%s has not recorded %+v", routeName, series)
+		time.Sleep(time.Millisecond)
+	}
+}
+
 const produceRoute = "/eth/v4/validator/blocks/7"
 
 // testRandao is the RANDAO reveal the produce tests request; go-eth2-client checks the block carries it.
@@ -107,6 +122,42 @@ func testBuilderConfig(url string, minBid phase0.Gwei) *gloas.ProduceBuilderConf
 			MinBid:             minBid,
 			BuilderBoostFactor: 100,
 		}},
+	}
+}
+
+// hangUntilGivenUpOn is the answer of a beacon node that never produces a block: it holds the request until
+// the client gives up on it.
+func hangUntilGivenUpOn(r *http.Request) mocks.Response {
+	<-r.Context().Done()
+	return mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusServiceUnavailable))
+}
+
+// producedResult is what a GetGloasBeaconBlock call started by produceAsync returned.
+type producedResult struct {
+	block *gloas.ProducedBlock
+	err   error
+}
+
+// produceAsync asks client for slot 7's block in the background, for a test that steers the beacon nodes
+// while the request is in flight.
+func produceAsync(ctx context.Context, client *GoClient, builderConfig *gloas.ProduceBuilderConfig) <-chan producedResult {
+	result := make(chan producedResult, 1)
+	go func() {
+		block, err := client.GetGloasBeaconBlock(ctx, 7, nil, testRandao, builderConfig)
+		result <- producedResult{block: block, err: err}
+	}()
+	return result
+}
+
+// awaitProduced returns what a produceAsync call ended with, failing the test when it hasn't ended in time.
+func awaitProduced(t *testing.T, result <-chan producedResult, wait time.Duration) producedResult {
+	t.Helper()
+	select {
+	case produced := <-result:
+		return produced
+	case <-time.After(wait):
+		t.Fatalf("GetGloasBeaconBlock did not return within %s", wait)
+		return producedResult{}
 	}
 }
 
@@ -183,10 +234,10 @@ func TestGetGloasBeaconBlock_BuilderBid(t *testing.T) {
 	require.Equal(t, want, body)
 }
 
-// GetGloasBeaconBlock moves on from a beacon node that is down, from one that predates the beacon-APIs#630
-// POST, and from one whose block go-eth2-client refuses (here a builder bid below its entry's min_bid); the
-// next beacon node serves the block. Each request is recorded against the beacon node it went to.
-func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
+// GetGloasBeaconBlock isn't stopped by a beacon node that is down, by one that predates the beacon-APIs#630
+// POST, or by one whose block go-eth2-client refuses (here a builder bid below its entry's min_bid): another
+// beacon node serves the block. Each request is recorded against the beacon node it went to.
+func TestGetGloasBeaconBlock_FailingNodes(t *testing.T) {
 	const builderURL = "https://builder.example.com"
 	belowMinBid := testGloasBlock()
 	bid := belowMinBid.Body.SignedExecutionPayloadBid.Message
@@ -196,7 +247,15 @@ func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
 	down.Close() // refuses connections: the first beacon node is down
 	predating := newFakeNode(t, produceRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)))
 	refused := newFakeNode(t, produceRoute, produceResponse(t, belowMinBid, false, mocks.WithHeader("Eth-Builder-Url", builderURL)))
-	serving := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
+	block := produceResponse(t, testGloasBlock(), false)
+	serveBlock := make(chan struct{})
+	serving := newFakeNodeFunc(t, produceRoute, func(r *http.Request) mocks.Response {
+		select {
+		case <-serveBlock:
+		case <-r.Context().Done():
+		}
+		return block
+	})
 
 	client, err := New(t.Context(), zap.NewNop(), Options{
 		BeaconNodeAddr: strings.Join([]string{down.URL, predating.srv.URL, refused.srv.URL, serving.srv.URL}, ";"),
@@ -204,25 +263,131 @@ func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
 		LongTimeout:    500 * time.Millisecond,
 	})
 	require.NoError(t, err)
+	downAddr, predatingAddr := client.clients[0].Address(), client.clients[1].Address()
+	refusedAddr, servingAddr := client.clients[2].Address(), client.clients[3].Address()
+	want := map[recordedRequest]uint64{
+		{server: downAddr, method: http.MethodPost, failed: true}:                                           1, // refused: no status
+		{server: predatingAddr, method: http.MethodPost, failed: true, status: http.StatusMethodNotAllowed}: 1,
+		{server: refusedAddr, method: http.MethodPost, failed: true}:                                        1, // a block refused after a 200
+		{server: servingAddr, method: http.MethodPost}:                                                      1,
+	}
 
 	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
-	got, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig(builderURL, 10))
-	require.NoError(t, err)
-	require.Equal(t, gloas.BuilderIndexSelfBuild, got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+	result := produceAsync(t.Context(), client, testBuilderConfig(builderURL, 10))
+	// The beacon nodes are asked at once, and the first block cancels the requests still in flight. So the
+	// block is held back until the other nodes' failures are on record: each request then has one possible
+	// outcome.
+	for series := range want {
+		if series.failed {
+			waitForRecordedCLRequest(t, "GetGloasBeaconBlock", recordedBefore, series)
+		}
+	}
+	close(serveBlock)
+
+	produced := awaitProduced(t, result, defaultCommonTimeout)
+	require.NoError(t, produced.err)
+	require.Equal(t, gloas.BuilderIndexSelfBuild, produced.block.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
 	for _, node := range []*fakeNode{predating, refused, serving} {
 		require.Equal(t, 1, node.requestCount())
 		req, _ := node.lastRequest(t)
 		require.Equal(t, http.MethodPost, req.Method)
 	}
+	require.Equal(t, want, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
+}
 
-	downAddr, predatingAddr := client.clients[0].Address(), client.clients[1].Address()
-	refusedAddr, servingAddr := client.clients[2].Address(), client.clients[3].Address()
-	require.Equal(t, map[recordedRequest]uint64{
-		{server: downAddr, method: http.MethodPost, failed: true}:                                           1, // refused: no status
-		{server: predatingAddr, method: http.MethodPost, failed: true, status: http.StatusMethodNotAllowed}: 1,
-		{server: refusedAddr, method: http.MethodPost, failed: true}:                                        1, // a block refused after a 200
-		{server: servingAddr, method: http.MethodPost}:                                                      1,
-	}, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
+// A beacon node that is slow to produce doesn't hold back the block another beacon node already has, even
+// when it is the first one configured: every node is asked at once, the first block wins, and the request
+// still in flight is canceled.
+func TestGetGloasBeaconBlock_SlowNodeDoesNotDelayTheBlock(t *testing.T) {
+	const commonTimeout = defaultCommonTimeout
+
+	slowAsked, slowGivenUpOn := make(chan struct{}), make(chan struct{})
+	slow := newFakeNodeFunc(t, produceRoute, func(r *http.Request) mocks.Response {
+		close(slowAsked)
+		defer close(slowGivenUpOn)
+		return hangUntilGivenUpOn(r)
+	})
+	block := produceResponse(t, testGloasBlock(), false)
+	fast := newFakeNodeFunc(t, produceRoute, func(r *http.Request) mocks.Response {
+		// Answer only once the slow node has its request, so that the block finds that request in flight.
+		select {
+		case <-slowAsked:
+		case <-r.Context().Done():
+		}
+		return block
+	})
+	client := newFakeNodeClientWithTimeout(t, commonTimeout, slow, fast)
+	slowAddr := client.clients[0].Address()
+
+	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
+	start := time.Now()
+	got, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	took := time.Since(start)
+	require.NoError(t, err)
+	require.Equal(t, phase0.Slot(7), got.Block.Slot)
+	// Asked one at a time, the slow node would have held the block back for its whole timeout.
+	require.Less(t, took, commonTimeout, "the block waited for the slow beacon node")
+
+	select {
+	case <-slowGivenUpOn:
+	case <-time.After(commonTimeout / 2):
+		t.Fatal("the request to the slow beacon node was left running")
+	}
+	// The canceled request is recorded the way every route records one the node canceled itself: with no
+	// error status.
+	waitForRecordedCLRequest(t, "GetGloasBeaconBlock", recordedBefore, recordedRequest{server: slowAddr, method: http.MethodPost})
+}
+
+// When every beacon node fails, the error holds each one's failure in the configured order, whichever failed
+// first.
+func TestGetGloasBeaconBlock_EveryNodeFails(t *testing.T) {
+	failFirst := make(chan struct{})
+	first := newFakeNodeFunc(t, produceRoute, func(r *http.Request) mocks.Response {
+		select {
+		case <-failFirst:
+		case <-r.Context().Done():
+		}
+		return mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusInternalServerError))
+	})
+	second := newStatusNode(t, produceRoute, http.StatusServiceUnavailable)
+	client := newFakeNodeClientWithTimeout(t, defaultCommonTimeout, first, second)
+	firstAddr, secondAddr := client.clients[0].Address(), client.clients[1].Address()
+
+	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
+	result := produceAsync(t.Context(), client, nil)
+	// The first node fails only after the second one's failure is on record.
+	waitForRecordedCLRequest(t, "GetGloasBeaconBlock", recordedBefore, recordedRequest{
+		server: secondAddr, method: http.MethodPost, failed: true, status: http.StatusServiceUnavailable,
+	})
+	close(failFirst)
+
+	produced := awaitProduced(t, result, defaultCommonTimeout)
+	require.Nil(t, produced.block)
+	var joined interface{ Unwrap() []error }
+	require.ErrorAs(t, produced.err, &joined)
+	errs := joined.Unwrap()
+	require.Len(t, errs, 2)
+	require.ErrorContains(t, errs[0], firstAddr)
+	require.Equal(t, http.StatusInternalServerError, responseStatusCode(errs[0]))
+	require.ErrorContains(t, errs[1], secondAddr)
+	require.Equal(t, http.StatusServiceUnavailable, responseStatusCode(errs[1]))
+}
+
+// Canceling the caller's context ends the request without waiting out the common timeout.
+func TestGetGloasBeaconBlock_CallerCancels(t *testing.T) {
+	hung := newFakeNodeFunc(t, produceRoute, hangUntilGivenUpOn)
+	client := newFakeNodeClientWithTimeout(t, defaultCommonTimeout, hung)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := produceAsync(ctx, client, nil)
+	require.Eventually(t, func() bool { return hung.requestCount() == 1 }, defaultCommonTimeout, time.Millisecond,
+		"the beacon node was not asked for a block")
+	cancel()
+
+	produced := awaitProduced(t, result, defaultCommonTimeout/2)
+	require.Nil(t, produced.block)
+	require.ErrorIs(t, produced.err, context.Canceled)
 }
 
 const blocksRoute = "/eth/v2/beacon/blocks"

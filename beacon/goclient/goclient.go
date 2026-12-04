@@ -392,6 +392,9 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 // budget, and returns the first success. When every client fails it returns their joined errors; with no
 // clients it fails outright. Each attempt is recorded as one request under httpMethod; as on the
 // go-eth2-client routes, its duration includes decoding the response.
+//
+// A slow or hung client holds back the ones behind it for its whole response time, up to the common
+// timeout: a route that can't wait that long uses fastestClientResult.
 func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
 	var zero T
 	if len(gc.clients) == 0 {
@@ -413,6 +416,55 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 		return res, nil
 	}
 	return zero, errs
+}
+
+// fastestClientResult runs fn against every beacon client at once, each under its own common-timeout
+// budget, and returns the first success, canceling the requests still in flight. It is for a time-critical
+// route such as block production: a slow or hung client delays the result only when no other one answers.
+// When every client fails it returns their errors, joined in the clients' configured order; with no clients
+// it fails outright. Each client's attempt is recorded as one request under httpMethod, as in
+// firstClientResult.
+//
+// The common timeout is the only bound on the wait, so ctx need not carry a deadline. A request that lost
+// may still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
+func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	var zero T
+	if len(gc.clients) == 0 {
+		// Without this, the loop below would return the zero result with a nil error, read as a success.
+		return zero, errMultiClient(errors.New("no clients available"), routeName)
+	}
+
+	// Canceled on return: once a client has succeeded, that stops the requests still in flight.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type clientResult struct {
+		clientIdx int
+		res       T
+		err       error
+	}
+	// Buffered for every client, so a request that ends after the winner's doesn't block on its send.
+	results := make(chan clientResult, len(gc.clients))
+	for i, client := range gc.clients {
+		go func() {
+			clientCtx, cancelClient := context.WithTimeout(ctx, gc.commonTimeout)
+			defer cancelClient()
+			start := time.Now()
+			res, err := fn(clientCtx, client)
+			recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+			results <- clientResult{clientIdx: i, res: res, err: err}
+		}()
+	}
+
+	clientErrs := make([]error, len(gc.clients))
+	for range gc.clients {
+		r := <-results
+		if r.err == nil {
+			return r.res, nil
+		}
+		clientErrs[r.clientIdx] = errSingleClient(r.err, gc.clients[r.clientIdx].Address(), routeName)
+	}
+	return zero, errors.Join(clientErrs...)
 }
 
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, as
