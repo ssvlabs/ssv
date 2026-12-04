@@ -29,6 +29,46 @@ func TestFirstClientResult_NoClients(t *testing.T) {
 	require.False(t, called)
 }
 
+// With no beacon clients, fastestClientResult fails instead of returning the zero result as a success.
+func TestFastestClientResult_NoClients(t *testing.T) {
+	called := false
+	_, err := fastestClientResult(context.Background(), &GoClient{}, "Route", http.MethodPost, func(context.Context, Client) (int, error) {
+		called = true
+		return 1, nil
+	})
+	require.ErrorContains(t, err, "no clients available")
+	require.False(t, called)
+}
+
+// fastestClientResult bounds each client's attempt by the common timeout, whatever fn itself bounds and
+// although the caller's context carries no deadline: beacon nodes that never answer fail the call once the
+// timeout is up.
+func TestFastestClientResult_TimesOutEachAttempt(t *testing.T) {
+	gc := &GoClient{
+		log:           zap.NewNop(),
+		commonTimeout: 50 * time.Millisecond,
+		clients:       []Client{clientAt("http://first:5052"), clientAt("http://second:5052")},
+	}
+	_, hasDeadline := t.Context().Deadline()
+	require.False(t, hasDeadline)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, _ Client) (int, error) {
+			<-ctx.Done() // a beacon node that never answers
+			return 0, ctx.Err()
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(defaultCommonTimeout):
+		t.Fatal("the clients' attempts were not timed out")
+	}
+}
+
 func TestHealthy(t *testing.T) {
 	t.Parallel()
 
