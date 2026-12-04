@@ -2,6 +2,7 @@ package gloas
 
 import (
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 
@@ -214,6 +215,10 @@ func TestValidateBuilderConfig(t *testing.T) {
 		URL:            "https://x.example",
 		BuilderPubKeys: []string{"0x" + strings.Repeat("ab", 48), "0x" + strings.Repeat("cd", 48)},
 	}))
+	// At most MaxBuilderPubKeys of them, the beacon-API's MAX_BUILDER_PUBKEYS.
+	pubKeys := func(n int) []string { return slices.Repeat([]string{"0x" + strings.Repeat("ab", 48)}, n) }
+	require.NoError(t, validate(BuilderEntry{URL: "https://x.example", BuilderPubKeys: pubKeys(MaxBuilderPubKeys)}))
+	require.ErrorContains(t, validate(BuilderEntry{URL: "https://x.example", BuilderPubKeys: pubKeys(MaxBuilderPubKeys + 1)}), "65 BuilderPubKeys exceed the 64 limit")
 
 	// URLs are bounded by the beacon-API's MAX_BUILDER_URL_SIZE, whatever the auth data.
 	prefix := "https://x.example/"
