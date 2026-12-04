@@ -2350,30 +2350,92 @@ func Test_ValidateSSVMessage(t *testing.T) {
 	})
 
 	// A justification is embedded without full data (ssv-spec#673). One that carries it is ignored, not rejected,
-	// until all nodes enforce the rule.
-	t.Run("round change justification with full data", func(t *testing.T) {
-		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
-
+	// until all nodes enforce the rule, and only once every rejecting rule has passed: a message that breaks one is
+	// rejected as it would be without the full data.
+	t.Run("justification with full data", func(t *testing.T) {
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		justification := generateSignedMessage(ks, committeeIdentifier, slot, func(justMsg *specqbft.Message) {
-			justMsg.MsgType = specqbft.RoundChangeMsgType
-		})
-		encodedJustification, err := justification.MarshalSSZ() // keeps the full data MarshalJustifications strips
-		require.NoError(t, err)
-		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
-			message.RoundChangeJustification = [][]byte{encodedJustification}
-		})
+		withFullData := func(msgType specqbft.MessageType) []byte {
+			justification := generateSignedMessage(ks, committeeIdentifier, slot, func(justMsg *specqbft.Message) {
+				justMsg.MsgType = msgType
+			})
+			encoded, err := justification.MarshalSSZ() // keeps the full data MarshalJustifications strips
+			require.NoError(t, err)
+			return encoded
+		}
+		prepare := withFullData(specqbft.PrepareMsgType)
+		roundChange := withFullData(specqbft.RoundChangeMsgType)
+		malformed := []byte{1}
 
-		receivedAt := netCfg.SlotStartTime(slot)
-		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
-		_, err = validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		tests := []struct {
+			name                     string
+			msgType                  specqbft.MessageType
+			prepareJustification     [][]byte
+			roundChangeJustification [][]byte
+			want                     Error
+		}{
+			{
+				name:                 "proposal with a prepare justification",
+				msgType:              specqbft.ProposalMsgType,
+				prepareJustification: [][]byte{prepare},
+				want:                 ErrJustificationWithFullData,
+			},
+			{
+				name:                     "proposal with a round change justification",
+				msgType:                  specqbft.ProposalMsgType,
+				roundChangeJustification: [][]byte{roundChange},
+				want:                     ErrJustificationWithFullData,
+			},
+			{
+				name:                 "prepare with a prepare justification",
+				msgType:              specqbft.PrepareMsgType,
+				prepareJustification: [][]byte{prepare},
+				want:                 ErrUnexpectedPrepareJustifications,
+			},
+			{
+				name:                     "commit with a round change justification",
+				msgType:                  specqbft.CommitMsgType,
+				roundChangeJustification: [][]byte{roundChange},
+				want:                     ErrUnexpectedRoundChangeJustifications,
+			},
+			{
+				name:                 "proposal with a malformed prepare justification after it",
+				msgType:              specqbft.ProposalMsgType,
+				prepareJustification: [][]byte{prepare, malformed},
+				want:                 ErrMalformedPrepareJustifications,
+			},
+			{
+				name:                     "proposal with a malformed round change justification",
+				msgType:                  specqbft.ProposalMsgType,
+				prepareJustification:     [][]byte{prepare},
+				roundChangeJustification: [][]byte{malformed},
+				want:                     ErrMalformedRoundChangeJustifications,
+			},
+		}
 
-		require.ErrorIs(t, err, ErrJustificationWithFullData)
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
 
-		var valErr Error
-		require.True(t, errors.As(err, &valErr))
-		require.False(t, valErr.Reject())
+				signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+					message.MsgType = tc.msgType
+					message.PrepareJustification = tc.prepareJustification
+					message.RoundChangeJustification = tc.roundChangeJustification
+				})
+				if tc.msgType != specqbft.ProposalMsgType {
+					signedSSVMessage.FullData = nil // else ErrPrepareOrCommitWithFullData rejects it first
+				}
+
+				receivedAt := netCfg.SlotStartTime(slot)
+				topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+				_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+
+				require.ErrorIs(t, err, tc.want)
+				var valErr Error
+				require.True(t, errors.As(err, &valErr))
+				require.Equal(t, tc.want.Reject(), valErr.Reject())
+			})
+		}
 	})
 
 	// Send message root hash that doesn't match the expected root hash should receive an error

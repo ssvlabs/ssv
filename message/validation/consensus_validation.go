@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"time"
 
@@ -203,7 +202,8 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		return e
 	}
 
-	if err := mv.validateJustifications(consensusMessage); err != nil {
+	justificationWithFullData, err := mv.validateJustifications(consensusMessage)
+	if err != nil {
 		return err
 	}
 
@@ -224,6 +224,13 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 	if msgType == specqbft.RoundChangeMsgType && consensusMessage.DataRound == specqbft.NoRound &&
 		len(signedSSVMessage.FullData) != 0 {
 		return ErrUnpreparedRoundChangeWithFullData
+	}
+
+	// Rule: A justification must not have full data. Nodes embed justifications without it, and ssv-spec#673
+	// refuses to decode one that has it. Placed and ignored like the rule above, since older nodes, which decode
+	// such a justification, still relay it. Flip to reject once all nodes enforce this rule.
+	if justificationWithFullData {
+		return ErrJustificationWithFullData
 	}
 
 	// Rule: A proposal, a prepared round change, and a decided message must have full data.
@@ -439,43 +446,47 @@ func (mv *messageValidator) processSignerState(
 	return nil
 }
 
-func (mv *messageValidator) validateJustifications(message *specqbft.Message) error {
-	pj, err := message.GetPrepareJustifications()
-	if err != nil {
-		return justificationsDecodeError(ErrMalformedPrepareJustifications, err)
-	}
-
+// validateJustifications applies the rejecting rules on a message's justifications and reports whether one carries
+// full data, which validateConsensusMessageSemantics ignores only once every rejecting rule has passed.
+func (mv *messageValidator) validateJustifications(message *specqbft.Message) (withFullData bool, err error) {
 	// Rule: Can only exist for Proposal messages
-	if len(pj) != 0 && message.MsgType != specqbft.ProposalMsgType {
+	if len(message.PrepareJustification) != 0 && message.MsgType != specqbft.ProposalMsgType {
 		e := ErrUnexpectedPrepareJustifications
 		e.got = message.MsgType
-		return e
-	}
-
-	rcj, err := message.GetRoundChangeJustifications()
-	if err != nil {
-		return justificationsDecodeError(ErrMalformedRoundChangeJustifications, err)
+		return false, e
 	}
 
 	// Rule: Can only exist for Proposal or Round-Change messages
-	if len(rcj) != 0 && message.MsgType != specqbft.ProposalMsgType && message.MsgType != specqbft.RoundChangeMsgType {
+	if len(message.RoundChangeJustification) != 0 && message.MsgType != specqbft.ProposalMsgType && message.MsgType != specqbft.RoundChangeMsgType {
 		e := ErrUnexpectedRoundChangeJustifications
 		e.got = message.MsgType
-		return e
+		return false, e
 	}
 
-	return nil
+	pjWithFullData, err := decodeJustifications(message.PrepareJustification, ErrMalformedPrepareJustifications)
+	if err != nil {
+		return false, err
+	}
+	rcjWithFullData, err := decodeJustifications(message.RoundChangeJustification, ErrMalformedRoundChangeJustifications)
+	if err != nil {
+		return false, err
+	}
+	return pjWithFullData || rcjWithFullData, nil
 }
 
-// justificationsDecodeError is malformed with err as its cause, except for a justification with full data, which
-// ssv-spec#673 made a decoding error: that one is ErrJustificationWithFullData.
-func justificationsDecodeError(malformed Error, err error) error {
-	var specErr *spectypes.Error
-	if errors.As(err, &specErr) && specErr.Code == spectypes.JustificationWithFullDataErrorCode {
-		return ErrJustificationWithFullData
+// decodeJustifications returns malformed if a justification doesn't decode, and reports whether one carries full
+// data. It decodes them all, where the spec's decoding stops at the first with full data, so a malformed one after
+// it still rejects.
+func decodeJustifications(justifications [][]byte, malformed Error) (withFullData bool, err error) {
+	for _, data := range justifications {
+		justification := &spectypes.SignedSSVMessage{}
+		if err := justification.UnmarshalSSZ(data); err != nil {
+			malformed.innerErr = err
+			return false, malformed
+		}
+		withFullData = withFullData || len(justification.FullData) != 0
 	}
-	malformed.innerErr = err
-	return malformed
+	return withFullData, nil
 }
 
 func (mv *messageValidator) maxRound(role spectypes.RunnerRole) (specqbft.Round, error) {
