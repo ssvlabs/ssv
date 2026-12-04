@@ -164,9 +164,11 @@ func (gc *GoClient) GetBeaconBlock(
 // However, it has been observed that the first proposal is usually not the most
 // profitable, so we added a little slack time to collect proposals.
 //
-// The parent context (from duty runner, bounded by slot timing) serves as the hard
-// deadline. We never give up early on getting a block proposal - missing a proposal
-// is catastrophic, so we wait as long as the slot allows.
+// We never give up early on getting a block proposal - missing a proposal is
+// catastrophic - so past the collection period we wait for as long as a request is
+// still pending. What bounds each request is its beacon client's own timeout
+// (CommonTimeout), not slot timing: the context the proposer runner calls with
+// carries no duty deadline.
 func (gc *GoClient) getProposalParallel(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -180,9 +182,9 @@ func (gc *GoClient) getProposalParallel(
 	softCtx, cancelSoft := context.WithTimeout(ctx, gc.proposalSoftTimeout)
 	defer cancelSoft()
 
-	// Note: We use the parent context (ctx) as the hard deadline, not a separate timeout.
-	// The parent context is bounded by the duty runner's slot timing, ensuring we never
-	// give up prematurely on getting a block proposal.
+	// Note: The requests run on the parent context (ctx), with no timeout of our own on top.
+	// Each one is bounded by its beacon client's timeout; ctx itself isn't bounded by slot
+	// timing (see above), so it is no deadline to rely on.
 
 	type result struct {
 		proposal *api.VersionedProposal
@@ -301,7 +303,7 @@ collect:
 			return res.proposal, nil
 
 		case <-ctx.Done():
-			// Parent context canceled (duty deadline reached)
+			// Parent context canceled
 			return nil, ctx.Err()
 		}
 	}

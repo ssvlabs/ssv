@@ -24,8 +24,9 @@ const (
 	consensusVersionGloas  = "gloas"
 )
 
-// fakeNode is a fake beacon node that answers route with a fixed response, every other path as the mocks
-// package does, and records the requests to route.
+// fakeNode is a fake beacon node that answers route with a fixed response (newFakeNode) or with what a
+// test's function returns (newFakeNodeFunc), every other path as the mocks package does, and records the
+// requests to route.
 type fakeNode struct {
 	srv *httptest.Server
 
@@ -35,6 +36,15 @@ type fakeNode struct {
 }
 
 func newFakeNode(t *testing.T, route string, resp mocks.Response) *fakeNode {
+	t.Helper()
+	return newFakeNodeFunc(t, route, func(*http.Request) mocks.Response { return resp })
+}
+
+// newFakeNodeFunc returns a fakeNode that answers each request to route with what respond returns for it.
+// respond may hold the request for as long as a test needs: the request is recorded, and its body read,
+// before respond is called, so r.Context() ends when the client gives up on the request (a server notices
+// a dropped connection only once the request body is read).
+func newFakeNodeFunc(t *testing.T, route string, respond func(r *http.Request) mocks.Response) *fakeNode {
 	t.Helper()
 	node := &fakeNode{}
 	node.srv = mocks.NewServerWithHandler(func(r *http.Request, defaultResp mocks.Response) (mocks.Response, error) {
@@ -49,7 +59,7 @@ func newFakeNode(t *testing.T, route string, resp mocks.Response) *fakeNode {
 		node.requests = append(node.requests, r)
 		node.bodies = append(node.bodies, body)
 		node.mu.Unlock()
-		return resp, nil
+		return respond(r), nil
 	})
 	t.Cleanup(node.srv.Close)
 	return node
@@ -80,14 +90,21 @@ func (n *fakeNode) lastRequest(t *testing.T) (*http.Request, []byte) {
 // newFakeNodeClient returns a GoClient on the given fake beacon nodes, in order.
 func newFakeNodeClient(t *testing.T, nodes ...*fakeNode) *GoClient {
 	t.Helper()
+	return newFakeNodeClientWithTimeout(t, time.Second, nodes...)
+}
+
+// newFakeNodeClientWithTimeout is newFakeNodeClient with timeout as the client's common and long timeouts,
+// for a test whose outcome depends on them.
+func newFakeNodeClientWithTimeout(t *testing.T, timeout time.Duration, nodes ...*fakeNode) *GoClient {
+	t.Helper()
 	addrs := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		addrs = append(addrs, node.srv.URL)
 	}
 	client, err := New(t.Context(), zap.NewNop(), Options{
 		BeaconNodeAddr: strings.Join(addrs, ";"),
-		CommonTimeout:  time.Second,
-		LongTimeout:    time.Second,
+		CommonTimeout:  timeout,
+		LongTimeout:    timeout,
 	})
 	require.NoError(t, err)
 	return client
