@@ -1,12 +1,11 @@
 package goclient
 
 import (
-	"context"
-	"io"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -26,25 +25,14 @@ import (
 // GoClient must satisfy the Gloas proposer beacon-node surface.
 var _ beacon.GloasProposerCalls = (*GoClient)(nil)
 
-// recordedRequest is one request a route recorded: the beacon node it went to (empty in a requestLog, which
-// records a single node's requests), its HTTP method, and for a failed one the response status (0 when the
-// failure carries none).
+// recordedRequest is one request a route recorded: the beacon node it went to, its HTTP method, and for a
+// failed one the response status (0 when the failure carries none).
 type recordedRequest struct {
 	server string
 	method string
 	failed bool
 	status int
 }
-
-// requestLog collects what a route records through its requestRecorder.
-type requestLog []recordedRequest
-
-func (l *requestLog) record(httpMethod string, _ time.Duration, err error) {
-	*l = append(*l, recordedRequest{method: httpMethod, failed: err != nil, status: responseStatusCode(err)})
-}
-
-// discardRequest is a requestRecorder for tests that don't assert on recording.
-func discardRequest(string, time.Duration, error) {}
 
 // recordedCLRequests counts, per series, the requests ssv.cl.request.duration has recorded for routeName
 // beyond those counted in since (nil for all of them).
@@ -82,349 +70,207 @@ func recordedCLRequests(t *testing.T, routeName string, since map[recordedReques
 	return counts
 }
 
-// GetGloasBeaconBlock moves on from a beacon node that is down, and a pre-#630 node behind it still serves
-// the block through the GET fallback. Each request is recorded against the beacon node it went to.
-func TestGetGloasBeaconBlock_NextClientFallsBackToGET(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
-	require.NoError(t, err)
+const produceRoute = "/eth/v4/validator/blocks/7"
 
-	down := httptest.NewServer(http.NotFoundHandler())
-	down.Close() // refuses connections: the first beacon node is down
+// testRandao is the RANDAO reveal the produce tests request; go-eth2-client checks the block carries it.
+var testRandao = []byte{0x01}
 
-	var mu sync.Mutex
-	var methods []string
-	srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
-		if r.URL.Path != "/eth/v4/validator/blocks/7" {
-			return resp, nil
-		}
-		mu.Lock()
-		methods = append(methods, r.Method)
-		mu.Unlock()
-		if r.Method == http.MethodPost {
-			return mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)), nil // predates beacon-APIs#630
-		}
-		return mocks.NewResponse(blockSSZ, mocks.WithHeader("Content-Type", contentTypeSSZ)), nil
-	})
-	defer srv.Close()
-
-	client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: down.URL + ";" + srv.URL, CommonTimeout: 400 * time.Millisecond, LongTimeout: 500 * time.Millisecond})
-	require.NoError(t, err)
-
-	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
-	got, err := client.GetGloasBeaconBlock(t.Context(), 7, []byte{0x02}, []byte{0x01}, nil)
-	require.NoError(t, err)
-	require.Equal(t, phase0.Slot(7), got.Block.Slot)
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, []string{http.MethodPost, http.MethodGet}, methods, "the second node rejects the POST and serves the GET")
-
-	downAddr, srvAddr := client.clients[0].Address(), client.clients[1].Address()
-	require.Equal(t, map[recordedRequest]uint64{
-		{server: downAddr, method: http.MethodPost, failed: true}:                                     1, // refused: no status
-		{server: srvAddr, method: http.MethodPost, failed: true, status: http.StatusMethodNotAllowed}: 1,
-		{server: srvAddr, method: http.MethodGet}:                                                     1,
-	}, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
+// testGloasBlock is a self-built block for slot 7 that carries testRandao.
+func testGloasBlock() *gloas.BeaconBlock {
+	block := gloas.TestingBeaconBlock(7)
+	block.Body.RANDAOReveal = phase0.BLSSignature{0x01}
+	return block
 }
 
-// With no builder config, produce still POSTs (produceBlockV4 is POST-first per beacon-APIs#630), carrying
-// a neutral local-build body: empty builders with the neutral boost factor (100).
-func TestRequestGloasBeaconBlock(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
+// produceResponse is a produceBlockV4 SSZ response carrying body, flagged by Eth-Execution-Payload-Included as
+// the block contents or the bare block, with any further headers.
+func produceResponse(t *testing.T, body interface{ MarshalSSZ() ([]byte, error) }, included bool, opts ...mocks.ResponseOption) mocks.Response {
+	t.Helper()
+	ssz, err := body.MarshalSSZ()
 	require.NoError(t, err)
+	opts = append([]mocks.ResponseOption{
+		mocks.WithHeader("Content-Type", contentTypeSSZ),
+		mocks.WithHeader(consensusVersionHeader, consensusVersionGloas),
+		mocks.WithHeader("Eth-Execution-Payload-Included", strconv.FormatBool(included)),
+	}, opts...)
+	return mocks.NewResponse(ssz, opts...)
+}
 
-	var gotMethod, gotPath, gotRandao, gotGraffiti, gotAccept, gotContentType, gotIncludePayload string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotRandao = r.URL.Query().Get("randao_reveal")
-		gotGraffiti = r.URL.Query().Get("graffiti")
-		gotIncludePayload = r.URL.Query().Get("include_payload")
-		gotAccept = r.Header.Get("Accept")
-		gotContentType = r.Header.Get("Content-Type")
-		gotBody, _ = io.ReadAll(r.Body)
-		_, _ = w.Write(blockSSZ)
-	}))
-	defer srv.Close()
+// testBuilderConfig is a produce config with one builder entry for url, whose bids must reach minBid.
+func testBuilderConfig(url string, minBid phase0.Gwei) *gloas.ProduceBuilderConfig {
+	return &gloas.ProduceBuilderConfig{
+		BuilderBoostFactor: 100,
+		Builders: []*gloas.ProduceBuilderEntry{{
+			URL:                []byte(url),
+			Auth:               &gloas.SignedBuilderRequestAuth{Message: &gloas.BuilderRequestAuth{Data: []byte{0x01}, Slot: 7}},
+			BuilderPubkeys:     []phase0.BLSPubKey{{0xab}},
+			MinBid:             minBid,
+			BuilderBoostFactor: 100,
+		}},
+	}
+}
 
-	var requests requestLog
-	got, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, requests.record)
+// With no builder config, produce POSTs a neutral local-build config as SSZ and asks for the payload; a bare
+// block comes back without reveal data.
+func TestGetGloasBeaconBlock(t *testing.T) {
+	node := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
+
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, []byte{0x02}, testRandao, nil)
 	require.NoError(t, err)
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, requestLog{{method: http.MethodPost}}, requests)
-	require.Equal(t, "/eth/v4/validator/blocks/7", gotPath)
-	require.Equal(t, "true", gotIncludePayload) // a self-build answers with BlockContents (SIP #94 §6)
-	require.Equal(t, "0x01", gotRandao)         // randao is the 5th arg, graffiti the 4th
-	// graffiti is padded to a full 32-byte value before hex-encoding (lighthouse rejects a short one).
-	require.Equal(t, "0x02"+strings.Repeat("00", 31), gotGraffiti)
-	require.Equal(t, contentTypeSSZ, gotAccept)
-	require.Equal(t, contentTypeJSON, gotContentType)
-	// the neutral local-build body: no builders, p2p bids weighed at par with the local build (100).
-	require.Contains(t, string(gotBody), `"builders":[]`)
-	require.Contains(t, string(gotBody), `"builder_boost_factor":"100"`)
 	require.Equal(t, phase0.Slot(7), got.Block.Slot)
 	require.Nil(t, got.Envelope, "a bare block response carries no reveal data")
+	require.Empty(t, got.BuilderURL)
+
+	req, body := node.lastRequest(t)
+	require.Equal(t, http.MethodPost, req.Method)
+	query := req.URL.Query()
+	require.Equal(t, "true", query.Get("include_payload")) // a self-build answers with BlockContents (SIP #94 §6)
+	require.Equal(t, "0x01"+strings.Repeat("00", 95), query.Get("randao_reveal"))
+	require.Equal(t, "0x02"+strings.Repeat("00", 31), query.Get("graffiti"))
+	require.Equal(t, contentTypeSSZ, req.Header.Get("Content-Type"))
+	require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+	neutral, err := gloas.NeutralProduceBuilderConfig().MarshalSSZ()
+	require.NoError(t, err)
+	require.Equal(t, neutral, body)
 }
 
-// A self-build response is BlockContents, flagged by Eth-Execution-Payload-Included: the block plus the
-// envelope, blobs, and KZG proofs the operator reveals in §6.
-func TestRequestGloasBeaconBlock_SelfBuildContents(t *testing.T) {
+// A self-build answers with BlockContents, flagged by Eth-Execution-Payload-Included: the block plus the
+// envelope, blobs and KZG proofs the operator reveals in §6.
+func TestGetGloasBeaconBlock_SelfBuildContents(t *testing.T) {
+	block := testGloasBlock()
+	blockRoot, err := block.HashTreeRoot()
+	require.NoError(t, err)
+	envelope := minimalExecutionPayloadEnvelope()
+	envelope.BeaconBlockRoot = blockRoot // go-eth2-client checks the envelope is the block's
 	contents := &gloas.BlockContents{
-		Block:                    gloas.TestingBeaconBlock(7),
-		ExecutionPayloadEnvelope: minimalExecutionPayloadEnvelope(),
+		Block:                    block,
+		ExecutionPayloadEnvelope: envelope,
 		KZGProofs:                []deneb.KZGProof{{0x01}, {0x02}},
 		Blobs:                    []deneb.Blob{{0x03}},
 	}
-	contentsSSZ, err := contents.MarshalSSZ()
-	require.NoError(t, err)
+	node := newFakeNode(t, produceRoute, produceResponse(t, contents, true))
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Eth-Execution-Payload-Included", "true")
-		_, _ = w.Write(contentsSSZ)
-	}))
-	defer srv.Close()
-
-	got, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, discardRequest)
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
 	require.NoError(t, err)
 	require.Equal(t, phase0.Slot(7), got.Block.Slot)
 	require.Empty(t, got.BuilderURL)
 	require.NotNil(t, got.Envelope)
+	require.Equal(t, phase0.Root(blockRoot), got.Envelope.Envelope.BeaconBlockRoot)
 	require.Equal(t, gloas.BuilderIndexSelfBuild, got.Envelope.Envelope.BuilderIndex)
 	require.Equal(t, contents.KZGProofs, got.Envelope.KZGProofs)
 	require.Equal(t, contents.Blobs, got.Envelope.Blobs)
 }
 
-// A BlockContents body not flagged by Eth-Execution-Payload-Included is a beacon-node contract violation;
-// produce fails naming the header rather than misreading the body as a block.
-func TestRequestGloasBeaconBlock_ContentsWithoutHeaderFails(t *testing.T) {
-	contents := &gloas.BlockContents{
-		Block:                    gloas.TestingBeaconBlock(7),
-		ExecutionPayloadEnvelope: minimalExecutionPayloadEnvelope(),
+// With a builder config, produce sends it as the SSZ body, and a block built on a builder's bid comes back bare,
+// with the winning builder's Eth-Builder-Url (beacon-APIs#630).
+func TestGetGloasBeaconBlock_BuilderBid(t *testing.T) {
+	const builderURL = "https://builder.example.com"
+	cfg := testBuilderConfig(builderURL, 10)
+	block := testGloasBlock()
+	bid := block.Body.SignedExecutionPayloadBid.Message
+	bid.BuilderIndex, bid.Value = 5, 10 // a builder's bid at its entry's min_bid
+	node := newFakeNode(t, produceRoute, produceResponse(t, block, false, mocks.WithHeader("Eth-Builder-Url", builderURL)))
+
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, cfg)
+	require.NoError(t, err)
+	require.Equal(t, builderURL, got.BuilderURL)
+	require.Equal(t, gloas.BuilderIndex(5), got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+	require.Nil(t, got.Envelope, "the winning builder releases its envelope")
+
+	_, body := node.lastRequest(t)
+	want, err := cfg.MarshalSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, body)
+}
+
+// GetGloasBeaconBlock moves on from a beacon node that is down, from one that predates the beacon-APIs#630
+// POST, and from one whose block go-eth2-client refuses (here a builder bid below its entry's min_bid); the
+// next beacon node serves the block. Each request is recorded against the beacon node it went to.
+func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
+	const builderURL = "https://builder.example.com"
+	belowMinBid := testGloasBlock()
+	bid := belowMinBid.Body.SignedExecutionPayloadBid.Message
+	bid.BuilderIndex, bid.Value = 5, 9
+
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close() // refuses connections: the first beacon node is down
+	predating := newFakeNode(t, produceRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)))
+	refused := newFakeNode(t, produceRoute, produceResponse(t, belowMinBid, false, mocks.WithHeader("Eth-Builder-Url", builderURL)))
+	serving := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
+
+	client, err := New(t.Context(), zap.NewNop(), Options{
+		BeaconNodeAddr: strings.Join([]string{down.URL, predating.srv.URL, refused.srv.URL, serving.srv.URL}, ";"),
+		CommonTimeout:  400 * time.Millisecond,
+		LongTimeout:    500 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
+	got, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig(builderURL, 10))
+	require.NoError(t, err)
+	require.Equal(t, gloas.BuilderIndexSelfBuild, got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+	for _, node := range []*fakeNode{predating, refused, serving} {
+		require.Equal(t, 1, node.requestCount())
+		req, _ := node.lastRequest(t)
+		require.Equal(t, http.MethodPost, req.Method)
 	}
-	contentsSSZ, err := contents.MarshalSSZ()
-	require.NoError(t, err)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(contentsSSZ)
-	}))
-	defer srv.Close()
-
-	_, err = requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, discardRequest)
-	require.ErrorContains(t, err, "Eth-Execution-Payload-Included")
+	downAddr, predatingAddr := client.clients[0].Address(), client.clients[1].Address()
+	refusedAddr, servingAddr := client.clients[2].Address(), client.clients[3].Address()
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: downAddr, method: http.MethodPost, failed: true}:                                           1, // refused: no status
+		{server: predatingAddr, method: http.MethodPost, failed: true, status: http.StatusMethodNotAllowed}: 1,
+		{server: refusedAddr, method: http.MethodPost, failed: true}:                                        1, // a block refused after a 200
+		{server: servingAddr, method: http.MethodPost}:                                                      1,
+	}, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
 }
 
-// An unconfigured cluster against a beacon node that predates the produceBlockV4 POST (beacon-APIs#630):
-// the neutral POST is rejected (405) and the fallback GET carries the neutral boost factor (100).
-func TestRequestGloasBeaconBlock_UnconfiguredFallbackToGET(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
-	require.NoError(t, err)
+const blocksRoute = "/eth/v2/beacon/blocks"
 
-	var methods []string
-	var getBoost string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		methods = append(methods, r.Method)
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed) // node predates beacon-APIs#630 (GET-only)
-			return
-		}
-		getBoost = r.URL.Query().Get("builder_boost_factor")
-		_, _ = w.Write(blockSSZ)
-	}))
-	defer srv.Close()
-
-	var requests requestLog
-	got, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, requests.record)
-	require.NoError(t, err)
-	require.Equal(t, []string{http.MethodPost, http.MethodGet}, methods, "unconfigured POST 405 falls back to GET")
-	require.Equal(t, requestLog{{method: http.MethodPost, failed: true, status: http.StatusMethodNotAllowed}, {method: http.MethodGet}}, requests,
-		"the rejected POST and the fallback GET are recorded as two requests")
-	require.Equal(t, "100", getBoost, "the fallback GET carries the neutral builder_boost_factor")
-	require.Equal(t, phase0.Slot(7), got.Block.Slot)
-}
-
-// With a builder config, produce is a POST carrying the JSON BuilderConfig body and the winning builder's
-// Eth-Builder-Url is read back from the response (beacon-APIs#630).
-func TestRequestGloasBeaconBlock_POST(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
-	require.NoError(t, err)
-
-	var gotMethod, gotContentType, gotConsensusVersion string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotContentType = r.Header.Get("Content-Type")
-		gotConsensusVersion = r.Header.Get("Eth-Consensus-Version")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.Header().Set("Eth-Builder-Url", "https://builder.example.com")
-		_, _ = w.Write(blockSSZ)
-	}))
-	defer srv.Close()
-
-	cfg := &gloas.ProduceBuilderConfig{
-		MinBid:             10,
-		BuilderBoostFactor: 100,
-		Builders: []gloas.ProduceBuilderEntry{{
-			URL:  "https://builder.example.com",
-			Auth: &gloas.SignedBuilderRequestAuth{Message: &gloas.BuilderRequestAuth{Data: []byte{0x01}, Slot: 7}},
-		}},
-	}
-	var requests requestLog
-	got, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, cfg, requests.record)
-	require.NoError(t, err)
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, requestLog{{method: http.MethodPost}}, requests)
-	require.Equal(t, contentTypeJSON, gotContentType)
-	require.Equal(t, consensusVersionGloas, gotConsensusVersion)
-	require.Contains(t, string(gotBody), `"min_bid":"10"`)
-	require.Equal(t, "https://builder.example.com", got.BuilderURL)
-	require.Equal(t, phase0.Slot(7), got.Block.Slot)
-}
-
-// A beacon node that predates the produceBlockV4 POST answers it with 404; produce then retries that node
-// as the legacy GET, carrying builder_boost_factor (the one knob the pre-#630 GET also honors).
-func TestRequestGloasBeaconBlock_POSTFallbackToGET(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
-	require.NoError(t, err)
-
-	var methods []string
-	var getBoost, getAccept string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		methods = append(methods, r.Method)
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusNotFound) // node predates beacon-APIs#630
-			return
-		}
-		getBoost = r.URL.Query().Get("builder_boost_factor")
-		getAccept = r.Header.Get("Accept")
-		_, _ = w.Write(blockSSZ)
-	}))
-	defer srv.Close()
-
-	cfg := &gloas.ProduceBuilderConfig{BuilderBoostFactor: 150}
-	var requests requestLog
-	got, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, cfg, requests.record)
-	require.NoError(t, err)
-	require.Equal(t, []string{http.MethodPost, http.MethodGet}, methods, "POST 404 falls back to GET")
-	require.Equal(t, requestLog{{method: http.MethodPost, failed: true, status: http.StatusNotFound}, {method: http.MethodGet}}, requests,
-		"the rejected POST and the fallback GET are recorded as two requests")
-	require.Equal(t, "150", getBoost, "the fallback GET carries the configured builder_boost_factor")
-	require.Equal(t, contentTypeSSZ, getAccept, "the fallback GET still asks for the SSZ block")
-	require.Equal(t, phase0.Slot(7), got.Block.Slot)
-	require.Empty(t, got.BuilderURL)
-}
-
-// A produce response tagged with a non-Gloas Eth-Consensus-Version is rejected — a wrong-fork guard.
-func TestRequestGloasBeaconBlock_WrongConsensusVersion(t *testing.T) {
-	blockSSZ, err := gloas.TestingBeaconBlock(7).MarshalSSZ()
-	require.NoError(t, err)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Eth-Consensus-Version", "fulu")
-		_, _ = w.Write(blockSSZ)
-	}))
-	defer srv.Close()
-
-	var requests requestLog
-	_, err = requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, requests.record)
-	require.ErrorContains(t, err, "Eth-Consensus-Version")
-	require.ErrorContains(t, err, "fulu")
-	require.Equal(t, requestLog{{method: http.MethodPost, failed: true}}, requests,
-		"a wrong-fork response is recorded as a failed POST and does not fall back to GET")
-}
-
-// Only a missing route or method (404/405) falls back: a POST the beacon node fails is returned as is.
-func TestRequestGloasBeaconBlock_POSTServerErrorDoesNotFallBack(t *testing.T) {
-	var methods []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		methods = append(methods, r.Method)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-
-	var requests requestLog
-	_, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, requests.record)
-	require.Equal(t, http.StatusInternalServerError, responseStatusCode(err))
-	require.Equal(t, []string{http.MethodPost}, methods, "a 500 is no reason to retry as GET")
-	require.Equal(t, requestLog{{method: http.MethodPost, failed: true, status: http.StatusInternalServerError}}, requests)
-}
-
-// A fallback GET that fails too is recorded as a second, failed request, and its error is returned.
-func TestRequestGloasBeaconBlock_FallbackGETFailure(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusNotFound) // node predates beacon-APIs#630
-			return
-		}
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
-
-	var requests requestLog
-	_, err := requestGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, 7, []byte{0x02}, []byte{0x01}, nil, requests.record)
-	require.Equal(t, http.StatusServiceUnavailable, responseStatusCode(err), "the GET's failure is the one returned")
-	require.Equal(t, requestLog{
-		{method: http.MethodPost, failed: true, status: http.StatusNotFound},
-		{method: http.MethodGet, failed: true, status: http.StatusServiceUnavailable},
-	}, requests)
-}
-
+// Every beacon node gets the signed block, as SSZ, not just the first to accept it, and one accepting it is
+// enough. A builder URL is echoed as Eth-Builder-Url (owner-match forwarding, beacon-APIs#630) so the beacon
+// node forwards the block to the winning builder; without one the header is absent.
 func TestSubmitGloasBeaconBlock(t *testing.T) {
-	var gotMethod, gotPath, gotVersion, gotAccept, gotContentType string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotVersion = r.Header.Get("Eth-Consensus-Version")
-		gotAccept = r.Header.Get("Accept")
-		gotContentType = r.Header.Get("Content-Type")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	err := submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil)
+	block := &gloas.SignedBeaconBlock{Message: gloas.TestingBeaconBlock(9), Signature: phase0.BLSSignature{0x01}}
+	want, err := block.MarshalSSZ()
 	require.NoError(t, err)
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v2/beacon/blocks", gotPath)
-	require.Equal(t, consensusVersionGloas, gotVersion)
-	// the route answers with no content and JSON errors; Prysm refuses an SSZ-only Accept with 406.
-	require.Equal(t, contentTypeJSON, gotAccept)
-	require.Equal(t, contentTypeSSZ, gotContentType)
-	require.Equal(t, []byte{0x01, 0x02}, gotBody)
+
+	for name, builderURL := range map[string]string{"builder URL": "https://builder.example.com", "no builder URL": ""} {
+		t.Run(name, func(t *testing.T) {
+			accepting := []*fakeNode{
+				newStatusNode(t, blocksRoute, http.StatusOK),
+				newStatusNode(t, blocksRoute, http.StatusOK),
+			}
+			failing := newStatusNode(t, blocksRoute, http.StatusInternalServerError)
+			client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
+
+			require.NoError(t, client.SubmitGloasBeaconBlock(t.Context(), block, builderURL))
+
+			failing.lastRequest(t)
+			for _, node := range accepting {
+				req, body := node.lastRequest(t)
+				require.Equal(t, http.MethodPost, req.Method)
+				require.Equal(t, contentTypeSSZ, req.Header.Get("Content-Type"))
+				require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+				// The route answers with no content and JSON errors; Prysm refuses an SSZ-only Accept with 406.
+				require.Equal(t, contentTypeJSON, req.Header.Get("Accept"))
+				require.Equal(t, builderURL, req.Header.Get("Eth-Builder-Url"))
+				require.Equal(t, want, body)
+			}
+		})
+	}
 }
 
-// The Eth-Builder-Url echo (owner-match forwarding, beacon-APIs#630) must reach the publish POST as a
-// request header so the beacon node forwards the block to the winning builder.
-func TestSubmitGloasBeaconBlock_EchoesBuilderURL(t *testing.T) {
-	var gotBuilderURL string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotBuilderURL = r.Header.Get("Eth-Builder-Url")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
+// A block the beacon node already knows is a successful submit: every operator submits the decided block for
+// redundancy, so non-leader duplicates must not surface as errors. A genuine rejection still fails.
+func TestSubmitGloasBeaconBlockRejections(t *testing.T) {
+	block := &gloas.SignedBeaconBlock{Message: gloas.TestingBeaconBlock(9)}
+	submit := func(status int, message string) error {
+		node := newFakeNode(t, blocksRoute, mocks.NewResponse(json.RawMessage(message), mocks.WithStatusCode(status)))
+		return newFakeNodeClient(t, node).SubmitGloasBeaconBlock(t.Context(), block, "")
+	}
 
-	err := submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02},
-		map[string]string{"Eth-Builder-Url": "https://builder.example.com"})
-	require.NoError(t, err)
-	require.Equal(t, "https://builder.example.com", gotBuilderURL)
-}
-
-// A block the beacon node already knows is treated as a successful submit: every operator submits the
-// decided block for redundancy, so non-leader duplicates must not surface as errors.
-func TestSubmitGloasBeaconBlock_AlreadyKnownIsSuccess(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"code":500,"message":"BLOCK_ERROR_ALREADY_KNOWN"}`) // Lodestar's response before v1.47
-	}))
-	defer srv.Close()
-
-	require.NoError(t, submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil))
-}
-
-// A genuine rejection (not "already known") still propagates as an error.
-func TestSubmitGloasBeaconBlock_RealErrorPropagates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"code":400,"message":"invalid block"}`)
-	}))
-	defer srv.Close()
-
-	require.Error(t, submitGloasBeaconBlock(context.Background(), unmaskedAddr{srv.URL}, []byte{0x01, 0x02}, nil))
+	// Lodestar's response before v1.47.
+	require.NoError(t, submit(http.StatusInternalServerError, `{"code":500,"message":"BLOCK_ERROR_ALREADY_KNOWN"}`))
+	require.Error(t, submit(http.StatusBadRequest, `{"code":400,"message":"invalid block"}`))
 }

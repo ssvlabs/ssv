@@ -13,7 +13,7 @@ import (
 // canonical, fork-maintained Ethereum types (progressive-SSZ correct) — rather than hand-rolled here, and
 // the SSV wire types shared with other implementations (the §2 consensus value and the §6 blinded
 // envelope) from ssv-spec. Only the §4 consensus value (GloasProposalData) and the SSV-node types
-// (BuilderConfig, PTCDuty, ...) live in this package.
+// (BuilderConfig, PTCDuties, ...) live in this package.
 type (
 	BeaconBlock                    = eth2gloas.BeaconBlock
 	BeaconBlockBody                = eth2gloas.BeaconBlockBody
@@ -41,6 +41,18 @@ type (
 	// SignedBuilderRequestAuth is a BuilderRequestAuth with the validator's signature, carried in
 	// builder-API request bodies and forwarded unchanged by every hop.
 	SignedBuilderRequestAuth = eth2gloas.SignedBuilderRequestAuth
+	// BuilderPreferencesEntry is one entry of the beacon-APIs#630 submitBuilderPreferences body: the
+	// ahead-of-time preference the beacon node forwards, by URL, to that builder's submitBuilderPreferences,
+	// so the builder holds MaxExecutionPayment, authenticated by Auth, before the bid request arrives.
+	BuilderPreferencesEntry = eth2gloas.BuilderPreferencesEntry
+	// ProduceBuilderConfig is the beacon-APIs#630 produceBlockV4 request body: one entry per builder-API bid
+	// request, and the top-level MinBid and BuilderBoostFactor that govern p2p bids (see BuildProduceConfig).
+	// It is distinct from this package's keymanager-APIs#88 BuilderConfig, the operator config it is
+	// resolved from.
+	ProduceBuilderConfig = eth2gloas.BuilderConfig
+	// ProduceBuilderEntry is one builder-API bid request in a ProduceBuilderConfig: the builder URL, the
+	// reconstructed auth, and the per-builder knobs, already resolved against the config defaults.
+	ProduceBuilderEntry = eth2gloas.BuilderEntry
 
 	// GloasBeaconVote is the committee runner's consensus value on Gloas slots (SIP #94 §2): the
 	// Gloas-only spec's BeaconVote, which carries the BN-supplied payload-status AttestationData.Index in

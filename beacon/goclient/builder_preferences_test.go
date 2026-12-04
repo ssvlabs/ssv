@@ -1,11 +1,8 @@
 package goclient
 
 import (
-	"context"
-	"encoding/json"
-	"io"
+	"encoding/binary"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -14,44 +11,74 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
-func TestSubmitBuilderPreferences(t *testing.T) {
-	prefs := []*gloas.BuilderPreferencesEntry{{
-		ProposerPubKey:      phase0.BLSPubKey{0xab},
-		URL:                 "https://builder.example.com",
-		Auth:                &gloas.SignedBuilderRequestAuth{Message: &gloas.BuilderRequestAuth{Data: []byte{0x01}, Slot: 9}},
-		MaxExecutionPayment: 250,
+const builderPreferencesRoute = "/eth/v1/validator/builder_preferences"
+
+func testBuilderPreferences() []*gloas.BuilderPreferencesEntry {
+	return []*gloas.BuilderPreferencesEntry{{
+		ProposerPubkey: phase0.BLSPubKey{0xaa},
+		URL:            []byte("https://builder.example.com"),
+		Auth: &gloas.SignedBuilderRequestAuth{
+			Message:   &gloas.BuilderRequestAuth{Data: []byte("builder.example.com"), Slot: 9},
+			Signature: phase0.BLSSignature{0xbb},
+		},
+		MaxExecutionPayment: 1_000_000,
 	}}
-
-	var gotMethod, gotPath, gotVersion string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotVersion = r.Header.Get("Eth-Consensus-Version")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	require.NoError(t, submitBuilderPreferences(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, prefs))
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v1/validator/builder_preferences", gotPath)
-	require.Equal(t, consensusVersionGloas, gotVersion)
-	require.Contains(t, string(gotBody), `"max_execution_payment":"250"`) // uint64 as a decimal string
-	require.Contains(t, string(gotBody), `"proposer_pubkey":"0xab00`)     // pubkey as 0x-hex
-	want, err := json.Marshal(prefs)
-	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(gotBody))
 }
 
-// A 404 — a beacon node predating the merged beacon-APIs#630 endpoint — is flagged as a missing endpoint
-// rather than a transient failure.
-func TestSubmitBuilderPreferencesMissingRoute(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"code":404,"message":"not found"}`, http.StatusNotFound)
-	}))
-	defer srv.Close()
+// sszList encodes entries as an SSZ list of variable-size elements: their offsets, then their encodings.
+func sszList(t *testing.T, entries []*gloas.BuilderPreferencesEntry) []byte {
+	t.Helper()
+	encoded := make([][]byte, len(entries))
+	size := 4 * len(entries)
+	for i, entry := range entries {
+		var err error
+		encoded[i], err = entry.MarshalSSZ()
+		require.NoError(t, err)
+		size += len(encoded[i])
+	}
+	list := make([]byte, 0, size)
+	offset := 4 * len(entries)
+	for _, element := range encoded {
+		list = binary.LittleEndian.AppendUint32(list, uint32(offset)) // #nosec G115 -- small test lists
+		offset += len(element)
+	}
+	for _, element := range encoded {
+		list = append(list, element...)
+	}
+	return list
+}
 
-	err := submitBuilderPreferences(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, nil)
-	require.ErrorContains(t, err, "beacon node lacks the gloas builder_preferences endpoint")
-	require.ErrorContains(t, err, "status 404")
+// Every beacon node gets the entries, as SSZ, not just the first to accept them, and one accepting them is
+// enough.
+func TestSubmitBuilderPreferences(t *testing.T) {
+	entries := testBuilderPreferences()
+	accepting := []*fakeNode{
+		newStatusNode(t, builderPreferencesRoute, http.StatusOK),
+		newStatusNode(t, builderPreferencesRoute, http.StatusOK),
+	}
+	failing := newStatusNode(t, builderPreferencesRoute, http.StatusInternalServerError)
+	client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
+
+	require.NoError(t, client.SubmitBuilderPreferences(t.Context(), entries))
+
+	failing.lastRequest(t)
+	for _, node := range accepting {
+		req, body := node.lastRequest(t)
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, contentTypeSSZ, req.Header.Get("Content-Type"))
+		require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+		require.Equal(t, sszList(t, entries), body)
+	}
+}
+
+// A beacon node without the route is flagged as lacking the endpoint; other failures are not.
+func TestSubmitBuilderPreferencesFailures(t *testing.T) {
+	err := newFakeNodeClient(t, newStatusNode(t, builderPreferencesRoute, http.StatusNotFound)).
+		SubmitBuilderPreferences(t.Context(), testBuilderPreferences())
+	require.ErrorContains(t, err, "beacon node lacks the gloas builder_preferences endpoint (beacon-APIs#630)")
+
+	err = newFakeNodeClient(t, newStatusNode(t, builderPreferencesRoute, http.StatusInternalServerError)).
+		SubmitBuilderPreferences(t.Context(), testBuilderPreferences())
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "beacon node lacks")
 }

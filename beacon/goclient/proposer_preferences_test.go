@@ -1,12 +1,9 @@
 package goclient
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,11 +18,13 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
+const proposerPreferencesRoute = "/eth/v1/validator/proposer_preferences"
+
 // GoClient must satisfy the proposer-preferences beacon-node surface.
 var _ beacon.ProposerPreferencesCalls = (*GoClient)(nil)
 
-func TestSubmitProposerPreferences(t *testing.T) {
-	prefs := []*gloas.SignedProposerPreferences{{
+func testProposerPreferences() []*gloas.SignedProposerPreferences {
+	return []*gloas.SignedProposerPreferences{{
 		Message: &gloas.ProposerPreferences{
 			DependentRoot:  phase0.Root{0xaa},
 			ProposalSlot:   9,
@@ -35,78 +34,79 @@ func TestSubmitProposerPreferences(t *testing.T) {
 		},
 		Signature: phase0.BLSSignature{0xbb},
 	}}
+}
 
-	var gotMethod, gotPath, gotVersion string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotVersion = r.Header.Get("Eth-Consensus-Version")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
+// Every beacon node gets the preferences, as SSZ, not just the first to accept them, and one accepting them
+// is enough.
+func TestSubmitProposerPreferences(t *testing.T) {
+	prefs := testProposerPreferences()
+	accepting := []*fakeNode{
+		newStatusNode(t, proposerPreferencesRoute, http.StatusOK),
+		newStatusNode(t, proposerPreferencesRoute, http.StatusOK),
+	}
+	failing := newStatusNode(t, proposerPreferencesRoute, http.StatusInternalServerError)
+	client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
 
-	require.NoError(t, submitProposerPreferences(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, prefs))
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v1/validator/proposer_preferences", gotPath)
-	require.Equal(t, consensusVersionGloas, gotVersion)
-	want, err := json.Marshal(prefs)
+	require.NoError(t, client.SubmitProposerPreferences(t.Context(), prefs))
+
+	// SignedProposerPreferences is fixed-size, so the SSZ list is its elements back to back.
+	want, err := prefs[0].MarshalSSZ()
 	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(gotBody))
+	failing.lastRequest(t)
+	for _, node := range accepting {
+		req, body := node.lastRequest(t)
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, contentTypeSSZ, req.Header.Get("Content-Type"))
+		require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+		require.Equal(t, want, body)
+	}
 }
 
-// A 404 — a BN build without the route (predating the merged beacon-APIs#608 endpoint) — is
-// flagged as a missing endpoint rather than a transient failure.
-func TestSubmitProposerPreferencesMissingRoute(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"code":404,"message":"Route POST:/eth/v1/validator/proposer_preferences not found"}`, http.StatusNotFound)
-	}))
-	defer srv.Close()
+// A beacon node without the route (predating the merged beacon-APIs#608 endpoint) is flagged as lacking
+// the endpoint; other failures are not.
+func TestSubmitProposerPreferencesFailures(t *testing.T) {
+	err := newFakeNodeClient(t, newStatusNode(t, proposerPreferencesRoute, http.StatusNotFound)).
+		SubmitProposerPreferences(t.Context(), testProposerPreferences())
+	require.ErrorContains(t, err, "beacon node lacks the gloas proposer_preferences endpoint (beacon-APIs#608)")
 
-	err := submitProposerPreferences(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, nil)
-	require.ErrorContains(t, err, "beacon node lacks the gloas proposer_preferences endpoint")
-	require.ErrorContains(t, err, "status 404")
-}
-
-// Non-404 failures surface unchanged — no missing-endpoint flag.
-func TestSubmitProposerPreferencesOtherStatusUnflagged(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"code":500,"message":"internal"}`, http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-
-	err := submitProposerPreferences(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, nil)
-	require.ErrorContains(t, err, "status 500")
+	err = newFakeNodeClient(t, newStatusNode(t, proposerPreferencesRoute, http.StatusInternalServerError)).
+		SubmitProposerPreferences(t.Context(), testProposerPreferences())
+	require.Error(t, err)
 	require.NotContains(t, err.Error(), "beacon node lacks")
 }
 
-func TestRequestProposerDutiesDependentRoot(t *testing.T) {
-	want := phase0.Root{0xde, 0xad, 0xbe, 0xef}
+// The dependent root comes from the v2 proposer-duties response; a response without a valid one fails.
+func TestProposerDutiesDependentRoot(t *testing.T) {
+	root := phase0.Root{0xde, 0xad, 0xbe, 0xef}
+	for _, tc := range []struct {
+		name     string
+		response string
+		wantErr  string
+	}{
+		{name: "dependent root", response: `{"dependent_root":"` + root.String() + `","execution_optimistic":false,"data":[]}`},
+		{name: "malformed dependent root", response: `{"dependent_root":"0x00","execution_optimistic":false,"data":[]}`, wantErr: "dependent root"},
+		{name: "no dependent root", response: `{"execution_optimistic":false,"data":[]}`, wantErr: "carry no dependent root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
+				if r.URL.Path == "/eth/v2/validator/duties/proposer/3" {
+					return mocks.NewResponse(json.RawMessage(tc.response)), nil
+				}
+				return resp, nil
+			})
+			defer srv.Close()
+			client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: srv.URL, CommonTimeout: time.Second, LongTimeout: time.Second})
+			require.NoError(t, err)
 
-	var gotMethod, gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		// phase0.Root marshals to the "0x…" JSON string the endpoint returns.
-		_ = json.NewEncoder(w).Encode(map[string]any{"dependent_root": want, "data": []any{}})
-	}))
-	defer srv.Close()
-
-	got, err := requestProposerDutiesDependentRoot(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 3)
-	require.NoError(t, err)
-	require.Equal(t, http.MethodGet, gotMethod)
-	require.Equal(t, "/eth/v2/validator/duties/proposer/3", gotPath)
-	require.Equal(t, want, got)
-}
-
-// A dependent_root that is not a valid 32-byte "0x…" root is rejected (phase0.Root.UnmarshalJSON).
-func TestRequestProposerDutiesDependentRootRejectsMalformed(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"dependent_root":"0x00","data":[]}`)
-	}))
-	defer srv.Close()
-
-	_, err := requestProposerDutiesDependentRoot(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 3)
-	require.Error(t, err)
+			got, err := client.ProposerDutiesDependentRoot(t.Context(), 3)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, root, got)
+		})
+	}
 }
 
 // The client remembers the dependent root of each epoch's last successful fetch, so a §5 runner whose own

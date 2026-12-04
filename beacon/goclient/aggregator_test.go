@@ -888,9 +888,8 @@ func TestComputeAttestationDataRoot_GloasKeepsBNIndex(t *testing.T) {
 	require.NoError(t, err)
 
 	client := newAggregatorTestClient(&cfg, &aggregatorClientMock{})
-	// On Gloas, GetAttestationData uses a hand-rolled fetch (not go-eth2-client, whose post-Electra
-	// validation would reject the payload-status Index=1) — inject the BN's data via the fetch hook so this
-	// test exercises computeAttestationDataRoot's index-keeping independent of the transport.
+	// Inject the BN's data via the fetch hook so this test exercises computeAttestationDataRoot's
+	// index-keeping independent of the transport.
 	client.fetchAttestationDataFunc = func(_ context.Context, gotSlot phase0.Slot) (*phase0.AttestationData, error) {
 		require.Equal(t, slot, gotSlot)
 		return attData, nil
@@ -971,7 +970,7 @@ func TestFetchVersionedAggregate_GloasRetriesFlippedPayloadStatus(t *testing.T) 
 	}
 
 	client := newAggregatorTestClient(&cfg, service)
-	// Gloas attestation data comes from the hand-rolled fetch; inject the BN's view via the hook.
+	// Inject the BN's view via the fetch hook.
 	client.fetchAttestationDataFunc = func(context.Context, phase0.Slot) (*phase0.AttestationData, error) {
 		return bnData, nil
 	}

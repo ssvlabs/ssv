@@ -89,7 +89,7 @@ OperatorPrivateKey:
 #   Entries:
 #     - URL: "https://builder.example.com"
 #       # AuthData: "0x..."          # omit to default to the URL's hostname
-#       # BuilderPubKeys: ["0x..."]  # optionally pin the builder's bid-signing key(s); empty = any
+#       # BuilderPubKeys: ["0x..."]  # optionally pin the builder's bid-signing key(s), up to 64; empty = any
 #       # MaxExecutionPayment: 0     # cap on trusted execution-layer payment
 #       # MinBid: 0                  # optional; inherits the top-level MinBid
 #       # BuilderBoostFactor: 100    # optional; inherits the top-level BuilderBoostFactor
