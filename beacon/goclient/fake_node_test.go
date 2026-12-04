@@ -16,6 +16,14 @@ import (
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
 
+// The beacon-APIs media types and consensus-version header the tests check go-eth2-client's requests for.
+const (
+	contentTypeJSON        = "application/json"
+	contentTypeSSZ         = "application/octet-stream"
+	consensusVersionHeader = "Eth-Consensus-Version"
+	consensusVersionGloas  = "gloas"
+)
+
 // fakeNode is a fake beacon node that answers route with a fixed response, every other path as the mocks
 // package does, and records the requests to route.
 type fakeNode struct {

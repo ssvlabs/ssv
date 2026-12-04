@@ -2,10 +2,7 @@ package goclient
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -16,24 +13,35 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
-// Gloas produce endpoint: v4 with include_payload=true (SIP #94 §6). A self-build response is BlockContents
-// — the block plus the envelope, blobs, and KZG proofs the operator reveals in §6 — so the reveal never
-// depends on which beacon node built the block; any other response is the bare bid-carrying BeaconBlock,
-// told apart by the Eth-Execution-Payload-Included header. Produce POSTs a BuilderConfig body
-// (beacon-APIs#630): the direct-builder overlay when configured, else a neutral local-build config.
-const (
-	gloasProduceBlockPath          = "/eth/v4/validator/blocks/%d?randao_reveal=%s&graffiti=%s&include_payload=true" // slot, randao 0x-hex, graffiti 0x-hex
-	executionPayloadIncludedHeader = "Eth-Execution-Payload-Included"
-)
-
-// GetGloasBeaconBlock produces a Gloas (ePBS) block from the first beacon node that succeeds (see
-// requestGloasBeaconBlock). It stays hand-rolled: go-eth2-client's EPBSProposal holds the returned bid to
-// its own checks, which refuse blocks beacon nodes legitimately return — Lighthouse's and Lodestar's for a
-// bid whose execution payment exceeds its entry's cap, and Lighthouse's below-floor bid when its local
-// build fails.
+// GetGloasBeaconBlock produces a Gloas (ePBS) block through go-eth2-client's EPBSProposal (produceBlockV4),
+// from the first beacon node that succeeds, each asked in turn with its own timeout. It asks for the payload
+// (include_payload, SIP #94 §6), so a self-build comes back with the envelope, blobs and KZG proofs the
+// operator reveals in §6, and the reveal never depends on which beacon node built the block; a builder's bid
+// comes back as the bare block. builderConfig is the request body (beacon-APIs#630): the direct-builder
+// overlay when configured, else a neutral local-build config.
+//
+// go-eth2-client refuses a block that doesn't match the request or the config, such as a builder bid below
+// its min_bid, and the next beacon node is asked. Asking them in turn rather than through the multi client
+// keeps such a refusal from penalizing the beacon node for the node's other calls.
 func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+	if builderConfig == nil {
+		builderConfig = gloas.NeutralProduceBuilderConfig()
+	}
+	includePayload := true
+	opts := &api.EPBSProposalOpts{
+		Slot:           slot,
+		BuilderConfig:  builderConfig,
+		IncludePayload: &includePayload,
+	}
+	copy(opts.RandaoReveal[:], randao)
+	copy(opts.Graffiti[:], graffiti)
+
 	return firstClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
-		return requestGloasBeaconBlock(ctx, gc.clientAddresses[client], slot, graffiti, randao, builderConfig)
+		resp, err := client.EPBSProposal(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return producedBlock(resp)
 	})
 }
 
@@ -62,54 +70,21 @@ func (gc *GoClient) SubmitGloasBeaconBlock(ctx context.Context, block *gloas.Sig
 	})
 }
 
-// requestGloasBeaconBlock produces one Gloas block from a single beacon node: it POSTs builderConfig as the
-// beacon-APIs#630 JSON body (a neutral local-build config when nil) and decodes the SSZ response.
-func requestGloasBeaconBlock(ctx context.Context, addr unmaskedAddr, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
-	if builderConfig == nil {
-		builderConfig = gloas.NeutralProduceBuilderConfig()
+// producedBlock reads an EPBSProposal response: the block, with the envelope contents when the payload is
+// included, and the winning builder's Eth-Builder-Url, empty for a self-build or a p2p bid.
+func producedBlock(resp *api.Response[*api.VersionedEPBSProposal]) (*gloas.ProducedBlock, error) {
+	if resp == nil || resp.Data == nil {
+		return nil, errors.New("no gloas proposal in response")
 	}
-	jsonBody, err := json.Marshal(builderConfig)
-	if err != nil {
-		return nil, fmt.Errorf("marshal builder config: %w", err)
-	}
-	// Graffiti must be a full 32-byte value in the query — lighthouse rejects a short one with 400
-	// "Invalid query string" (mirror the mature GetBeaconBlock path which pads to [32]byte).
-	g := [32]byte{}
-	copy(g[:], graffiti)
-	path := fmt.Sprintf(gloasProduceBlockPath, slot, "0x"+hex.EncodeToString(randao), "0x"+hex.EncodeToString(g[:]))
-
-	respBody, header, err := gloasHTTPDo(ctx, http.MethodPost, addr, path, jsonBody, contentTypeSSZ, contentTypeJSON)
-	if err != nil {
-		return nil, err
-	}
-	return decodeGloasProduceResponse(respBody, header)
-}
-
-// decodeGloasProduceResponse decodes a produceBlockV4 SSZ response: BlockContents when the
-// Eth-Execution-Payload-Included header says the beacon node self-built and included the payload, else a
-// bare BeaconBlock. The winning builder's Eth-Builder-Url is read from the response header either way.
-func decodeGloasProduceResponse(respBody []byte, header http.Header) (*gloas.ProducedBlock, error) {
-	if err := checkGloasConsensusVersion(header); err != nil {
-		return nil, err
-	}
-	produced := &gloas.ProducedBlock{BuilderURL: header.Get("Eth-Builder-Url")}
-	included := header.Get(executionPayloadIncludedHeader)
-	if !strings.EqualFold(included, "true") {
-		block, err := decodeGloasBlock(respBody)
-		if err != nil {
-			return nil, fmt.Errorf("produce response with %s=%q: %w", executionPayloadIncludedHeader, included, err)
-		}
-		produced.Block = block
+	proposal := resp.Data
+	produced := &gloas.ProducedBlock{BuilderURL: responseHeader(resp.Metadata, "Eth-Builder-Url")}
+	// go-eth2-client fills the arm Eth-Execution-Payload-Included selects: the block, and the envelope too when
+	// the payload is included.
+	if !proposal.ExecutionPayloadIncluded {
+		produced.Block = proposal.Gloas
 		return produced, nil
 	}
-
-	contents := &gloas.BlockContents{}
-	if err := contents.UnmarshalSSZ(respBody); err != nil {
-		return nil, fmt.Errorf("produce response with %s=%q: decode gloas block contents: %w", executionPayloadIncludedHeader, included, err)
-	}
-	if contents.Block == nil || contents.ExecutionPayloadEnvelope == nil {
-		return nil, errors.New("gloas block contents without a block or envelope")
-	}
+	contents := proposal.GloasContents
 	produced.Block = contents.Block
 	produced.Envelope = &gloas.ProducedEnvelope{
 		Envelope:  contents.ExecutionPayloadEnvelope,
@@ -119,21 +94,14 @@ func decodeGloasProduceResponse(respBody []byte, header http.Header) (*gloas.Pro
 	return produced, nil
 }
 
-// checkGloasConsensusVersion guards against a beacon node returning a wrong-fork block: it fails when the
-// produce response's Eth-Consensus-Version is present but not "gloas". An absent header is tolerated (not
-// every node sets it on the response), with the SSZ decode as the backstop.
-func checkGloasConsensusVersion(header http.Header) error {
-	if v := header.Get(consensusVersionHeader); v != "" && !strings.EqualFold(v, consensusVersionGloas) {
-		return fmt.Errorf("produce response Eth-Consensus-Version %q, want %q", v, consensusVersionGloas)
+// responseHeader returns the response header name, which go-eth2-client passes on in the response metadata,
+// or "" when the beacon node didn't send it.
+func responseHeader(metadata map[string]any, name string) string {
+	for key, value := range metadata {
+		if strings.EqualFold(key, name) {
+			header, _ := value.(string)
+			return header
+		}
 	}
-	return nil
-}
-
-// decodeGloasBlock unmarshals an SSZ produce response into a Gloas block.
-func decodeGloasBlock(ssz []byte) (*gloas.BeaconBlock, error) {
-	block := &gloas.BeaconBlock{}
-	if err := block.UnmarshalSSZ(ssz); err != nil {
-		return nil, fmt.Errorf("decode gloas beacon block: %w", err)
-	}
-	return block, nil
+	return ""
 }
