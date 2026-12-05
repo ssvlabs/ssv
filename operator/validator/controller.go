@@ -1128,8 +1128,8 @@ func (c *Controller) ReportValidatorStatuses(ctx context.Context) {
 					With(zap.Uint32("count", count)).
 					With(zap.Duration("elapsed_time", time.Since(start))).
 					Info("recording validator status")
-				recordValidatorStatus(ctx, count, status)
 			}
+			recordValidatorStatusCounts(ctx, validatorStatusGauge, validatorsPerStatus)
 		case <-ctx.Done():
 			c.logger.Info("terminating reporting validator statuses (due to context canceled)")
 			return
