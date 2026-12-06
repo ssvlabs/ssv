@@ -1,6 +1,7 @@
 package storage_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -30,14 +31,14 @@ func TestStorage_DropRecipients(t *testing.T) {
 	require.NoError(t, err)
 
 	// Update fee recipient
-	rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+	rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 	require.NoError(t, err)
 	require.NotNil(t, rd)
 	require.NotNil(t, rd.Nonce)
 	require.Equal(t, storage.Nonce(0), *rd.Nonce)
 
 	// Try to save same fee recipient again - should return nil
-	rdDup, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+	rdDup, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 	require.NoError(t, err)
 	require.Nil(t, rdDup)
 
@@ -70,7 +71,7 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		var feeRecipient bellatrix.ExecutionAddress
 		copy(feeRecipient[:], "0x2")
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Equal(t, owner, rd.Owner)
@@ -87,12 +88,12 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		var feeRecipient bellatrix.ExecutionAddress
 		copy(feeRecipient[:], "0x2")
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 
 		// Save again with same fee recipient - should return nil
-		rdDup, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rdDup, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.Nil(t, rdDup)
 
@@ -114,14 +115,14 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		require.NoError(t, err)
 
 		// Set initial fee recipient
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.NotNil(t, rd.Nonce)
 		require.Equal(t, storage.Nonce(0), *rd.Nonce)
 
 		// Update fee recipient
-		rdNew, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient2)
+		rdNew, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient2, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rdNew)
 		require.NotNil(t, rdNew.Nonce)
@@ -140,12 +141,12 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		var feeRecipient2 bellatrix.ExecutionAddress
 		copy(feeRecipient2[:], "0x3")
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Nil(t, rd.Nonce)
 
-		rdNew, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient2)
+		rdNew, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient2, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rdNew)
 		require.Nil(t, rdNew.Nonce)
@@ -161,7 +162,7 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		var feeRecipient bellatrix.ExecutionAddress
 		copy(feeRecipient[:], "0x2")
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 
@@ -184,7 +185,7 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 			owners = append(owners, owner)
 			expectedRecipients = append(expectedRecipients, feeRecipient)
 
-			_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+			_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 			require.NoError(t, err)
 		}
 
@@ -200,7 +201,7 @@ func TestStorage_SaveAndGetRecipientData(t *testing.T) {
 		owner := common.BytesToAddress([]byte("0x11111"))
 		feeRecipient := bellatrix.ExecutionAddress(owner)
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Equal(t, owner, rd.Owner)
@@ -243,7 +244,7 @@ func TestStorage_NonceManagement(t *testing.T) {
 		var feeRecipient bellatrix.ExecutionAddress
 		copy(feeRecipient[:], "custom_fee")
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Nil(t, rd.Nonce)
@@ -293,7 +294,7 @@ func TestStorage_NonceManagement(t *testing.T) {
 		owner := common.BytesToAddress([]byte("0x11116"))
 		feeRecipient := bellatrix.ExecutionAddress(owner)
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 
@@ -306,7 +307,7 @@ func TestStorage_NonceManagement(t *testing.T) {
 		owner := common.BytesToAddress([]byte("0x11117"))
 		feeRecipient := bellatrix.ExecutionAddress(owner)
 
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 
@@ -343,9 +344,9 @@ func TestStorage_Persistence(t *testing.T) {
 		storage1, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
 		require.NoError(t, err)
 
-		_, err = storage1.SaveRecipientData(nil, owner1, feeRecipient1)
+		_, err = storage1.SaveRecipientData(nil, owner1, feeRecipient1, storage.EventBlock{})
 		require.NoError(t, err)
-		_, err = storage1.SaveRecipientData(nil, owner2, feeRecipient2)
+		_, err = storage1.SaveRecipientData(nil, owner2, feeRecipient2, storage.EventBlock{})
 		require.NoError(t, err)
 
 		// Bump nonce for owner1
@@ -375,7 +376,7 @@ func TestStorage_Persistence(t *testing.T) {
 		require.Equal(t, storage.Nonce(2), nonce)
 
 		// Update fee recipient and verify in-memory map
-		_, err = storage2.SaveRecipientData(nil, owner1, newFeeRecipient)
+		_, err = storage2.SaveRecipientData(nil, owner1, newFeeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 
 		recipient1New, err := storage2.GetFeeRecipient(owner1)
@@ -412,7 +413,7 @@ func TestGetFeeRecipient(t *testing.T) {
 		copy(feeRecipient[:], []byte("0xFEE"))
 
 		// Save fee recipient
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Equal(t, owner, rd.Owner)
@@ -432,12 +433,12 @@ func TestGetFeeRecipient(t *testing.T) {
 		copy(feeRecipient2[:], []byte("0xFEE2"))
 
 		// Save initial fee recipient
-		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1)
+		rd, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient1, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 
 		// Update fee recipient
-		rd, err = storageCollection.SaveRecipientData(nil, owner, feeRecipient2)
+		rd, err = storageCollection.SaveRecipientData(nil, owner, feeRecipient2, storage.EventBlock{})
 		require.NoError(t, err)
 		require.NotNil(t, rd)
 		require.Equal(t, feeRecipient2, rd.FeeRecipient)
@@ -454,7 +455,7 @@ func TestGetFeeRecipient(t *testing.T) {
 		copy(feeRecipient[:], []byte("0xFEE"))
 
 		// Save fee recipient
-		_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+		_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 		require.NoError(t, err)
 
 		// Verify it exists
@@ -477,7 +478,7 @@ func TestGetFeeRecipient(t *testing.T) {
 			var feeRecipient bellatrix.ExecutionAddress
 			copy(feeRecipient[:], fmt.Sprintf("fee%d", i))
 
-			_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient)
+			_, err := storageCollection.SaveRecipientData(nil, owner, feeRecipient, storage.EventBlock{})
 			require.NoError(t, err)
 		}
 
@@ -515,4 +516,215 @@ func newRecipientStorageForTest(logger *zap.Logger) (storage.Recipients, func())
 	return s, func() {
 		db.Close()
 	}
+}
+
+// GetFeeRecipientAt answers with the fee recipient the owner had set by the cutoff, and only once the contract
+// events are processed past it (SIP-94 §5).
+func TestStorage_GetFeeRecipientAt(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	ownerDefault := bellatrix.ExecutionAddress(owner)
+	recipientA := bellatrix.ExecutionAddress{0xa}
+	recipientB := bellatrix.ExecutionAddress{0xb}
+
+	t.Run("refuses until the events are processed past the cutoff", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+
+		_, err := s.GetFeeRecipientAt(owner, 100)
+		require.ErrorIs(t, err, storage.ErrFeeRecipientEventsNotCovered)
+
+		// Coverage has to be strictly past the cutoff (SIP-94 §5).
+		s.SetFeeRecipientEventCoverage(100)
+		_, err = s.GetFeeRecipientAt(owner, 100)
+		require.ErrorIs(t, err, storage.ErrFeeRecipientEventsNotCovered)
+
+		s.SetFeeRecipientEventCoverage(101)
+		_, err = s.GetFeeRecipientAt(owner, 100)
+		require.NoError(t, err)
+	})
+
+	t.Run("coverage never moves backwards", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+
+		s.SetFeeRecipientEventCoverage(500)
+		s.SetFeeRecipientEventCoverage(400)
+		require.Equal(t, uint64(500), s.FeeRecipientEventCoverage())
+	})
+
+	t.Run("owner without an event gets its own address", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+		s.SetFeeRecipientEventCoverage(1_000)
+
+		got, err := s.GetFeeRecipientAt(owner, 100)
+		require.NoError(t, err)
+		require.Equal(t, ownerDefault, got)
+
+		// A validator registration creates the record with the default.
+		require.NoError(t, s.BumpNonce(nil, owner))
+		got, err = s.GetFeeRecipientAt(owner, 100)
+		require.NoError(t, err)
+		require.Equal(t, ownerDefault, got)
+	})
+
+	t.Run("reads the last change at or before the cutoff", func(t *testing.T) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		defer db.Close()
+		s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+		s.SetFeeRecipientEventCoverage(1_000)
+
+		require.NoError(t, s.BumpNonce(nil, owner))
+		_, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+		_, err = s.SaveRecipientData(nil, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: 200})
+		require.NoError(t, err)
+
+		check := func(t *testing.T, s storage.Recipients) {
+			t.Helper()
+			for cutoff, want := range map[uint64]bellatrix.ExecutionAddress{
+				99:  ownerDefault,
+				100: recipientA, // the cutoff block is included
+				199: recipientA,
+				200: recipientB,
+				999: recipientB,
+			} {
+				got, err := s.GetFeeRecipientAt(owner, cutoff)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "cutoff %d", cutoff)
+			}
+			current, err := s.GetFeeRecipient(owner)
+			require.NoError(t, err)
+			require.Equal(t, recipientB, current)
+		}
+		check(t, s)
+
+		// The history survives a restart.
+		reloaded, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+		reloaded.SetFeeRecipientEventCoverage(1_000)
+		check(t, reloaded)
+
+		// The nonce is kept through the changes.
+		nonce, err := reloaded.GetNextNonce(nil, owner)
+		require.NoError(t, err)
+		require.Equal(t, storage.Nonce(1), nonce)
+	})
+
+	t.Run("an event before any validator starts from the owner's address", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+		s.SetFeeRecipientEventCoverage(1_000)
+
+		_, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+
+		got, err := s.GetFeeRecipientAt(owner, 99)
+		require.NoError(t, err)
+		require.Equal(t, ownerDefault, got)
+		got, err = s.GetFeeRecipientAt(owner, 100)
+		require.NoError(t, err)
+		require.Equal(t, recipientA, got)
+	})
+
+	t.Run("a record written before the history holds at every cutoff", func(t *testing.T) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		defer db.Close()
+
+		// What an earlier version stored: the current value only.
+		legacy, err := json.Marshal(map[string]any{
+			"ownerAddress":        owner,
+			"feeRecipientAddress": [20]byte(recipientA),
+			"nonce":               3,
+		})
+		require.NoError(t, err)
+		require.NoError(t, db.Set([]byte("test"), append([]byte("recipients/"), owner.Bytes()...), legacy))
+
+		s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+		s.SetFeeRecipientEventCoverage(1_000)
+
+		got, err := s.GetFeeRecipientAt(owner, 1)
+		require.NoError(t, err)
+		require.Equal(t, recipientA, got)
+
+		// Its first change keeps the earlier value for the cutoffs before it.
+		_, err = s.SaveRecipientData(nil, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: 200})
+		require.NoError(t, err)
+		got, err = s.GetFeeRecipientAt(owner, 199)
+		require.NoError(t, err)
+		require.Equal(t, recipientA, got)
+		got, err = s.GetFeeRecipientAt(owner, 200)
+		require.NoError(t, err)
+		require.Equal(t, recipientB, got)
+
+		nonce, err := s.GetNextNonce(nil, owner)
+		require.NoError(t, err)
+		require.Equal(t, storage.Nonce(4), nonce)
+	})
+
+	t.Run("setting the same value records no change", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+		s.SetFeeRecipientEventCoverage(1_000)
+
+		rd, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+		require.Len(t, rd.History, 2)
+		rd, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 20, Timestamp: 200})
+		require.NoError(t, err)
+		require.Nil(t, rd)
+	})
+
+	t.Run("changes older than the retention fold into the entry before the window", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+
+		const day = 24 * 60 * 60
+		start := uint64(1_700_000_000)
+		recipientC := bellatrix.ExecutionAddress{0xc}
+		_, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: start})
+		require.NoError(t, err)
+		_, err = s.SaveRecipientData(nil, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: start + 3600})
+		require.NoError(t, err)
+		rd, err := s.SaveRecipientData(nil, owner, recipientC, storage.EventBlock{Number: 30, Timestamp: start + 2*day})
+		require.NoError(t, err)
+
+		// Only the value in effect when the window opens (B) and the changes inside it (C) are left.
+		require.Len(t, rd.History, 2)
+		require.Equal(t, recipientB, rd.History[0].FeeRecipient)
+		require.Equal(t, recipientC, rd.History[1].FeeRecipient)
+
+		s.SetFeeRecipientEventCoverage(start + 3*day)
+		got, err := s.GetFeeRecipientAt(owner, start+2*day-1)
+		require.NoError(t, err)
+		require.Equal(t, recipientB, got)
+		got, err = s.GetFeeRecipientAt(owner, start+2*day)
+		require.NoError(t, err)
+		require.Equal(t, recipientC, got)
+
+		// A cutoff before the retained history can't be answered.
+		_, err = s.GetFeeRecipientAt(owner, start)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, storage.ErrFeeRecipientEventsNotCovered)
+	})
+
+	t.Run("dropping the recipients resets the coverage", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+		s.SetFeeRecipientEventCoverage(1_000)
+		_, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+
+		require.NoError(t, s.DropRecipients())
+		require.Zero(t, s.FeeRecipientEventCoverage())
+		s.SetFeeRecipientEventCoverage(1_000)
+		got, err := s.GetFeeRecipientAt(owner, 500)
+		require.NoError(t, err)
+		require.Equal(t, ownerDefault, got)
+	})
 }

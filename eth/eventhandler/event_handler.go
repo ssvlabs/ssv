@@ -70,6 +70,9 @@ type EventHandler struct {
 	keyManager          ekm.KeyManager
 	doppelgangerHandler DoppelgangerProvider
 
+	// blockTimestamp resolves the timestamp of a block whose logs arrived without one (see WithBlockTimestamps).
+	blockTimestamp BlockTimestampFunc
+
 	fullNode bool
 	logger   *zap.Logger
 }
@@ -171,6 +174,9 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 
 	var tasks []Task
 	for _, log := range block.Logs {
+		if log.BlockTimestamp == 0 {
+			log.BlockTimestamp = block.Timestamp
+		}
 		task, err := eh.processEvent(ctx, txn, log)
 		if err != nil {
 			return nil, err
@@ -186,6 +192,13 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 
 	if err := txn.Commit(); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
+	}
+
+	// Blocks are processed in order, so every fee recipient event up to this block is now applied: proposer
+	// preferences whose fee recipient cutoff precedes its timestamp may be signed (SIP-94 §5). A block
+	// without a known timestamp leaves the coverage where it was.
+	if block.Timestamp != 0 {
+		eh.nodeStorage.SetFeeRecipientEventCoverage(block.Timestamp)
 	}
 
 	return tasks, nil
@@ -383,7 +396,7 @@ func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event 
 			return nil, nil
 		}
 
-		updated, err := eh.handleFeeRecipientAddressUpdated(txn, feeRecipientAddressUpdatedEvent)
+		updated, err := eh.handleFeeRecipientAddressUpdated(ctx, txn, feeRecipientAddressUpdatedEvent)
 		if err != nil {
 			recordEventProcessFailure(ctx, abiEvent.Name)
 
@@ -510,7 +523,7 @@ func (eh *EventHandler) processLocalEvent(ctx context.Context, txn basedb.Txn, e
 		return nil
 	case FeeRecipientAddressUpdated:
 		data := event.Data.(contract.ContractFeeRecipientAddressUpdated)
-		_, err := eh.handleFeeRecipientAddressUpdated(txn, &data)
+		_, err := eh.handleFeeRecipientAddressUpdated(ctx, txn, &data)
 		if err != nil {
 			return fmt.Errorf("handle FeeRecipientAddressUpdated: %w", err)
 		}

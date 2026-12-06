@@ -9,7 +9,10 @@ import (
 // BlockLogs holds a block's number and its logs.
 type BlockLogs struct {
 	BlockNumber uint64
-	Logs        []ethtypes.Log
+	// Timestamp is the block's Unix timestamp, or zero when it isn't known: the execution client's logs
+	// didn't carry it and the block's header wasn't fetched (historical sync fetches no headers).
+	Timestamp uint64
+	Logs      []ethtypes.Log
 }
 
 // sortLogsCanonical sorts logs in place into canonical on-chain order: block number, then
@@ -42,6 +45,7 @@ func PackLogs(logs []ethtypes.Log) []BlockLogs {
 		if len(all) == 0 || all[len(all)-1].BlockNumber != log.BlockNumber {
 			all = append(all, BlockLogs{
 				BlockNumber: log.BlockNumber,
+				Timestamp:   log.BlockTimestamp,
 			})
 		}
 

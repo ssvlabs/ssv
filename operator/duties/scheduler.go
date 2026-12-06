@@ -81,19 +81,23 @@ type ValidatorController interface {
 }
 
 type SchedulerOptions struct {
-	Ctx                     context.Context
-	BeaconNode              BeaconNode
-	ExecutionClient         ExecutionClient
-	NetworkConfig           *networkconfig.Network
-	ValidatorProvider       ValidatorProvider
-	ValidatorController     ValidatorController
-	DutyExecutor            DutyExecutor
-	IndicesChgCh            chan struct{}
-	ValidatorRegistrationCh <-chan RegistrationDescriptor
-	ValidatorExitCh         <-chan ExitDescriptor
-	SlotTickerProvider      slotticker.Provider
-	DutyStore               *dutystore.Store
-	P2PNetwork              network.P2PNetwork
+	Ctx                 context.Context
+	BeaconNode          BeaconNode
+	ExecutionClient     ExecutionClient
+	NetworkConfig       *networkconfig.Network
+	ValidatorProvider   ValidatorProvider
+	ValidatorController ValidatorController
+	DutyExecutor        DutyExecutor
+	// FeeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
+	// processed. Proposer preferences are held back until it is past their fee recipient cutoff; nil disables
+	// the hold.
+	FeeRecipientEventCoverage func() uint64
+	IndicesChgCh              chan struct{}
+	ValidatorRegistrationCh   <-chan RegistrationDescriptor
+	ValidatorExitCh           <-chan ExitDescriptor
+	SlotTickerProvider        slotticker.Provider
+	DutyStore                 *dutystore.Store
+	P2PNetwork                network.P2PNetwork
 	// ExporterMode disables handlers that make sense only for operators
 	// executing duties (e.g., validator registration). When true, scheduler
 	// still fetches/stores duties for all validators but does not execute them.
@@ -183,7 +187,7 @@ func NewScheduler(logger *zap.Logger, opts *SchedulerOptions) *Scheduler {
 			NewCommitteeHandler(dutyStore.Attester, dutyStore.SyncCommittee, true),
 			NewValidatorRegistrationHandler(opts.ValidatorRegistrationCh),
 			NewVoluntaryExitHandler(dutyStore.VoluntaryExit, opts.ValidatorExitCh),
-			NewProposerPreferencesHandler(),
+			NewProposerPreferencesHandler(opts.FeeRecipientEventCoverage),
 		)
 	}
 	return s

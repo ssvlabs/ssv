@@ -41,7 +41,7 @@ func TestProposerPreferencesHandler_emitForEpoch_emitsAndCachesPerEpoch(t *testi
 		Times(1)
 
 	executed := make(chan []*spectypes.ValidatorDuty, 1)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = networkconfig.TestNetwork
 	h.validatorProvider = vp
@@ -71,7 +71,7 @@ func TestProposerPreferencesHandler_emitForEpoch_noLocalValidators(t *testing.T)
 	vp := NewMockValidatorProvider(ctrl)
 	vp.EXPECT().SelfParticipatingValidators(epoch).Return(nil).Times(1)
 
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.validatorProvider = vp
 
@@ -97,7 +97,7 @@ func TestProposerPreferencesHandler_emitForEpoch_noProposals(t *testing.T) {
 		Return([]*eth2apiv1.ProposerDuty{}, nil).Times(1)
 
 	executed := make(chan []*spectypes.ValidatorDuty, 1)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.validatorProvider = vp
 	h.beaconNode = bn
@@ -135,7 +135,7 @@ func TestProposerPreferencesHandler_emitForEpoch_skipsReachedSlotsAndBoundsPerDu
 
 	executed := make(chan []*spectypes.ValidatorDuty, 3)
 	deadlines := make(chan time.Time, 3)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = networkconfig.TestNetwork
 	h.validatorProvider = vp
@@ -185,7 +185,7 @@ func TestProposerPreferencesHandler_firstGloasTickRechecksBoundaryEpoch(t *testi
 	)
 
 	executed := make(chan []*spectypes.ValidatorDuty, 2)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = netCfg
 	h.validatorProvider = vp
@@ -215,7 +215,7 @@ func TestProposerPreferencesHandler_emitGraceAfterIndicesChange(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	vp := NewMockValidatorProvider(ctrl)
 
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = netCfg
 	h.validatorProvider = vp
@@ -241,7 +241,7 @@ func TestProposerPreferencesHandler_emitGraceAfterIndicesChange(t *testing.T) {
 
 // evictOutdated drops only epochs strictly before the current one.
 func TestProposerPreferencesHandler_evictOutdated(t *testing.T) {
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	for _, e := range []phase0.Epoch{4, 5, 6} {
 		h.emitted[e] = phase0.Root{}
 	}
@@ -286,7 +286,7 @@ func TestProposerPreferencesHandler_emitForTick(t *testing.T) {
 				Return([]*eth2apiv1.ProposerDuty{{PubKey: pk, ValidatorIndex: idx, Slot: proposalSlot}}, nil).Times(1)
 
 			executed := make(chan []*spectypes.ValidatorDuty, 1)
-			h := NewProposerPreferencesHandler()
+			h := NewProposerPreferencesHandler(nil)
 			h.logger = zap.NewNop()
 			h.netCfg = netCfg
 			h.validatorProvider = vp
@@ -312,7 +312,7 @@ func TestProposerPreferencesHandler_preForkEmissionWaitsForMidEpoch(t *testing.T
 	netCfg := networkconfig.TestNetworkWithGloas(gloasEpoch)
 	ctrl := gomock.NewController(t)
 
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = netCfg
 	h.validatorProvider = NewMockValidatorProvider(ctrl)
@@ -356,7 +356,7 @@ func TestProposerPreferencesHandler_recheckReEmitsOnlyOnDependentRootChange(t *t
 	)
 
 	executed := make(chan []*spectypes.ValidatorDuty, 2)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = networkconfig.TestNetwork
 	h.validatorProvider = vp
@@ -405,7 +405,7 @@ func TestProposerPreferencesHandler_recheckSurvivesFetchFailure(t *testing.T) {
 	)
 
 	executed := make(chan []*spectypes.ValidatorDuty, 2)
-	h := NewProposerPreferencesHandler()
+	h := NewProposerPreferencesHandler(nil)
 	h.logger = zap.NewNop()
 	h.netCfg = networkconfig.TestNetwork
 	h.validatorProvider = vp
@@ -431,4 +431,54 @@ func TestProposerPreferencesHandler_recheckSurvivesFetchFailure(t *testing.T) {
 	require.False(t, h.recheckLookahead, "a completed recheck re-arms nothing")
 	require.Equal(t, rootB, h.emitted[epoch])
 	require.Len(t, executed, 2, "the first emit and the changed-root re-emit")
+}
+
+// An epoch's preferences are held back until the contract events are processed past the epoch's fee recipient
+// cutoff (SIP #94 §5): a lagging event sync delays the emission instead of letting the operator sign a fee
+// recipient its peers don't. The epoch is left unprocessed, so the next tick retries.
+func TestProposerPreferencesHandler_emitForEpoch_waitsForFeeRecipientEvents(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	epoch := phase0.Epoch(5)
+	idx := phase0.ValidatorIndex(7)
+	proposalSlot := phase0.Slot(60)
+	currentSlot := phase0.Slot(40)
+	pk := phase0.BLSPubKey{1, 2, 3}
+	cutoff := networkconfig.TestNetwork.ProposerPreferencesFeeRecipientCutoff(epoch)
+	require.Equal(t, uint64(networkconfig.TestNetwork.EpochStartTime(epoch-1).Unix()), cutoff)
+
+	vp := NewMockValidatorProvider(ctrl)
+	vp.EXPECT().SelfParticipatingValidators(epoch).
+		Return([]*types.SSVShare{{Share: spectypes.Share{ValidatorIndex: idx, ValidatorPubKey: spectypes.ValidatorPK(pk)}}}).
+		Times(3)
+
+	// The beacon node is asked only once the gate opens.
+	bn := NewMockBeaconNode(ctrl)
+	bn.EXPECT().ProposerDutiesDependentRoot(gomock.Any(), epoch).Return(phase0.Root{0xaa}, nil).Times(1)
+	bn.EXPECT().ProposerDuties(gomock.Any(), epoch, []phase0.ValidatorIndex{idx}).
+		Return([]*eth2apiv1.ProposerDuty{{PubKey: pk, ValidatorIndex: idx, Slot: proposalSlot}}, nil).
+		Times(1)
+
+	var coverage uint64
+	executed := make(chan []*spectypes.ValidatorDuty, 1)
+	h := NewProposerPreferencesHandler(func() uint64 { return coverage })
+	h.logger = zap.NewNop()
+	h.netCfg = networkconfig.TestNetwork
+	h.validatorProvider = vp
+	h.beaconNode = bn
+	h.dutiesExecutor = &captureExecutor{executed: executed}
+
+	// Unknown coverage (just started), then processed up to the cutoff block itself: both hold the epoch back.
+	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
+	coverage = cutoff
+	h.emitForEpoch(context.Background(), epoch, currentSlot, true)
+	require.NotContains(t, h.emitted, epoch)
+	require.Empty(t, executed)
+	require.True(t, h.recheckLookahead, "a held-back recheck must be retried on the next tick")
+
+	// A block past the cutoff is processed: the epoch is emitted.
+	coverage = cutoff + 1
+	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
+	require.Contains(t, h.emitted, epoch)
+	require.Len(t, executed, 1)
 }

@@ -8,7 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/jellydator/ttlcache/v3"
 	specqbft "github.com/ssvlabs/ssv-spec/qbft"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -212,6 +214,7 @@ func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 		FullNode:                   options.FullNode,
 		ExporterMode:               options.ExporterMode,
 		GasLimit:                   options.GasLimit,
+		FeeRecipients:              options.RegistryStorage,
 		MessageValidator:           options.MessageValidator,
 		Graffiti:                   options.Graffiti,
 		ProposerDelay:              options.ProposerDelay,
@@ -1385,7 +1388,7 @@ func SetupRunners(
 		case spectypes.RoleProposerPreferences:
 			runners[role], err = runner.NewProposerPreferencesRunner(runner.ProposerPreferencesRunnerOptions{
 				BaseRunnerOptions:    baseOpts,
-				FeeRecipientProvider: validatorStore,
+				FeeRecipientProvider: cutoffFeeRecipients{owner: share.OwnerAddress, recipients: options.FeeRecipients},
 				GasLimit:             options.GasLimit,
 				Builders:             options.Builders,
 				RequestAuthCache:     requestAuthCache,
@@ -1398,4 +1401,18 @@ func SetupRunners(
 		}
 	}
 	return runners, nil
+}
+
+// cutoffFeeRecipients gives the proposer-preferences runner of one validator its owner's fee recipient as of
+// a cutoff (SIP #94 §5). A validator's owner never changes.
+type cutoffFeeRecipients struct {
+	owner      common.Address
+	recipients validator.OwnerFeeRecipients
+}
+
+func (c cutoffFeeRecipients) GetFeeRecipientAt(_ spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	if c.recipients == nil {
+		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient storage")
+	}
+	return c.recipients.GetFeeRecipientAt(c.owner, cutoff)
 }

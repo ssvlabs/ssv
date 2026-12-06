@@ -144,6 +144,19 @@ func (b *Beacon) EpochStartTime(epoch phase0.Epoch) time.Time {
 	return b.SlotStartTime(b.FirstSlotAtEpoch(epoch))
 }
 
+// ProposerPreferencesFeeRecipientCutoff returns the Unix timestamp that fixes the fee recipient of the proposer
+// preferences for proposal slots in proposalEpoch: the start of epoch proposalEpoch - MIN_SEED_LOOKAHEAD,
+// floored at the genesis epoch (SIP #94 §5). The preferences carry the owner's fee recipient as of the last
+// FeeRecipientAddressUpdated event in an execution block whose timestamp is at or before it. It depends on the
+// proposal epoch alone, so every operator, and every re-emission, reads the same value.
+func (b *Beacon) ProposerPreferencesFeeRecipientCutoff(proposalEpoch phase0.Epoch) uint64 {
+	cutoffEpoch := phase0.Epoch(0)
+	if proposalEpoch > MinSeedLookahead {
+		cutoffEpoch = proposalEpoch - MinSeedLookahead
+	}
+	return uint64(b.EpochStartTime(cutoffEpoch).Unix()) // #nosec G115 -- genesis is after the Unix epoch
+}
+
 // IntervalDuration is the slot fraction that duty deadlines are multiples of: 1/3 of the slot before
 // Gloas, 1/4 from Gloas on. ePBS retimes the deadlines to quarters — attestation/sync 1× (25%),
 // aggregate/contribution 2× (50%), payload attestation 3× (75%); SIP #94 §1.

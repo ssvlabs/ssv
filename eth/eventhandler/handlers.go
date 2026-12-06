@@ -568,7 +568,7 @@ func (eh *EventHandler) handleClusterReactivated(txn basedb.Txn, event *contract
 	return toReactivate, nil
 }
 
-func (eh *EventHandler) handleFeeRecipientAddressUpdated(txn basedb.Txn, event *contract.ContractFeeRecipientAddressUpdated) (bool, error) {
+func (eh *EventHandler) handleFeeRecipientAddressUpdated(ctx context.Context, txn basedb.Txn, event *contract.ContractFeeRecipientAddressUpdated) (bool, error) {
 	logger := eh.logger.With(
 		fields.EventName(FeeRecipientAddressUpdated),
 		fields.TxHash(event.Raw.TxHash),
@@ -580,8 +580,20 @@ func (eh *EventHandler) handleFeeRecipientAddressUpdated(txn basedb.Txn, event *
 
 	feeRecipient := bellatrix.ExecutionAddress(event.RecipientAddress)
 
+	// The block's timestamp decides which proposer preferences the change applies to (SIP-94 §5), so operators
+	// must agree on it: look it up when the execution client's logs don't carry it. Without a way to look it
+	// up it stays unknown (zero), and the change counts as preceding every cutoff.
+	block := registrystorage.EventBlock{Number: event.Raw.BlockNumber, Timestamp: event.Raw.BlockTimestamp}
+	if block.Timestamp == 0 && eh.blockTimestamp != nil {
+		timestamp, err := eh.blockTimestamp(ctx, block.Number)
+		if err != nil {
+			return false, fmt.Errorf("could not get the timestamp of block %d: %w", block.Number, err)
+		}
+		block.Timestamp = timestamp
+	}
+
 	// Save or update fee recipient (handles all logic internally)
-	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient)
+	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient, block)
 	if err != nil {
 		return false, fmt.Errorf("could not save recipient data: %w", err)
 	}

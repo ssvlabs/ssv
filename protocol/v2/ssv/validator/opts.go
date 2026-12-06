@@ -3,6 +3,9 @@ package validator
 import (
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
+	"github.com/ethereum/go-ethereum/common"
+
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
@@ -57,6 +60,14 @@ type CommonOptions struct {
 	// (zero value) keeps the SIP-102 default.
 	LegacyProposerRoundTimeout bool
 	Builders                   gloas.BuilderConfig
+	// FeeRecipients reads an owner's fee recipient as of a cutoff, for the proposer preferences (SIP #94 §5).
+	FeeRecipients OwnerFeeRecipients
+}
+
+// OwnerFeeRecipients reads an owner's fee recipient as of a cutoff (a Unix timestamp); see
+// registrystorage.Recipients.GetFeeRecipientAt.
+type OwnerFeeRecipients interface {
+	GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error)
 }
 
 // NewCommonOptions finalizes a CommonOptions literal: it owns QueueSize (any caller-set value is

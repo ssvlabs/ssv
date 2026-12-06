@@ -106,3 +106,17 @@ func TestPackLogsOrdersByLogIndexWithinTransaction(t *testing.T) {
 	}
 	assert.Equal(t, []uint{3, 9, 10, 11}, gotIndexes)
 }
+
+// PackLogs carries the block timestamp the logs came with, when they came with one.
+func TestPackLogsKeepsBlockTimestamp(t *testing.T) {
+	packed := PackLogs([]types.Log{
+		{BlockNumber: 2, Index: 0},
+		{BlockNumber: 1, Index: 0, BlockTimestamp: 1_000},
+		{BlockNumber: 1, Index: 1, BlockTimestamp: 1_000},
+	})
+	assert.Len(t, packed, 2)
+	assert.Equal(t, uint64(1), packed[0].BlockNumber)
+	assert.Equal(t, uint64(1_000), packed[0].Timestamp)
+	assert.Equal(t, uint64(2), packed[1].BlockNumber)
+	assert.Zero(t, packed[1].Timestamp)
+}

@@ -393,9 +393,14 @@ func TestStreamLogs(t *testing.T) {
 
 		logs := env.client.StreamLogs(env.ctx, 0)
 		var streamedLogsCount atomic.Int64
+		var streamedMu sync.Mutex
+		streamedTimestamps := map[uint64]uint64{}
 		go func() {
 			// Count streamed logs until StreamLogs closes the channel at test cleanup.
 			for block := range logs {
+				streamedMu.Lock()
+				streamedTimestamps[block.BlockNumber] = block.Timestamp
+				streamedMu.Unlock()
 				streamedLogsCount.Add(int64(len(block.Logs)))
 			}
 		}()
@@ -435,6 +440,17 @@ func TestStreamLogs(t *testing.T) {
 					break Wait2
 				}
 			}
+		}
+
+		// Every streamed block carries its timestamp, with or without logs: the event handler dates fee
+		// recipient changes by it, and tracks how far the events are processed.
+		streamedMu.Lock()
+		defer streamedMu.Unlock()
+		require.NotEmpty(t, streamedTimestamps)
+		for blockNumber, timestamp := range streamedTimestamps {
+			header, err := env.client.HeaderByNumber(env.ctx, new(big.Int).SetUint64(blockNumber))
+			require.NoError(t, err)
+			require.Equal(t, header.Time, timestamp, "block %d", blockNumber)
 		}
 	})
 

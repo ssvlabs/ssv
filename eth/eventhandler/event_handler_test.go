@@ -1048,6 +1048,18 @@ func TestHandleBlockEventsStream(t *testing.T) {
 		feeRecipient, err := eh.nodeStorage.GetFeeRecipient(testAddr)
 		require.NoError(t, err)
 		require.Equal(t, testAddr2.Bytes(), feeRecipient[:])
+
+		// The change is recorded at its block's timestamp (SIP-94 §5): a cutoff before the block still
+		// reads the earlier value, the owner's own address.
+		header, err := client.HeaderByNumber(ctx, new(big.Int).SetUint64(block.BlockNumber))
+		require.NoError(t, err)
+		eh.nodeStorage.SetFeeRecipientEventCoverage(header.Time + 1)
+		feeRecipient, err = eh.nodeStorage.GetFeeRecipientAt(testAddr, header.Time)
+		require.NoError(t, err)
+		require.Equal(t, testAddr2.Bytes(), feeRecipient[:])
+		feeRecipient, err = eh.nodeStorage.GetFeeRecipientAt(testAddr, header.Time-1)
+		require.NoError(t, err)
+		require.Equal(t, testAddr.Bytes(), feeRecipient[:])
 	})
 
 	// DO / UNDO in one block tests
@@ -1740,4 +1752,92 @@ func requireKeyManagerDataToNotExist(t *testing.T, eh *EventHandler, expectedAcc
 func requireShareRemovedButSlashingDataKept(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData) {
 	t.Helper()
 	requireKeyManagerData(t, eh, expectedAccounts, validatorData, false, true)
+}
+
+// Processing a block moves the fee recipient event coverage to the block's timestamp, and a
+// FeeRecipientAddressUpdated event is recorded at it. When neither the block nor the log carries a timestamp,
+// the handler looks it up; a failed lookup fails the block rather than recording the change without one.
+func TestFeeRecipientEventTimestamps(t *testing.T) {
+	logger, err := zap.NewDevelopment()
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	ops, err := createOperators(1, 0)
+	require.NoError(t, err)
+
+	eh, _, err := setupEventHandler(t, ctx, logger, networkconfig.TestNetwork, ops[0], false)
+	require.NoError(t, err)
+
+	owner := ethcommon.HexToAddress("0x1111111111111111111111111111111111111111")
+	recipientA := ethcommon.HexToAddress("0x000000000000000000000000000000000000000a")
+	recipientB := ethcommon.HexToAddress("0x000000000000000000000000000000000000000b")
+	contractABI, err := contract.ContractMetaData.GetAbi()
+	require.NoError(t, err)
+	feeRecipientLog := func(blockNumber uint64, recipient ethcommon.Address) ethtypes.Log {
+		abiEvent := contractABI.Events[FeeRecipientAddressUpdated]
+		data, err := abiEvent.Inputs.NonIndexed().Pack(recipient)
+		require.NoError(t, err)
+		return ethtypes.Log{
+			BlockNumber: blockNumber,
+			Topics:      []ethcommon.Hash{abiEvent.ID, ethcommon.BytesToHash(owner.Bytes())},
+			Data:        data,
+		}
+	}
+	process := func(blocks ...executionclient.BlockLogs) error {
+		eventsCh := make(chan executionclient.BlockLogs, len(blocks))
+		for _, block := range blocks {
+			eventsCh <- block
+		}
+		close(eventsCh)
+		_, _, err := eh.HandleBlockEventsStream(ctx, eventsCh, false)
+		return err
+	}
+
+	// A block without a timestamp leaves the coverage unknown.
+	require.NoError(t, process(executionclient.BlockLogs{BlockNumber: 10}))
+	require.Zero(t, eh.nodeStorage.FeeRecipientEventCoverage())
+
+	// The block's timestamp is used for its events, and becomes the coverage.
+	require.NoError(t, process(executionclient.BlockLogs{
+		BlockNumber: 11,
+		Timestamp:   1_100,
+		Logs:        []ethtypes.Log{feeRecipientLog(11, recipientA)},
+	}))
+	require.Equal(t, uint64(1_100), eh.nodeStorage.FeeRecipientEventCoverage())
+
+	// No timestamp on the block or the log: it is looked up, for the event's block.
+	var lookedUp []uint64
+	eh.blockTimestamp = func(_ context.Context, blockNumber uint64) (uint64, error) {
+		lookedUp = append(lookedUp, blockNumber)
+		return 1_200, nil
+	}
+	require.NoError(t, process(executionclient.BlockLogs{
+		BlockNumber: 12,
+		Logs:        []ethtypes.Log{feeRecipientLog(12, recipientB)},
+	}))
+	require.Equal(t, []uint64{12}, lookedUp)
+
+	eh.nodeStorage.SetFeeRecipientEventCoverage(2_000)
+	for cutoff, want := range map[uint64]ethcommon.Address{
+		1_099: owner,
+		1_100: recipientA,
+		1_199: recipientA,
+		1_200: recipientB,
+	} {
+		got, err := eh.nodeStorage.GetFeeRecipientAt(owner, cutoff)
+		require.NoError(t, err)
+		require.Equal(t, want.Bytes(), got[:], "cutoff %d", cutoff)
+	}
+
+	// A failed lookup fails the block: it is not marked processed, so it is retried.
+	eh.blockTimestamp = func(context.Context, uint64) (uint64, error) { return 0, errors.New("no header") }
+	err = process(executionclient.BlockLogs{
+		BlockNumber: 13,
+		Logs:        []ethtypes.Log{feeRecipientLog(13, recipientA)},
+	})
+	require.ErrorContains(t, err, "no header")
+	lastProcessed, found, err := eh.nodeStorage.GetLastProcessedBlock(nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(12), lastProcessed.Uint64())
 }

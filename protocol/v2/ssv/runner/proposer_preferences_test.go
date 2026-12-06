@@ -17,12 +17,13 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
 type errFeeRecipientProvider struct{}
 
-func (errFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (errFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
 	return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 }
 
@@ -30,7 +31,7 @@ func (errFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix
 // in a test freezes byte-identical preferences.
 type fixedFeeRecipientProvider struct{ addr bellatrix.ExecutionAddress }
 
-func (p fixedFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (p fixedFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
 	return p.addr, nil
 }
 
@@ -412,7 +413,7 @@ type switchableFeeRecipientProvider struct {
 	fail bool
 }
 
-func (p *switchableFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (p *switchableFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
 	if p.fail {
 		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 	}
@@ -584,5 +585,93 @@ func TestProposerPreferencesSlotRunner_buildFallsBackToLastDependentRoot(t *test
 
 		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
 		require.Empty(t, network.BroadcastedMsgs)
+	})
+}
+
+// cutoffRecordingFeeRecipientProvider answers by cutoff and records the cutoffs it was asked for.
+type cutoffRecordingFeeRecipientProvider struct {
+	byCutoff map[uint64]bellatrix.ExecutionAddress
+	err      error
+	asked    []uint64
+}
+
+func (p *cutoffRecordingFeeRecipientProvider) GetFeeRecipientAt(_ spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	p.asked = append(p.asked, cutoff)
+	if p.err != nil {
+		return bellatrix.ExecutionAddress{}, p.err
+	}
+	return p.byCutoff[cutoff], nil
+}
+
+// The preference carries the owner's fee recipient as of the proposal epoch's cutoff, the start of the epoch
+// MIN_SEED_LOOKAHEAD before it (SIP #94 §5), and nothing is signed while the contract events aren't processed
+// past that cutoff.
+func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
+	keySet := spectestingutils.Testing4SharesSet()
+	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
+	cfg := cloneTestNetworkConfig()
+	const quorum = 3
+
+	newRunner := func(t *testing.T, feeRecipients *cutoffRecordingFeeRecipientProvider) (*ProposerPreferencesRunner, *protocoltesting.TestingNetwork) {
+		t.Helper()
+		network := protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1])
+		runnerIface, err := NewProposerPreferencesRunner(ProposerPreferencesRunnerOptions{
+			BaseRunnerOptions: BaseRunnerOptions{
+				NetworkConfig:  cfg,
+				Share:          map[phase0.ValidatorIndex]*spectypes.Share{share.ValidatorIndex: share},
+				Beacon:         &prefsTestBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), dependentRoot: phase0.Root{0xaa}},
+				Network:        network,
+				Signer:         ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager()),
+				OperatorSigner: spectestingutils.NewOperatorSigner(keySet, 1),
+			},
+			FeeRecipientProvider: feeRecipients,
+		})
+		require.NoError(t, err)
+		return runnerIface.(*ProposerPreferencesRunner), network
+	}
+
+	// A proposal slot in the next epoch: its cutoff is the start of the current epoch.
+	currentEpoch := cfg.EstimatedCurrentEpoch()
+	proposalSlot := cfg.FirstSlotAtEpoch(currentEpoch+1) + 3
+	cutoff := uint64(cfg.EpochStartTime(currentEpoch).Unix())
+	require.Equal(t, cutoff, cfg.ProposerPreferencesFeeRecipientCutoff(currentEpoch+1))
+	duty := &spectypes.ValidatorDuty{
+		Type:           spectypes.BNRoleProposerPreferences,
+		PubKey:         spectestingutils.TestingValidatorPubKey,
+		Slot:           proposalSlot,
+		ValidatorIndex: share.ValidatorIndex,
+	}
+
+	t.Run("signs the value as of the cutoff", func(t *testing.T) {
+		asOfCutoff := bellatrix.ExecutionAddress{0xc0}
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: asOfCutoff}}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff}, feeRecipients.asked)
+		require.Len(t, network.BroadcastedMsgs, 1)
+		require.Equal(t, asOfCutoff, disp.bySlot[proposalSlot].proposerPreferences.FeeRecipient)
+
+		// A re-emission for the slot asks for the same cutoff, so it signs the same value.
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff, cutoff}, feeRecipients.asked)
+		require.Len(t, network.BroadcastedMsgs, 1)
+	})
+
+	t.Run("signs nothing while the events aren't processed past the cutoff", func(t *testing.T) {
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{err: registrystorage.ErrFeeRecipientEventsNotCovered}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff}, feeRecipients.asked)
+		require.Empty(t, network.BroadcastedMsgs)
+		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
+	})
+
+	t.Run("the first epochs share the genesis cutoff", func(t *testing.T) {
+		genesis := uint64(cfg.EpochStartTime(0).Unix())
+		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(0))
+		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(1))
+		require.Equal(t, uint64(cfg.EpochStartTime(1).Unix()), cfg.ProposerPreferencesFeeRecipientCutoff(2))
 	})
 }

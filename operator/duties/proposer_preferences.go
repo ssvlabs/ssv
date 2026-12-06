@@ -33,6 +33,11 @@ type ProposerPreferencesHandler struct {
 	// emitAfterSlot defers emission until the given slot after a validator-set change (see
 	// HandleDuties / emitForTick). Accessed only from the HandleDuties goroutine.
 	emitAfterSlot phase0.Slot
+
+	// feeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
+	// processed (zero while unknown). An epoch is emitted only once it is past the epoch's fee recipient
+	// cutoff (see emitForEpoch). Nil disables the gate.
+	feeRecipientEventCoverage func() uint64
 }
 
 // indicesChangeEmitGraceSlots is how many slots §5 emission waits after a validator-set change.
@@ -42,9 +47,10 @@ type ProposerPreferencesHandler struct {
 // skew plus the peers' duty-refetch debounce; preferences target future slots, so the delay is free.
 const indicesChangeEmitGraceSlots = 2
 
-func NewProposerPreferencesHandler() *ProposerPreferencesHandler {
+func NewProposerPreferencesHandler(feeRecipientEventCoverage func() uint64) *ProposerPreferencesHandler {
 	return &ProposerPreferencesHandler{
-		emitted: map[phase0.Epoch]phase0.Root{},
+		emitted:                   map[phase0.Epoch]phase0.Root{},
+		feeRecipientEventCoverage: feeRecipientEventCoverage,
 	}
 }
 
@@ -142,6 +148,24 @@ func (h *ProposerPreferencesHandler) emitForEpoch(ctx context.Context, epoch pha
 	indices := h.selfParticipatingIndices(epoch)
 	if len(indices) == 0 {
 		return // no local validators yet; retry on the next tick
+	}
+
+	// A preference carries the owner's fee recipient as of the epoch's cutoff, and must not be signed until
+	// the contract events are processed through an execution block with a later timestamp: until then an
+	// update at or before the cutoff may still be unseen, and this operator would sign another value than
+	// its peers (SIP #94 §5). A lagging event sync therefore delays the epoch's emission. The cutoff is at
+	// least 15 slots old at an epoch's earliest emission and the events are read 8 blocks behind the head,
+	// so a synced node waits here only after a restart or a run of missed slots.
+	if h.feeRecipientEventCoverage != nil {
+		cutoff := h.netCfg.ProposerPreferencesFeeRecipientCutoff(epoch)
+		if coverage := h.feeRecipientEventCoverage(); coverage <= cutoff {
+			h.logger.Debug("deferring proposer preferences: contract events are not processed past the fee recipient cutoff",
+				fields.Epoch(epoch),
+				zap.Uint64("cutoff", cutoff),
+				zap.Uint64("events_processed_through", coverage))
+			h.keepRecheck(recheck)
+			return // retry on the next tick
+		}
 	}
 
 	dependentRoot, err := h.beaconNode.ProposerDutiesDependentRoot(ctx, epoch)

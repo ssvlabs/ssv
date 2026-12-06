@@ -145,7 +145,7 @@ func TestVerifyLogsWithBloom_EmptyRange(t *testing.T) {
 	require.NoError(t, err)
 
 	// Call verifyLogsWithBloom directly with empty logs.
-	result, err := env.client.verifyLogsWithBloom(env.ctx, nil, 2, 6)
+	result, _, err := env.client.verifyLogsWithBloom(env.ctx, nil, 2, 6)
 	require.NoError(t, err)
 	require.Empty(t, result, "empty blocks should produce no logs even after bloom check")
 }
@@ -271,7 +271,7 @@ func TestVerifyLogsWithBloom_BlocksWithExistingLogs(t *testing.T) {
 	}
 
 	headerCalls.Store(0)
-	result, err := client.verifyLogsWithBloom(env.ctx, fakeLogs, 2, 4)
+	result, _, err := client.verifyLogsWithBloom(env.ctx, fakeLogs, 2, 4)
 	require.NoError(t, err)
 	require.Equal(t, 3, len(result))
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"go.uber.org/zap"
@@ -55,6 +56,13 @@ func syncContractEvents(
 		doppelgangerHandler,
 		eventhandler.WithFullNode(),
 		eventhandler.WithLogger(logger),
+		eventhandler.WithBlockTimestamps(func(ctx context.Context, blockNumber uint64) (uint64, error) {
+			header, err := executionClient.HeaderByNumber(ctx, new(big.Int).SetUint64(blockNumber))
+			if err != nil {
+				return 0, err
+			}
+			return header.Time, nil
+		}),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to setup event data handler: %w", err)
@@ -78,7 +86,9 @@ func syncContractEvents(
 			return nil, nil, fmt.Errorf("error occurred while running event data handler: %w", err)
 		}
 
-		// No ongoing sync in local-events mode.
+		// No ongoing sync in local-events mode: the local events are all there is, so there are no later
+		// fee recipient events for the proposer preferences to wait for.
+		nodeStorage.SetFeeRecipientEventCoverage(math.MaxUint64)
 		return eventSyncer, nil, nil
 	}
 

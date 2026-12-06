@@ -189,8 +189,10 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 			// Verify each block's logs against its bloom filter.
 			// Only enabled for streaming (near chain tip) where the Geth bug is most impactful.
 			// Skipped during historical sync to avoid ~200 extra header RPCs per batch.
+			// timestamps holds the block timestamps learned from headers; logs may carry their own.
+			var timestamps map[uint64]uint64
 			if verifyBloom {
-				results, err = ec.verifyLogsWithBloom(ctx, results, fromBlock, toBlock)
+				results, timestamps, err = ec.verifyLogsWithBloom(ctx, results, fromBlock, toBlock)
 				if err != nil {
 					errCh <- err
 					return
@@ -229,6 +231,9 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 				var highestBlock uint64
 				for _, blockLogs := range PackLogs(validLogs) {
+					if blockLogs.Timestamp == 0 {
+						blockLogs.Timestamp = timestamps[blockLogs.BlockNumber]
+					}
 					logCh <- blockLogs
 					if blockLogs.BlockNumber > highestBlock {
 						highestBlock = blockLogs.BlockNumber
@@ -236,7 +241,7 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 				// Emit an empty BlockLogs to indicate progression to the next block.
 				if highestBlock < toBlock {
-					logCh <- BlockLogs{BlockNumber: toBlock}
+					logCh <- BlockLogs{BlockNumber: toBlock, Timestamp: timestamps[toBlock]}
 				}
 			}
 		}

@@ -148,8 +148,20 @@ func (s *storage) GetFeeRecipient(owner common.Address) (bellatrix.ExecutionAddr
 	return s.recipientStore.GetFeeRecipient(owner)
 }
 
-func (s *storage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress) (*registrystorage.RecipientData, error) {
-	return s.recipientStore.SaveRecipientData(rw, owner, feeRecipient)
+func (s *storage) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	return s.recipientStore.GetFeeRecipientAt(owner, cutoff)
+}
+
+func (s *storage) FeeRecipientEventCoverage() uint64 {
+	return s.recipientStore.FeeRecipientEventCoverage()
+}
+
+func (s *storage) SetFeeRecipientEventCoverage(blockTimestamp uint64) {
+	s.recipientStore.SetFeeRecipientEventCoverage(blockTimestamp)
+}
+
+func (s *storage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress, block registrystorage.EventBlock) (*registrystorage.RecipientData, error) {
+	return s.recipientStore.SaveRecipientData(rw, owner, feeRecipient, block)
 }
 
 func (s *storage) DeleteRecipientData(rw basedb.ReadWriter, owner common.Address) error {
