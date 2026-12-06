@@ -75,13 +75,17 @@ func recordedCLRequests(t *testing.T, routeName string, since map[recordedReques
 // since. GetGloasBeaconBlock asks its beacon nodes at once, so a test that needs their requests to end in a
 // set order waits for one to be on record before it lets the next node answer. The wait is a loop rather
 // than require.Eventually, which runs its condition off the test's goroutine, where recordedCLRequests
-// must not assert.
+// must not assert. It polls under the test's context and fails the test after the common timeout.
 func waitForRecordedCLRequest(t *testing.T, routeName string, since map[recordedRequest]uint64, series recordedRequest) {
 	t.Helper()
-	deadline := time.Now().Add(defaultCommonTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), defaultCommonTimeout)
+	defer cancel()
 	for recordedCLRequests(t, routeName, since)[series] != 1 {
-		require.True(t, time.Now().Before(deadline), "%s has not recorded %+v", routeName, series)
-		time.Sleep(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			require.FailNowf(t, ctx.Err().Error(), "%s has not recorded %+v", routeName, series)
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
