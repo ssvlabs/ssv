@@ -324,8 +324,30 @@ func NewAggregatorChecker(
 }
 
 func (v *aggregatorChecker) CheckValue(value []byte) error {
-	_, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
-	return err
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
+	if err != nil {
+		return err
+	}
+
+	// At Gloas slots the aggregate must name the duty's validator as its aggregator (SIP #94 §2): every
+	// operator signs the AggregateAndProof with that validator's key, so the beacon node would reject one
+	// that names another index, and the duty would be lost after consensus instead of changing round. The
+	// leader picks the value, so nothing else ties the two. Pre-Gloas slots keep their rules unchanged.
+	if !v.beaconConfig.IsGloasAtSlot(cd.Duty.Slot) {
+		return nil
+	}
+	aggregateAndProof, _, err := ssvtypes.GetAggregateAndProof(cd)
+	if err != nil {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
+	}
+	aggregatorIndex, err := aggregateAndProof.AggregatorIndex()
+	if err != nil {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
+	}
+	if aggregatorIndex != cd.Duty.ValidatorIndex {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas aggregator index does not match duty validator index")
+	}
+	return nil
 }
 
 type syncCommitteeContributionChecker struct {

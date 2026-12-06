@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/OffchainLabs/go-bitfield"
 	"github.com/attestantio/go-eth2-client/spec"
+	eth2gloas "github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
@@ -455,4 +457,63 @@ func TestProposerChecker_GloasVersionMismatch(t *testing.T) {
 // fork/domain on Gloas slots, so guard the mirror here on the node side, where both are importable.
 func TestGloasDataVersionMirror(t *testing.T) {
 	require.Equal(t, networkconfig.DataVersionGloas, ekm.GloasDataVersion)
+}
+
+// --- aggregator checker, Gloas (ePBS) ---
+
+// aggregatorConsensusData is a single-validator aggregator value for gloasProposerIndex's duty at slot, whose
+// aggregate names aggregatorIndex.
+func aggregatorConsensusData(t *testing.T, slot phase0.Slot, version spec.DataVersion, aggregatorIndex phase0.ValidatorIndex) []byte {
+	t.Helper()
+	attestation := &eth2gloas.Attestation{
+		AggregationBits: bitfield.NewBitlist(8),
+		Data: &phase0.AttestationData{
+			Slot:   slot,
+			Source: &phase0.Checkpoint{},
+			Target: &phase0.Checkpoint{},
+		},
+		CommitteeBits: bitfield.NewBitvector64(),
+	}
+	// Gloas and Electra aggregates share their SSZ bytes, so one encoding serves both versions.
+	dataSSZ, err := (&eth2gloas.AggregateAndProof{AggregatorIndex: aggregatorIndex, Aggregate: attestation}).MarshalSSZ()
+	require.NoError(t, err)
+
+	cd := &spectypes.ProposerConsensusData{
+		Duty: spectypes.ValidatorDuty{
+			Type:           spectypes.BNRoleAggregator,
+			PubKey:         gloasProposerPK,
+			ValidatorIndex: gloasProposerIndex,
+			Slot:           slot,
+		},
+		Version: version,
+		DataSSZ: dataSSZ,
+	}
+	out, err := cd.Encode()
+	require.NoError(t, err)
+	return out
+}
+
+// At Gloas slots the aggregate must name the duty's validator as its aggregator (SIP #94 §2): another index
+// fails the value check, so the round changes instead of the cluster signing an aggregate the beacon node
+// rejects.
+func TestAggregatorChecker_GloasAggregatorIndex(t *testing.T) {
+	cfg := networkconfig.TestNetworkWithGloas(0)
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex)
+
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, networkconfig.DataVersionGloas, gloasProposerIndex)))
+
+	err := checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, networkconfig.DataVersionGloas, gloasProposerIndex+1))
+	require.ErrorContains(t, err, "aggregator index does not match duty validator index")
+	var specErr *spectypes.Error
+	require.ErrorAs(t, err, &specErr)
+	require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code)
+}
+
+// Before Gloas the aggregator value check is unchanged: the aggregate's index is not compared with the duty.
+func TestAggregatorChecker_PreGloasAggregatorIndexUnchecked(t *testing.T) {
+	// The fork is far in the future, so the slot is pre-Gloas.
+	cfg := networkconfig.TestNetworkWithGloas(1_000_000_000)
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex)
+
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, spec.DataVersionFulu, gloasProposerIndex+1)))
 }
