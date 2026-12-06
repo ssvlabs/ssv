@@ -22,11 +22,15 @@ import (
 	"github.com/herumi/bls-eth-go-binary/bls"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pspb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/peer"
 	libp2ptest "github.com/libp2p/go-libp2p/core/test"
 	"github.com/stretchr/testify/require"
 	eth2types "github.com/wealdtech/go-eth2-types/v2"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	specqbft "github.com/ssvlabs/ssv-spec/qbft"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -45,6 +49,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/registry/storage/mocks"
+	"github.com/ssvlabs/ssv/ssvsigner/keys/rsaencryption"
 	kv "github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
@@ -59,12 +64,18 @@ func PartialMsgTypeToString(mt spectypes.PartialSigMsgType) string {
 		return "SelectionProofPartialSig"
 	case ssvtypes.ContributionProofs:
 		return "ContributionProofs"
-	case spectypes.ValidatorRegistrationPartialSig:
+	case ssvtypes.ValidatorRegistrationPartialSig:
 		return "ValidatorRegistrationPartialSig"
 	case spectypes.VoluntaryExitPartialSig:
 		return "VoluntaryExitPartialSig"
 	case spectypes.AggregatorCommitteePartialSig:
 		return "AggregatorCommitteePartialSig"
+	case spectypes.PTCAttesterPartialSig:
+		return "PTCAttesterPartialSig"
+	case spectypes.ProposerPreferencesPartialSig:
+		return "ProposerPreferencesPartialSig"
+	case spectypes.RequestAuthPartialSig:
+		return "RequestAuthPartialSig"
 	default:
 		return fmt.Sprintf("unknown(%d)", mt)
 	}
@@ -156,6 +167,15 @@ func Test_ValidateSSVMessage(t *testing.T) {
 	wrongSignatureVerifier := signatureverifier.NewMockSignatureVerifier(ctrl)
 	wrongSignatureVerifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).Return(fmt.Errorf("test")).AnyTimes()
 
+	// realSignatureVerifier verifies RSA signatures against the operators' public keys in ns.
+	realSignatureVerifier := signatureverifier.NewSignatureVerifier(ns)
+	for id, sk := range ks.OperatorKeys {
+		pubKey, err := rsaencryption.PublicKeyToBase64PEM(&sk.PublicKey)
+		require.NoError(t, err)
+		_, err = ns.SaveOperatorData(nil, &registrystorage.OperatorData{ID: id, PublicKey: pubKey})
+		require.NoError(t, err)
+	}
+
 	committeeRole := spectypes.RoleCommittee
 	nonCommitteeRole := ssvtypes.RoleAggregator
 
@@ -166,11 +186,328 @@ func Test_ValidateSSVMessage(t *testing.T) {
 	peerID, err := libp2ptest.RandPeerID()
 	require.NoError(t, err)
 
+	t.Run("committee message ID padding", func(t *testing.T) {
+		for _, paddingByte := range []int{0, 15} {
+			t.Run(fmt.Sprintf("byte %d", paddingByte), func(t *testing.T) {
+				validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+				slot := netCfg.FirstSlotAtEpoch(1)
+				paddedID := committeeIdentifier
+				paddedID[8+paddingByte] = 1
+				msg := generateSignedMessage(ks, paddedID, slot)
+
+				encoded, err := msg.Encode()
+				require.NoError(t, err)
+				topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+				result := validator.Validate(t.Context(), peerID, &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}})
+				// Ignored, not rejected, while older nodes still relay padded messages.
+				require.Equal(t, pubsub.ValidationIgnore, result)
+				require.Zero(t, validator.states.Len())
+				require.Zero(t, validator.validationLockCache.Len())
+
+				_, err = validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, netCfg.SlotStartTime(slot))
+				require.ErrorIs(t, err, ErrMsgIDPadding)
+			})
+		}
+
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		msg := generateSignedMessage(ks, committeeIdentifier, slot)
+		committeeInfo, err := validator.getCommitteeAndValidatorIndices(committeeIdentifier)
+		require.NoError(t, err)
+		_, err = validator.handleSignedSSVMessage(t.Context(), msg, expectedCommitteeTopic(netCfg, committeeInfo, slot), peerID, netCfg.SlotStartTime(slot))
+		require.NoError(t, err)
+	})
+
+	t.Run("padding variants do not grow caches", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		for i := byte(1); i <= 100; i++ {
+			msg := generateSignedMessage(ks, committeeIdentifier, slot)
+			msg.SSVMessage.MsgID[8] = i
+			_, err := validator.handleSignedSSVMessage(t.Context(), msg, "", peerID, netCfg.SlotStartTime(slot))
+			require.ErrorIs(t, err, ErrMsgIDPadding)
+		}
+		require.Zero(t, validator.states.Len())
+		require.Zero(t, validator.validationLockCache.Len())
+	})
+
+	t.Run("padded prepare is ignored and leaves prepare dedup unchanged", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		prepare := func(id spectypes.MessageID) *spectypes.SignedSSVMessage {
+			msg := generateSignedMessage(ks, id, slot, func(message *specqbft.Message) { message.MsgType = specqbft.PrepareMsgType })
+			msg.FullData = nil
+			return msg
+		}
+
+		first := prepare(committeeIdentifier)
+		_, err := validator.handleSignedSSVMessage(t.Context(), first, topic, peerID, netCfg.SlotStartTime(slot))
+		require.NoError(t, err)
+		paddedID := committeeIdentifier
+		paddedID[8] = 1
+		_, err = validator.handleSignedSSVMessage(t.Context(), prepare(paddedID), topic, peerID, netCfg.SlotStartTime(slot))
+		require.ErrorIs(t, err, ErrMsgIDPadding)
+		_, err = validator.handleSignedSSVMessage(t.Context(), prepare(committeeIdentifier), topic, peerID, netCfg.SlotStartTime(slot))
+		require.ErrorIs(t, err, ErrDuplicatedMessage)
+	})
+
+	t.Run("state allocated only after signature verification", func(t *testing.T) {
+		calls := 0
+		verifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+		verifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(spectypes.OperatorID, *spectypes.SSVMessage, []byte) error {
+			calls++
+			if calls == 1 {
+				return errors.New("garbage signature")
+			}
+			return nil
+		}).Times(2)
+		validator := New(netCfg, validatorStore, operators, dutyStore, verifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		msg := generateSignedMessage(ks, committeeIdentifier, slot)
+
+		_, err := validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, netCfg.SlotStartTime(slot))
+		require.ErrorIs(t, err, ErrSignatureVerification)
+		require.Zero(t, validator.states.Len())
+		_, err = validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, netCfg.SlotStartTime(slot))
+		require.NoError(t, err)
+		require.Equal(t, 1, validator.states.Len())
+	})
+
 	// Post-fork (Boole) receive-side acceptance: a copy of TestNetwork with the Boole fork
 	// active from genesis. Exercises validateTopicAtSlot/validateDomainAtSlot on the Boole path.
 	postBooleSSV := *netCfg.SSV
 	postBooleSSV.Forks = networkconfig.SSVForks{Boole: 0}
 	postBooleCfg := &networkconfig.Network{Beacon: netCfg.Beacon, SSV: &postBooleSSV}
+
+	t.Run("aggregator committee partial signature message ID padding", func(t *testing.T) {
+		slot := phase0.Slot(spectestingutils.TestingDutySlot)
+		build := func(msgID spectypes.MessageID) *spectypes.SignedSSVMessage {
+			messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+			messages.Type = spectypes.AggregatorCommitteePartialSig
+			encodedMessages, err := messages.Encode()
+			require.NoError(t, err)
+			return spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], &spectypes.SSVMessage{
+				MsgType: spectypes.SSVPartialSignatureMsgType,
+				MsgID:   msgID,
+				Data:    encodedMessages,
+			})
+		}
+		msgID := ssvtestingutils.NewMsgID(postBooleCfg.DomainTypeAtSlot(slot), encodedCommitteeID, spectypes.RoleAggregatorCommittee)
+
+		validator := New(postBooleCfg, validatorStore, operators, dutystore.New(), signatureVerifier).(*messageValidator)
+		committeeInfo, err := validator.getCommitteeAndValidatorIndices(msgID)
+		require.NoError(t, err)
+		topic := expectedCommitteeTopic(postBooleCfg, committeeInfo, slot)
+		receivedAt := postBooleCfg.SlotStartTime(slot)
+
+		for _, paddingByte := range []int{0, 15} {
+			paddedID := msgID
+			paddedID[8+paddingByte] = 1
+			_, err := validator.handleSignedSSVMessage(t.Context(), build(paddedID), topic, peerID, receivedAt)
+			require.ErrorIs(t, err, ErrMsgIDPadding)
+
+			encoded, err := build(paddedID).Encode()
+			require.NoError(t, err)
+			result := validator.Validate(t.Context(), peerID, &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}})
+			require.Equal(t, pubsub.ValidationIgnore, result)
+		}
+		require.Zero(t, validator.states.Len())
+		require.Zero(t, validator.validationLockCache.Len())
+
+		_, err = validator.handleSignedSSVMessage(t.Context(), build(msgID), topic, peerID, receivedAt)
+		require.NoError(t, err)
+	})
+
+	t.Run("message on the wrong topic creates no validation lock", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		receivedAt := netCfg.SlotStartTime(slot)
+		committeeInfo, err := validator.getCommitteeAndValidatorIndices(committeeIdentifier)
+		require.NoError(t, err)
+
+		_, err = validator.handleSignedSSVMessage(t.Context(), generateSignedMessage(ks, committeeIdentifier, slot), "wrong topic", peerID, receivedAt)
+		require.ErrorIs(t, err, ErrIncorrectTopic)
+
+		messages := ssvtestingutils.PostConsensusAttestationMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages.Slot = slot
+		encodedMessages, err := messages.Encode()
+		require.NoError(t, err)
+		partialSig := spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], &spectypes.SSVMessage{
+			MsgType: spectypes.SSVPartialSignatureMsgType,
+			MsgID:   committeeIdentifier,
+			Data:    encodedMessages,
+		})
+		_, err = validator.handleSignedSSVMessage(t.Context(), partialSig, "wrong topic", peerID, receivedAt)
+		require.ErrorIs(t, err, ErrIncorrectTopic)
+
+		require.Zero(t, validator.validationLockCache.Len())
+
+		// The same message on its own topic takes the lock.
+		topic := expectedCommitteeTopic(netCfg, committeeInfo, slot)
+		_, err = validator.handleSignedSSVMessage(t.Context(), generateSignedMessage(ks, committeeIdentifier, slot), topic, peerID, receivedAt)
+		require.NoError(t, err)
+		require.Equal(t, 1, validator.validationLockCache.Len())
+	})
+
+	t.Run("message failing a domain, role or semantic check creates no validation lock", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1) // pre-fork
+		receivedAt := netCfg.SlotStartTime(slot)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		partialSig := func(msgID spectypes.MessageID, sigType spectypes.PartialSigMsgType) *spectypes.SignedSSVMessage {
+			messages := ssvtestingutils.PostConsensusAttestationMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+			messages.Slot = slot
+			messages.Type = sigType
+			encodedMessages, err := messages.Encode()
+			require.NoError(t, err)
+			return spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], &spectypes.SSVMessage{
+				MsgType: spectypes.SSVPartialSignatureMsgType,
+				MsgID:   msgID,
+				Data:    encodedMessages,
+			})
+		}
+		booleDomainID := ssvtestingutils.NewMsgID(netCfg.NextDomainType, encodedCommitteeID, committeeRole)
+		aggregatorCommitteeID := ssvtestingutils.NewMsgID(netCfg.DomainType, encodedCommitteeID, spectypes.RoleAggregatorCommittee)
+
+		for name, tc := range map[string]struct {
+			msg  *spectypes.SignedSSVMessage
+			want error
+		}{
+			"consensus, wrong domain for the slot":  {generateSignedMessage(ks, booleDomainID, slot), ErrWrongDomain},
+			"partial, wrong domain for the slot":    {partialSig(booleDomainID, spectypes.PostConsensusPartialSig), ErrWrongDomain},
+			"consensus, role not valid at the slot": {generateSignedMessage(ks, aggregatorCommitteeID, slot), ErrInvalidRole},
+			"partial, role not valid at the slot":   {partialSig(aggregatorCommitteeID, spectypes.PostConsensusPartialSig), ErrInvalidRole},
+			"consensus, zero round": {generateSignedMessage(ks, committeeIdentifier, slot, func(m *specqbft.Message) {
+				m.Round = specqbft.NoRound
+			}), ErrZeroRound},
+			"partial, type does not match the role": {partialSig(committeeIdentifier, spectypes.RandaoPartialSig), ErrPartialSignatureTypeRoleMismatch},
+		} {
+			_, err := validator.handleSignedSSVMessage(t.Context(), tc.msg, topic, peerID, receivedAt)
+			require.ErrorIs(t, err, tc.want, name)
+			require.Zero(t, validator.validationLockCache.Len(), name)
+		}
+	})
+
+	t.Run("validation holds the lock of its message ID", func(t *testing.T) {
+		slot := netCfg.FirstSlotAtEpoch(1)
+		receivedAt := netCfg.SlotStartTime(slot)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+
+		messages := ssvtestingutils.PostConsensusAttestationMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages.Slot = slot
+		encodedMessages, err := messages.Encode()
+		require.NoError(t, err)
+		partialSig := spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], &spectypes.SSVMessage{
+			MsgType: spectypes.SSVPartialSignatureMsgType,
+			MsgID:   committeeIdentifier,
+			Data:    encodedMessages,
+		})
+
+		for name, msg := range map[string]*spectypes.SignedSSVMessage{
+			"consensus": generateSignedMessage(ks, committeeIdentifier, slot),
+			"partial":   partialSig,
+		} {
+			t.Run(name, func(t *testing.T) {
+				var validator *messageValidator
+				// Signature verification runs with the lock held.
+				verifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+				verifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(spectypes.OperatorID, *spectypes.SSVMessage, []byte) error {
+					if mu := validator.getValidationLock(committeeIdentifier); mu.TryLock() {
+						mu.Unlock()
+						return errors.New("validation lock is not held during signature verification")
+					}
+					return nil
+				}).MinTimes(1)
+				validator = New(netCfg, validatorStore, operators, dutyStore, verifier).(*messageValidator)
+				validationMu := validator.getValidationLock(committeeIdentifier)
+				validationMu.Lock()
+				done := make(chan error, 1)
+				go func() {
+					_, err := validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, receivedAt)
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					validationMu.Unlock()
+					t.Fatalf("validation finished while the lock was held: %v", err)
+				case <-time.After(150 * time.Millisecond):
+				}
+				validationMu.Unlock()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("validation did not finish after the lock was released")
+				}
+			})
+
+			t.Run(name+", canceled ctx does not wait for the lock", func(t *testing.T) {
+				validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+				committeeInfo, err := validator.getCommitteeAndValidatorIndices(committeeIdentifier)
+				require.NoError(t, err)
+				validationMu := validator.getValidationLock(committeeIdentifier)
+				validationMu.Lock()
+				defer validationMu.Unlock()
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					if msg.SSVMessage.MsgType == spectypes.SSVConsensusMsgType {
+						_, err = validator.validateConsensusMessage(ctx, msg, committeeInfo, topic, peerID, receivedAt)
+					} else {
+						_, err = validator.validatePartialSignatureMessage(ctx, msg, committeeInfo, topic, peerID, receivedAt)
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(2 * time.Second):
+					t.Fatal("validation waited on the lock with a canceled ctx")
+				}
+			})
+		}
+	})
+
+	// A cached state belongs to one committee. When the committee behind the message ID changes, the old
+	// state is replaced, but only by a message whose signature verifies. (Seeded under a committee key
+	// for brevity; in production only validator-role keys can see their committee change.)
+	t.Run("committee change replaces the cached state only after signature verification", func(t *testing.T) {
+		calls := 0
+		verifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+		verifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(spectypes.OperatorID, *spectypes.SSVMessage, []byte) error {
+			calls++
+			if calls == 1 {
+				return errors.New("garbage signature")
+			}
+			return nil
+		}).Times(2)
+		validator := New(netCfg, validatorStore, operators, dutyStore, verifier).(*messageValidator)
+		slot := netCfg.FirstSlotAtEpoch(1)
+		receivedAt := netCfg.SlotStartTime(slot)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		msg := generateSignedMessage(ks, committeeIdentifier, slot)
+
+		stale := validator.validatorState(committeeIdentifier, CommitteeInfo{
+			committeeID: spectypes.CommitteeID{0xff},
+			committee:   []spectypes.OperatorID{5, 6, 7, 8},
+		})
+
+		_, err := validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrSignatureVerification)
+		require.Same(t, stale, validator.states.Get(committeeIdentifier).Value(), "a failed signature keeps the old state")
+
+		_, err = validator.handleSignedSSVMessage(t.Context(), msg, topic, peerID, receivedAt)
+		require.NoError(t, err)
+		fresh := validator.states.Get(committeeIdentifier).Value()
+		require.NotSame(t, stale, fresh, "a verified message replaces the old state")
+		require.Equal(t, committeeID, fresh.committeeID)
+		require.Nil(t, stale.operators[0], "the verified message is recorded in the new state, not the old one")
+		require.NotNil(t, fresh.operators[0])
+	})
 
 	t.Run("committee consensus accepted on boole topic post-fork", func(t *testing.T) {
 		validator := New(postBooleCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
@@ -313,7 +650,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		validator := New(netCfg, validatorStore, operators, dutyStore, noCallSignatureVerifier).(*messageValidator)
 
 		slot := netCfg.FirstSlotAtEpoch(1)
-		ssvMessage := spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
+		ssvMessage := spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
 		ssvMessage.MsgID = committeeIdentifier
 		signedSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, ssvMessage)
 
@@ -653,7 +990,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		unknownCommitteeID := bytes.Repeat([]byte{1}, 48)
+		unknownCommitteeID := append(bytes.Repeat([]byte{0}, 16), bytes.Repeat([]byte{1}, 32)...)
 		unknownIdentifier := ssvtestingutils.NewMsgID(netCfg.DomainType, unknownCommitteeID, committeeRole)
 		signedSSVMessage := generateSignedMessage(ks, unknownIdentifier, slot)
 
@@ -863,22 +1200,24 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		badIdentifier := ssvtestingutils.NewMsgID(netCfg.DomainType, shares.active.ValidatorPubKey[:], spectypes.RoleValidatorRegistration)
+		badIdentifier := ssvtestingutils.NewMsgID(netCfg.DomainType, shares.active.ValidatorPubKey[:], ssvtypes.RoleValidatorRegistration)
 		signedSSVMessage := generateSignedMessage(ks, badIdentifier, slot)
 
 		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
 		receivedAt := netCfg.SlotStartTime(slot)
 		_, err = validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
 		expectedErr := ErrUnexpectedConsensusMessage
-		expectedErr.got = spectypes.RoleValidatorRegistration
+		expectedErr.got = ssvtypes.RunnerRoleToString(ssvtypes.RoleValidatorRegistration)
 		require.ErrorIs(t, err, expectedErr)
+		require.ErrorContains(t, err, expectedErr.Error()) // names the role, which the spec calls UNDEFINED
 
 		badIdentifier = ssvtestingutils.NewMsgID(netCfg.DomainType, shares.active.ValidatorPubKey[:], spectypes.RoleVoluntaryExit)
 		signedSSVMessage = generateSignedMessage(ks, badIdentifier, slot)
 
 		_, err = validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
-		expectedErr.got = spectypes.RoleVoluntaryExit
+		expectedErr.got = ssvtypes.RunnerRoleToString(spectypes.RoleVoluntaryExit)
 		require.ErrorIs(t, err, expectedErr)
+		require.ErrorContains(t, err, expectedErr.Error())
 	})
 
 	// Ignore messages related to a validator that is liquidated
@@ -1092,16 +1431,37 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		rejecting := New(netCfgEpoch1, validatorStore, operators, ds, wrongSignatureVerifier).(*messageValidator)
 		_, err = rejecting.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
 		require.ErrorContains(t, err, ErrSignatureVerification.Error())
-		state := rejecting.states.Get(ssvMessage.MsgID)
-		require.NotNil(t, state, "the validator's own entry is small and precedes verification")
-		for i, operatorState := range state.Value().operators {
-			require.Nil(t, operatorState, "operator %d: no per-operator state before a verified message", i)
-		}
+		require.Nil(t, rejecting.states.Get(ssvMessage.MsgID), "no validator state before a verified message")
 
 		accepting := New(netCfgEpoch1, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
 		_, err = accepting.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
 		require.NoError(t, err)
 		require.NotNil(t, accepting.states.Get(ssvMessage.MsgID).Value().operators[0], "the verified signer's state is allocated")
+
+		cachedVerifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+		cachedVerifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(operatorID spectypes.OperatorID, _ *spectypes.SSVMessage, _ []byte) error {
+				if operatorID == 2 {
+					return errors.New("garbage signature")
+				}
+				return nil
+			},
+		).Times(2)
+		cached := New(netCfgEpoch1, validatorStore, operators, ds, cachedVerifier).(*messageValidator)
+		_, err = cached.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.NoError(t, err)
+
+		messagesB := generateRandaoMsg(ks.Shares[2], 2, netCfgEpoch1.EstimatedCurrentEpoch(), netCfgEpoch1.EstimatedCurrentSlot())
+		encodedMessagesB, err := messagesB.Encode()
+		require.NoError(t, err)
+		ssvMessageB := &spectypes.SSVMessage{MsgType: spectypes.SSVPartialSignatureMsgType, MsgID: ssvMessage.MsgID, Data: encodedMessagesB}
+		signedSSVMessageB := spectestingutils.SignedSSVMessageWithSigner(2, ks.OperatorKeys[2], ssvMessageB)
+		_, err = cached.handleSignedSSVMessage(context.Background(), signedSSVMessageB, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrSignatureVerification)
+
+		committeeInfo, err := cached.getCommitteeAndValidatorIndices(ssvMessage.MsgID)
+		require.NoError(t, err)
+		require.Nil(t, cached.states.Get(ssvMessage.MsgID).Value().operators[committeeInfo.signerIndex(2)])
 	})
 
 	// The same holds for a consensus message: the QBFT checks before verification read the signer's state
@@ -1115,16 +1475,40 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		rejecting := New(netCfg, validatorStore, operators, dutyStore, wrongSignatureVerifier).(*messageValidator)
 		_, err := rejecting.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
 		require.ErrorContains(t, err, ErrSignatureVerification.Error())
-		state := rejecting.states.Get(committeeIdentifier)
-		require.NotNil(t, state, "the committee's own entry is small and precedes verification")
-		for i, operatorState := range state.Value().operators {
-			require.Nil(t, operatorState, "operator %d: no per-operator state before a verified message", i)
-		}
+		require.Nil(t, rejecting.states.Get(committeeIdentifier), "no committee state before a verified message")
 
 		accepting := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
 		_, err = accepting.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
 		require.NoError(t, err)
 		require.NotNil(t, accepting.states.Get(committeeIdentifier).Value().operators[0], "the verified signer's state is allocated")
+
+		cachedVerifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+		cachedVerifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(operatorID spectypes.OperatorID, _ *spectypes.SSVMessage, _ []byte) error {
+				if operatorID == 2 {
+					return errors.New("garbage signature")
+				}
+				return nil
+			},
+		).Times(2)
+		cached := New(netCfg, validatorStore, operators, dutyStore, cachedVerifier).(*messageValidator)
+		prepareA := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.PrepareMsgType
+		})
+		prepareA.FullData = nil
+		_, err = cached.handleSignedSSVMessage(context.Background(), prepareA, topicID, peerID, receivedAt)
+		require.NoError(t, err)
+
+		prepareB := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.PrepareMsgType
+		})
+		prepareB = spectestingutils.SignedSSVMessageWithSigner(2, ks.OperatorKeys[2], prepareB.SSVMessage)
+		_, err = cached.handleSignedSSVMessage(context.Background(), prepareB, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrSignatureVerification)
+
+		committeeInfo, err := cached.getCommitteeAndValidatorIndices(committeeIdentifier)
+		require.NoError(t, err)
+		require.Nil(t, cached.states.Get(committeeIdentifier).Value().operators[committeeInfo.signerIndex(2)])
 	})
 
 	t.Run("reject pre-consensus randao message when epoch duties are set", func(t *testing.T) {
@@ -1196,7 +1580,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 	//// Get error when receiving a message with more partial signatures than the SSZ max
 	t.Run("partial message too big", func(t *testing.T) {
 		// slot := netCfg.FirstSlotAtEpoch(1)
-		msg := spectestingutils.PostConsensusAttestationMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		msg := ssvtestingutils.PostConsensusAttestationMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 		for i := 0; i < 5048; i++ {
 			msg.Messages = append(msg.Messages, msg.Messages[0])
 		}
@@ -1237,7 +1621,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		msg := spectestingutils.SignPartialSigSSVMessage(ks, spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)))
+		msg := spectestingutils.SignPartialSigSSVMessage(ks, spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)))
 		msg.OperatorIDs = []spectypes.OperatorID{0}
 
 		receivedAt := netCfg.SlotStartTime(slot)
@@ -1252,7 +1636,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		ssvMessage := spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
+		ssvMessage := spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
 		ssvMessage.MsgID = committeeIdentifier
 		partialSigSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, ssvMessage)
 		partialSigSSVMessage.OperatorIDs = []spectypes.OperatorID{2}
@@ -1272,7 +1656,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 		messages.Messages = nil
 		ssvMessage := spectestingutils.SSVMsgAggregator(nil, messages)
 		ssvMessage.MsgID = committeeIdentifier
@@ -1290,7 +1674,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		partialSigSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)))
+		partialSigSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)))
 		partialSigSSVMessage.Signatures = [][]byte{{1}}
 
 		receivedAt := netCfg.SlotStartTime(slot)
@@ -1308,7 +1692,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 				ssvtypes.RoleAggregator:                {spectypes.PostConsensusPartialSig, ssvtypes.SelectionProofPartialSig},
 				spectypes.RoleProposer:                 {spectypes.PostConsensusPartialSig, spectypes.RandaoPartialSig},
 				ssvtypes.RoleSyncCommitteeContribution: {spectypes.PostConsensusPartialSig, ssvtypes.ContributionProofs},
-				spectypes.RoleValidatorRegistration:    {spectypes.ValidatorRegistrationPartialSig},
+				ssvtypes.RoleValidatorRegistration:     {ssvtypes.ValidatorRegistrationPartialSig},
 				spectypes.RoleVoluntaryExit:            {spectypes.VoluntaryExitPartialSig},
 			}
 
@@ -1327,7 +1711,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 						validator := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
 
-						messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+						messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 						messages.Type = msgType
 
 						encodedMessages, err := messages.Encode()
@@ -1360,7 +1744,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		t.Run("invalid message type", func(t *testing.T) {
 			validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
 
-			messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+			messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 			messages.Type = math.MaxUint64
 
 			encodedMessages, err := messages.Encode()
@@ -1383,11 +1767,11 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		// Get error when sending an unexpected message type for the required duty (sending randao for attestor duty)
 		t.Run("mismatch", func(t *testing.T) {
 			tests := map[spectypes.RunnerRole][]spectypes.PartialSigMsgType{
-				spectypes.RoleCommittee:                {spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs, spectypes.ValidatorRegistrationPartialSig},
-				ssvtypes.RoleAggregator:                {spectypes.RandaoPartialSig, ssvtypes.ContributionProofs, spectypes.ValidatorRegistrationPartialSig},
-				spectypes.RoleProposer:                 {ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs, spectypes.ValidatorRegistrationPartialSig},
-				ssvtypes.RoleSyncCommitteeContribution: {spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, spectypes.ValidatorRegistrationPartialSig},
-				spectypes.RoleValidatorRegistration:    {spectypes.PostConsensusPartialSig, spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs},
+				spectypes.RoleCommittee:                {spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs, ssvtypes.ValidatorRegistrationPartialSig},
+				ssvtypes.RoleAggregator:                {spectypes.RandaoPartialSig, ssvtypes.ContributionProofs, ssvtypes.ValidatorRegistrationPartialSig},
+				spectypes.RoleProposer:                 {ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs, ssvtypes.ValidatorRegistrationPartialSig},
+				ssvtypes.RoleSyncCommitteeContribution: {spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ValidatorRegistrationPartialSig},
+				ssvtypes.RoleValidatorRegistration:     {spectypes.PostConsensusPartialSig, spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs},
 				spectypes.RoleVoluntaryExit:            {spectypes.PostConsensusPartialSig, spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs},
 			}
 
@@ -1405,7 +1789,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 						validator := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
 
-						messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+						messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 						messages.Type = msgType
 
 						encodedMessages, err := messages.Encode()
@@ -1440,7 +1824,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 				ssvtypes.RoleAggregator:                {spectypes.PostConsensusPartialSig, ssvtypes.SelectionProofPartialSig},
 				spectypes.RoleProposer:                 {spectypes.PostConsensusPartialSig, spectypes.RandaoPartialSig},
 				ssvtypes.RoleSyncCommitteeContribution: {spectypes.PostConsensusPartialSig, ssvtypes.ContributionProofs},
-				spectypes.RoleValidatorRegistration:    {spectypes.ValidatorRegistrationPartialSig},
+				ssvtypes.RoleValidatorRegistration:     {ssvtypes.ValidatorRegistrationPartialSig},
 				spectypes.RoleVoluntaryExit:            {spectypes.VoluntaryExitPartialSig},
 			}
 
@@ -1459,7 +1843,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 						validator := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
 
-						messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+						messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 						messages.Type = msgType
 
 						encodedMessages, err := messages.Encode()
@@ -1510,7 +1894,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 				validator := New(postBooleCfg, validatorStore, operators, dutystore.New(), signatureVerifier).(*messageValidator)
 
 				slot := phase0.Slot(spectestingutils.TestingDutySlot)
-				messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+				messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 				messages.Type = spectypes.AggregatorCommitteePartialSig
 
 				encodedMessages, err := messages.Encode()
@@ -1965,6 +2349,95 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrMalformedRoundChangeJustifications.Error())
 	})
 
+	// A justification is embedded without full data (ssv-spec#673). One that carries it is ignored, not rejected,
+	// until all nodes enforce the rule, and only once every rejecting rule has passed: a message that breaks one is
+	// rejected as it would be without the full data.
+	t.Run("justification with full data", func(t *testing.T) {
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		withFullData := func(msgType specqbft.MessageType) []byte {
+			justification := generateSignedMessage(ks, committeeIdentifier, slot, func(justMsg *specqbft.Message) {
+				justMsg.MsgType = msgType
+			})
+			encoded, err := justification.MarshalSSZ() // keeps the full data MarshalJustifications strips
+			require.NoError(t, err)
+			return encoded
+		}
+		prepare := withFullData(specqbft.PrepareMsgType)
+		roundChange := withFullData(specqbft.RoundChangeMsgType)
+		malformed := []byte{1}
+
+		tests := []struct {
+			name                     string
+			msgType                  specqbft.MessageType
+			prepareJustification     [][]byte
+			roundChangeJustification [][]byte
+			want                     Error
+		}{
+			{
+				name:                 "proposal with a prepare justification",
+				msgType:              specqbft.ProposalMsgType,
+				prepareJustification: [][]byte{prepare},
+				want:                 ErrJustificationWithFullData,
+			},
+			{
+				name:                     "proposal with a round change justification",
+				msgType:                  specqbft.ProposalMsgType,
+				roundChangeJustification: [][]byte{roundChange},
+				want:                     ErrJustificationWithFullData,
+			},
+			{
+				name:                 "prepare with a prepare justification",
+				msgType:              specqbft.PrepareMsgType,
+				prepareJustification: [][]byte{prepare},
+				want:                 ErrUnexpectedPrepareJustifications,
+			},
+			{
+				name:                     "commit with a round change justification",
+				msgType:                  specqbft.CommitMsgType,
+				roundChangeJustification: [][]byte{roundChange},
+				want:                     ErrUnexpectedRoundChangeJustifications,
+			},
+			{
+				name:                 "proposal with a malformed prepare justification after it",
+				msgType:              specqbft.ProposalMsgType,
+				prepareJustification: [][]byte{prepare, malformed},
+				want:                 ErrMalformedPrepareJustifications,
+			},
+			{
+				name:                     "proposal with a malformed round change justification",
+				msgType:                  specqbft.ProposalMsgType,
+				prepareJustification:     [][]byte{prepare},
+				roundChangeJustification: [][]byte{malformed},
+				want:                     ErrMalformedRoundChangeJustifications,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+				signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+					message.MsgType = tc.msgType
+					message.PrepareJustification = tc.prepareJustification
+					message.RoundChangeJustification = tc.roundChangeJustification
+				})
+				if tc.msgType != specqbft.ProposalMsgType {
+					signedSSVMessage.FullData = nil // else ErrPrepareOrCommitWithFullData rejects it first
+				}
+
+				receivedAt := netCfg.SlotStartTime(slot)
+				topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+				_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+
+				require.ErrorIs(t, err, tc.want)
+				var valErr Error
+				require.True(t, errors.As(err, &valErr))
+				require.Equal(t, tc.want.Reject(), valErr.Reject())
+			})
+		}
+	})
+
 	// Send message root hash that doesn't match the expected root hash should receive an error
 	t.Run("wrong root hash", func(t *testing.T) {
 		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
@@ -2136,10 +2609,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		signedSSVMessage := generateMultiSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
-			message.MsgType = specqbft.CommitMsgType
-		})
-		signedSSVMessage.FullData = nil
+		signedSSVMessage := generateMultiSignedMessage(ks, committeeIdentifier, slot)
 
 		receivedAt := netCfg.SlotStartTime(slot)
 		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
@@ -2404,6 +2874,29 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrZeroRound.Error())
 	})
 
+	// Receive a commit with a non-zero data round: it can't be aggregated with other commits
+	t.Run("commit with data round", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.CommitMsgType
+			message.DataRound = 1
+		})
+		signedSSVMessage.FullData = nil
+
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+		_, err = validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.ErrorContains(t, err, ErrUnexpectedDataRound.Error())
+
+		// Ignored, not rejected, while older nodes still relay such commits.
+		var valErr Error
+		require.ErrorAs(t, err, &valErr)
+		require.False(t, valErr.Reject())
+	})
+
 	// Receive a message with no signatures
 	t.Run("no signatures", func(t *testing.T) {
 		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
@@ -2459,13 +2952,248 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrPrepareOrCommitWithFullData.Error())
 	})
 
+	// Receive an unprepared round change with FullData
+	t.Run("unprepared round change with full data", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.RoundChangeMsgType
+		})
+
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+		_, err = validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrUnpreparedRoundChangeWithFullData)
+
+		var valErr Error
+		require.True(t, errors.As(err, &valErr))
+		require.False(t, valErr.Reject())
+	})
+
+	// The same shape through the pubsub entry point: ignored, and neither the validation lock cache nor
+	// the state cache changes, whether or not the message ID already has an entry.
+	t.Run("unprepared round change with full data is ignored and leaves the caches unchanged", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+		receivedAt := netCfg.SlotStartTime(slot)
+		roundChange := func(fullData bool) *spectypes.SignedSSVMessage {
+			msg := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+				message.MsgType = specqbft.RoundChangeMsgType
+			})
+			if !fullData {
+				msg.FullData = nil
+			}
+			return msg
+		}
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(committeeIdentifier.GetDutyExecutorID()[16:]))[0])
+		validate := func() {
+			encoded, err := roundChange(true).Encode()
+			require.NoError(t, err)
+			result := validator.Validate(t.Context(), peerID, &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}})
+			require.Equal(t, pubsub.ValidationIgnore, result)
+
+			_, err = validator.handleSignedSSVMessage(t.Context(), roundChange(true), topic, peerID, receivedAt)
+			require.ErrorIs(t, err, ErrUnpreparedRoundChangeWithFullData)
+		}
+
+		validate()
+		require.Zero(t, validator.states.Len())
+		require.Zero(t, validator.validationLockCache.Len())
+
+		// The same round change without full data is valid and does allocate both entries.
+		_, err := validator.handleSignedSSVMessage(t.Context(), roundChange(false), topic, peerID, receivedAt)
+		require.NoError(t, err)
+		require.Equal(t, 1, validator.states.Len())
+		require.Equal(t, 1, validator.validationLockCache.Len())
+		stored := validator.states.Get(committeeIdentifier).Value()
+
+		validate()
+		require.Equal(t, 1, validator.states.Len())
+		require.Equal(t, 1, validator.validationLockCache.Len())
+		require.Same(t, stored, validator.states.Get(committeeIdentifier).Value())
+	})
+
+	// An unprepared round change with FullData is still subject to the rejecting rules that run
+	// before the full-data rule.
+	t.Run("unprepared round change with full data and mismatched root", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.RoundChangeMsgType
+			message.Root = [32]byte{0xAA}
+		})
+
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+		_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrInvalidHash)
+	})
+
+	t.Run("unprepared round change with full data and zero round", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.MsgType = specqbft.RoundChangeMsgType
+			message.Round = specqbft.NoRound
+		})
+
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+		_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrZeroRound)
+	})
+
+	// Receive round changes that are allowed to have, or not have, FullData
+	t.Run("round change full data allowed cases", func(t *testing.T) {
+		slot := netCfg.FirstSlotAtEpoch(1)
+		receivedAt := netCfg.SlotStartTime(slot)
+
+		t.Run("unprepared without full data", func(t *testing.T) {
+			validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+			signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+				message.MsgType = specqbft.RoundChangeMsgType
+			})
+			signedSSVMessage.FullData = nil
+
+			topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+			_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+			require.NoError(t, err)
+		})
+
+		// This passes only because gossip does not yet require prepare justifications on a prepared
+		// round change (DataRound=1 with none here); give it a prepare quorum once that rule exists.
+		t.Run("prepared with full data", func(t *testing.T) {
+			validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+			signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+				message.MsgType = specqbft.RoundChangeMsgType
+				message.DataRound = specqbft.FirstRound
+				message.Round = 2
+			})
+
+			topicID := commons.GetTopicFullName(commons.CommitteeTopicID(spectypes.CommitteeID(signedSSVMessage.SSVMessage.GetID().GetDutyExecutorID()[16:]))[0])
+			_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+			require.NoError(t, err)
+		})
+	})
+
+	// A proposal, a prepared round change, or a decided message received without FullData is ignored
+	// and not recorded, so the copy with FullData is then accepted whether it comes from the same peer
+	// or from another one. Signatures are verified for real: they don't cover FullData.
+	t.Run("proposal, prepared round change or decided without full data", func(t *testing.T) {
+		forks := []struct {
+			name string
+			cfg  *networkconfig.Network
+		}{
+			{name: "pre-fork", cfg: netCfg},
+			{name: "post-fork", cfg: postBooleCfg},
+		}
+
+		for _, fork := range forks {
+			t.Run(fork.name, func(t *testing.T) {
+				newValidator := func() *messageValidator {
+					return New(fork.cfg, validatorStore, operators, dutyStore, realSignatureVerifier).(*messageValidator)
+				}
+
+				slot := fork.cfg.FirstSlotAtEpoch(1)
+				receivedAt := fork.cfg.SlotStartTime(slot)
+				msgID := ssvtestingutils.NewMsgID(fork.cfg.DomainTypeAtSlot(slot), encodedCommitteeID, committeeRole)
+
+				committeeInfo, err := newValidator().getCommitteeAndValidatorIndices(msgID)
+				require.NoError(t, err)
+				topic := expectedCommitteeTopic(fork.cfg, committeeInfo, slot)
+
+				tests := []struct {
+					name    string
+					genuine *spectypes.SignedSSVMessage
+				}{
+					{
+						name:    "proposal",
+						genuine: buildProposalWithRealLeader(fork.cfg, ks, committee, msgID, slot),
+					},
+					{
+						name: "prepared round change",
+						genuine: generateSignedMessage(ks, msgID, slot, func(message *specqbft.Message) {
+							message.MsgType = specqbft.RoundChangeMsgType
+							message.DataRound = specqbft.FirstRound
+							message.Round = 2
+						}),
+					},
+					{
+						name:    "decided",
+						genuine: generateMultiSignedMessage(ks, msgID, slot),
+					},
+				}
+
+				for _, tc := range tests {
+					t.Run(tc.name, func(t *testing.T) {
+						anotherPeerID, err := libp2ptest.RandPeerID()
+						require.NoError(t, err)
+
+						// Both forms of stripped FullData: nil, and the empty non-nil slice a wire message decodes to.
+						stripped := *tc.genuine
+						stripped.FullData = nil
+						encoded, err := stripped.Encode()
+						require.NoError(t, err)
+						decoded := &spectypes.SignedSSVMessage{}
+						require.NoError(t, decoded.Decode(encoded))
+
+						for _, strippedCopy := range []*spectypes.SignedSSVMessage{&stripped, decoded} {
+							for _, genuineFrom := range []peer.ID{peerID, anotherPeerID} {
+								desc := fmt.Sprintf("decoded: %v, genuine copy from the stripped copy's relay: %v", strippedCopy == decoded, genuineFrom == peerID)
+
+								// A fresh validator per case: a second accepted genuine copy would be a duplicate.
+								validator := newValidator()
+
+								_, err = validator.handleSignedSSVMessage(context.Background(), strippedCopy, topic, peerID, receivedAt)
+								require.ErrorIs(t, err, ErrMissingFullData, desc)
+
+								var valErr Error
+								require.True(t, errors.As(err, &valErr), desc)
+								require.False(t, valErr.Reject(), desc)
+
+								_, err = validator.handleSignedSSVMessage(context.Background(), tc.genuine, topic, genuineFrom, receivedAt)
+								require.NoError(t, err, desc)
+							}
+						}
+					})
+				}
+			})
+		}
+	})
+
+	// A copy without full data is still subject to the rejecting rules that run before the full-data rule.
+	t.Run("proposal without full data and zero round", func(t *testing.T) {
+		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := netCfg.FirstSlotAtEpoch(1)
+
+		signedSSVMessage := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) {
+			message.Round = specqbft.NoRound
+		})
+		signedSSVMessage.FullData = nil
+
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		_, err := validator.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+		require.ErrorIs(t, err, ErrZeroRound)
+	})
+
 	// Receive a non-consensus message with FullData
 	t.Run("non-consensus with FullData", func(t *testing.T) {
 		validator := New(netCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		ssvMessage := spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
+		ssvMessage := spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
 		ssvMessage.MsgID = committeeIdentifier
 		signedSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, ssvMessage)
 		signedSSVMessage.FullData = []byte{1}
@@ -2482,7 +3210,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		ssvMessage := spectestingutils.SSVMsgAggregator(nil, spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
+		ssvMessage := spectestingutils.SSVMsgAggregator(nil, ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0))
 		ssvMessage.MsgID = committeeIdentifier
 		signedSSVMessage := spectestingutils.SignPartialSigSSVMessage(ks, ssvMessage)
 		signedSSVMessage.OperatorIDs = []spectypes.OperatorID{1, 2}
@@ -2500,7 +3228,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 		for i := 0; i < 12; i++ {
 			messages.Messages = append(messages.Messages, messages.Messages[0])
 		}
@@ -2528,7 +3256,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 		for i := 0; i < 3; i++ {
 			messages.Messages = append(messages.Messages, messages.Messages[0])
 		}
@@ -2556,7 +3284,7 @@ func Test_ValidateSSVMessage(t *testing.T) {
 
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		messages := spectestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+		messages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
 		messages.Messages[0].ValidatorIndex = math.MaxUint64
 
 		data, err := messages.Encode()
@@ -3038,4 +3766,130 @@ func buildProposalWithRealLeader(
 	signedSSVMessage := spectestingutils.SignQBFTMsg(ks.OperatorKeys[leader], leader, qbftMessage)
 	signedSSVMessage.FullData = spectestingutils.TestingQBFTFullData
 	return signedSSVMessage
+}
+
+// A panic in validation is recovered, dropping the message as IGNORE. It is logged at error with its stack, at
+// most once per panicLogInterval; the next log counts the panics left unlogged in between.
+func TestValidate_RecoversFromPanic(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	validatorStore := mocks.NewMockValidatorStore(ctrl)
+	validatorStore.EXPECT().Committee(gomock.Any()).DoAndReturn(func(spectypes.CommitteeID) (*registrystorage.Committee, bool) {
+		panic("boom")
+	}).Times(3)
+	operators := mocks.NewMockOperators(ctrl)
+	operators.EXPECT().OperatorsExist(gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	netCfg := networkconfig.TestNetwork
+	validator := New(netCfg, validatorStore, operators, dutystore.New(), signatureverifier.NewMockSignatureVerifier(ctrl), WithLogger(zap.New(core))).(*messageValidator)
+
+	ks := spectestingutils.Testing4SharesSet()
+	msgID := ssvtestingutils.NewMsgID(netCfg.DomainType, make([]byte, 48), spectypes.RoleCommittee)
+	encoded, err := generateSignedMessage(ks, msgID, netCfg.EstimatedCurrentSlot()).Encode()
+	require.NoError(t, err)
+	topic := "ssv.v2.0"
+	pmsg := &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}}
+
+	peerID, err := libp2ptest.RandPeerID()
+	require.NoError(t, err)
+
+	validate := func() {
+		require.NotPanics(t, func() {
+			require.Equal(t, pubsub.ValidationIgnore, validator.Validate(context.Background(), peerID, pmsg))
+		})
+	}
+	panicLogs := func() []observer.LoggedEntry {
+		return logs.FilterMessage("recovered from panic in message validation").All()
+	}
+
+	validate()
+	require.Len(t, panicLogs(), 1)
+	entry := panicLogs()[0]
+	require.Equal(t, zapcore.ErrorLevel, entry.Level)
+	require.Equal(t, "boom", entry.ContextMap()["panic"])
+	require.Contains(t, entry.ContextMap()["stack"], "getCommitteeAndValidatorIndices", "stack must lead to the panic site")
+	require.Equal(t, uint64(0), entry.ContextMap()["panics_not_logged"])
+
+	validate()
+	require.Len(t, panicLogs(), 1, "a panic within panicLogInterval of the last log is not logged")
+
+	validator.lastPanicLog = validator.lastPanicLog.Add(-panicLogInterval)
+	validate()
+	require.Len(t, panicLogs(), 2)
+	require.Equal(t, uint64(1), panicLogs()[1].ContextMap()["panics_not_logged"])
+}
+
+// A panic while the per-message lock is held, here from signature verification, leaves the lock released: the
+// next message with the same ID is validated, not blocked. The panic comes before any state is recorded, so the
+// same message is still new to validation and is accepted.
+func TestValidate_RecoversFromPanicUnderMessageLock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	committee := []spectypes.OperatorID{1, 2, 3, 4}
+	validatorStore := mocks.NewMockValidatorStore(ctrl)
+	validatorStore.EXPECT().Committee(gomock.Any()).DoAndReturn(func(id spectypes.CommitteeID) (*registrystorage.Committee, bool) {
+		return &registrystorage.Committee{ID: id, Operators: committee, Indices: []phase0.ValidatorIndex{spectestingutils.TestingValidatorIndex}}, true
+	}).AnyTimes()
+	operators := mocks.NewMockOperators(ctrl)
+	operators.EXPECT().OperatorsExist(gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	verifier := signatureverifier.NewMockSignatureVerifier(ctrl)
+
+	netCfg := networkconfig.TestNetwork
+	validator := New(netCfg, validatorStore, operators, dutystore.New(), verifier).(*messageValidator)
+
+	// A committee post-consensus partial signature for the current slot passes every check up to signature
+	// verification at any point in the slot, as Validate reads the wall clock.
+	slot := netCfg.EstimatedCurrentSlot()
+	msgID := ssvtestingutils.NewMsgID(netCfg.DomainTypeAtSlot(slot), make([]byte, 48), spectypes.RoleCommittee)
+	data, err := (&spectypes.PartialSignatureMessages{
+		Type: spectypes.PostConsensusPartialSig,
+		Slot: slot,
+		Messages: []*spectypes.PartialSignatureMessage{{
+			PartialSignature: bytes.Repeat([]byte{0xBB}, 96),
+			SigningRoot:      [32]byte{1},
+			Signer:           committee[0],
+			ValidatorIndex:   spectestingutils.TestingValidatorIndex,
+		}},
+	}).Encode()
+	require.NoError(t, err)
+	encoded, err := (&spectypes.SignedSSVMessage{
+		OperatorIDs: []spectypes.OperatorID{committee[0]},
+		Signatures:  [][]byte{bytes.Repeat([]byte{0xAA}, rsaSignatureSize)},
+		SSVMessage:  &spectypes.SSVMessage{MsgType: spectypes.SSVPartialSignatureMsgType, MsgID: msgID, Data: data},
+	}).Encode()
+	require.NoError(t, err)
+	committeeInfo, err := validator.getCommitteeAndValidatorIndices(msgID)
+	require.NoError(t, err)
+	topic := expectedCommitteeTopic(netCfg, committeeInfo, slot)
+	pmsg := &pubsub.Message{Message: &pspb.Message{Data: encoded, Topic: &topic}}
+
+	peerID, err := libp2ptest.RandPeerID()
+	require.NoError(t, err)
+
+	var lockHeld bool
+	gomock.InOrder(
+		verifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(spectypes.OperatorID, *spectypes.SSVMessage, []byte) error {
+				if lock := validator.getValidationLock(msgID); lock.TryLock() {
+					lock.Unlock()
+				} else {
+					lockHeld = true
+				}
+				panic("boom")
+			}),
+		verifier.EXPECT().VerifySignature(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+	)
+
+	require.Equal(t, pubsub.ValidationIgnore, validator.Validate(context.Background(), peerID, pmsg))
+	require.True(t, lockHeld, "the panic must come while the per-message lock is held")
+
+	result := make(chan pubsub.ValidationResult, 1)
+	go func() { result <- validator.Validate(context.Background(), peerID, pmsg) }()
+	select {
+	case r := <-result:
+		require.Equal(t, pubsub.ValidationAccept, r)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next message with the same ID blocked on the per-message lock")
+	}
 }

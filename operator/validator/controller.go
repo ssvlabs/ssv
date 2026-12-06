@@ -827,8 +827,9 @@ func (c *Controller) onShareStop(pubKey spectypes.ValidatorPK) {
 }
 
 func (c *Controller) onShareInit(share *ssvtypes.SSVShare) (v *validator.Validator, hasMetadata bool, err error) {
-	// Don't start validators whose share public keys don't reconstruct the validator public key.
-	// ValidatorAdded handling rejects such shares too, but stored shares may predate that check.
+	// Don't start validators whose share public keys are invalid: an identity validator or share
+	// public key, or shares that don't reconstruct the validator public key. ValidatorAdded handling
+	// rejects such shares too, but stored shares may predate those checks.
 	// The check doesn't need metadata, so it runs first: a share without metadata is reported as
 	// invalid rather than skipped until it becomes active.
 	//
@@ -1253,7 +1254,7 @@ func SetupRunners(
 		spectypes.RoleProposer,
 		ssvtypes.RoleAggregator,
 		ssvtypes.RoleSyncCommitteeContribution,
-		spectypes.RoleValidatorRegistration,
+		ssvtypes.RoleValidatorRegistration,
 		spectypes.RoleVoluntaryExit,
 	}
 	// The Gloas roles get no duty or message until the fork is scheduled, and the node's fork schedule is fixed
@@ -1366,7 +1367,7 @@ func SetupRunners(
 					HighestDecidedSlot: 0,
 				})
 			}
-		case spectypes.RoleValidatorRegistration:
+		case ssvtypes.RoleValidatorRegistration:
 			runners[role], err = runner.NewValidatorRegistrationRunner(runner.ValidatorRegistrationRunnerOptions{
 				BaseRunnerOptions:              baseOpts,
 				ValidatorRegistrationSubmitter: validatorRegistrationSubmitter,

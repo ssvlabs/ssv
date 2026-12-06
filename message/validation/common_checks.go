@@ -29,6 +29,16 @@ func (mv *messageValidator) monotonicSlotRole(role spectypes.RunnerRole) bool {
 // earlyMessageMargin before the moment a message for the slot is expected (see messageEarliness), and no
 // later than the role's TTL plus lateMessageMargin (see messageLateness).
 func (mv *messageValidator) validateSlotTime(messageSlot phase0.Slot, role spectypes.RunnerRole, receivedAt time.Time) error {
+	// Rule: the slot must not be past the furthest slot any role accepts. This compares slots only, as converting
+	// an unbounded slot to a time overflows; no check before this one may convert it either (enforced by
+	// TestExtremeSlotsReachSlotBound).
+	if furthestSlot := mv.furthestAcceptableSlot(receivedAt); messageSlot > furthestSlot {
+		e := ErrSlotTooFarAhead
+		e.got = fmt.Sprintf("slot %d", messageSlot)
+		e.want = fmt.Sprintf("slot <= %d", furthestSlot)
+		return e
+	}
+
 	if earliness := mv.messageEarliness(messageSlot, role, receivedAt); earliness > clockErrorTolerance+earlyMessageMargin {
 		e := ErrEarlySlotMessage
 		e.got = fmt.Sprintf("early by %v", earliness)
@@ -44,7 +54,20 @@ func (mv *messageValidator) validateSlotTime(messageSlot phase0.Slot, role spect
 	return nil
 }
 
-// messageEarliness returns how early the message is, or 0 if it is not: the time from its arrival to the
+// furthestAcceptableSlot returns a slot past which no role accepts a message received at receivedAt, computed
+// without converting any slot to a time. Proposer preferences reach furthest (see messageEarliness): to the end of
+// the next epoch, or of the one after within the early-arrival margin (clockErrorTolerance+earlyMessageMargin) of
+// the next epoch's start. Three epochs past the current slot cover that as long as an epoch lasts at least that
+// margin. The bound is loose on purpose; messageEarliness applies each role's exact one.
+func (mv *messageValidator) furthestAcceptableSlot(receivedAt time.Time) phase0.Slot {
+	var currentSlot phase0.Slot // stays 0 before genesis, where EstimatedSlotAtTime panics
+	if !receivedAt.Before(mv.netCfg.GenesisTime) {
+		currentSlot = mv.netCfg.EstimatedSlotAtTime(receivedAt)
+	}
+	return currentSlot + phase0.Slot((proposerPreferencesEarlyEpochs+1)*mv.netCfg.SlotsPerEpoch)
+}
+
+// messageEarliness returns how early the message is, negative if it is not: the time from its arrival to the
 // earliest moment a message for its slot is expected. That is the slot's own start for every role that acts
 // at or after its slot. Proposer preferences are broadcast across the proposer lookahead — the current epoch
 // and the next (MIN_SEED_LOOKAHEAD) — so one for a slot in epoch E is expected from the start of epoch E-1;
@@ -65,7 +88,8 @@ func (mv *messageValidator) messageEarliness(slot phase0.Slot, role spectypes.Ru
 	return expectedFrom.Sub(receivedAt)
 }
 
-// messageLateness returns how late message is or 0 if it's not
+// messageLateness returns how late the message is, negative if it is not: its arrival minus its deadline, which is
+// its slot's start plus the role's TTL in slots plus lateMessageMargin. A role without a lateness bound gets 0.
 func (mv *messageValidator) messageLateness(slot phase0.Slot, role spectypes.RunnerRole, receivedAt time.Time) time.Duration {
 	var ttl uint64
 	switch role {
@@ -73,7 +97,7 @@ func (mv *messageValidator) messageLateness(slot phase0.Slot, role spectypes.Run
 		ttl = 1 + LateSlotAllowance
 	case spectypes.RoleCommittee, spectypes.RoleAggregatorCommittee, ssvtypes.RoleAggregator:
 		ttl = mv.maxStoredSlots()
-	case spectypes.RoleValidatorRegistration, spectypes.RoleVoluntaryExit:
+	case ssvtypes.RoleValidatorRegistration, spectypes.RoleVoluntaryExit:
 		// Deliberately exempt from the lateness bound: these duties aren't tied to a slot
 		// deadline, so only the early-message check and per-epoch duty limits apply.
 		return 0
@@ -120,7 +144,7 @@ func (mv *messageValidator) validateDutyCount(
 	// - else, accept
 	if dutyCount > dutyLimit {
 		e := ErrTooManyDutiesPerEpoch
-		e.got = fmt.Sprintf("%v (role %v)", dutyCount, msgID.GetRoleType())
+		e.got = fmt.Sprintf("%v (role %v)", dutyCount, ssvtypes.RunnerRoleToString(msgID.GetRoleType()))
 		e.want = fmt.Sprintf("<=%v", dutyLimit)
 		return e
 	}
@@ -136,7 +160,7 @@ func (mv *messageValidator) dutyLimit(msgID spectypes.MessageID, slot phase0.Slo
 
 		return mv.dutyStore.VoluntaryExit.GetDutyCount(slot, pk), true
 
-	case ssvtypes.RoleAggregator, spectypes.RoleValidatorRegistration, spectypes.RolePTCAttester:
+	case ssvtypes.RoleAggregator, ssvtypes.RoleValidatorRegistration, spectypes.RolePTCAttester:
 		// 2 = one duty per epoch plus a reorg margin. A PTC member is drawn from a beacon committee, and a
 		// validator sits on exactly one beacon committee per epoch, so it signs at most one payload
 		// attestation per epoch — the same bound as aggregation and validator registration.
@@ -150,11 +174,15 @@ func (mv *messageValidator) dutyLimit(msgID spectypes.MessageID, slot phase0.Slo
 		// as the maximum duties per epoch is capped at the number of slots.
 		// This avoids unnecessary checks.
 		if validatorIndexCount < slotsPerEpoch/2 {
-			// Check if there is at least one validator in the sync committee.
+			// Check if there is at least one validator in the sync committee during this epoch.
 			// If so, the duty limit is equal to the number of slots per epoch.
-			period := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(mv.netCfg.EstimatedEpochAtSlot(slot))
+			// The limit caps the whole epoch, so it must not vary by slot: in a period's last epoch, the incoming
+			// committee (on duty in its last slot, see SyncCommitteeDutyPeriodAtSlot) counts too.
+			epoch := mv.netCfg.EstimatedEpochAtSlot(slot)
+			period := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch)
+			nextEpochPeriod := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch + 1)
 			for _, i := range validatorIndices {
-				if mv.dutyStore.SyncCommittee.Duty(period, i) != nil {
+				if mv.inSyncCommittee(i, period, nextEpochPeriod) {
 					return slotsPerEpoch, true
 				}
 			}
@@ -169,6 +197,12 @@ func (mv *messageValidator) dutyLimit(msgID spectypes.MessageID, slot phase0.Slo
 	default:
 		return 0, false
 	}
+}
+
+// inSyncCommittee reports whether the validator is in the sync committee of period or otherPeriod.
+func (mv *messageValidator) inSyncCommittee(validatorIndex phase0.ValidatorIndex, period, otherPeriod uint64) bool {
+	return mv.dutyStore.SyncCommittee.Duty(period, validatorIndex) != nil ||
+		otherPeriod != period && mv.dutyStore.SyncCommittee.Duty(otherPeriod, validatorIndex) != nil
 }
 
 func (mv *messageValidator) validateBeaconDuty(
@@ -220,10 +254,13 @@ func (mv *messageValidator) validateBeaconDuty(
 
 	// Rule: For a sync committee aggregation duty message, we check if the validator is assigned to it
 	if role == ssvtypes.RoleSyncCommitteeContribution {
+		// In a period's last slot both committees qualify: the incoming one is on duty (see
+		// SyncCommitteeDutyPeriodAtSlot), and peers on older versions still run the outgoing one.
 		period := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch)
+		dutyPeriod := mv.netCfg.SyncCommitteeDutyPeriodAtSlot(slot)
 		// Non-committee roles always have one validator index.
 		validatorIndex := indices[0]
-		if mv.dutyStore.SyncCommittee.Duty(period, validatorIndex) == nil {
+		if !mv.inSyncCommittee(validatorIndex, period, dutyPeriod) {
 			return ErrNoDuty
 		}
 	}

@@ -2,6 +2,7 @@ package networkconfig
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -50,14 +51,23 @@ func (b *Beacon) GenesisRoot() phase0.Root {
 	return b.GenesisValidatorsRoot
 }
 
-// SlotStartTime returns the start time for the given slot
+// SlotStartTime returns the start time of the given slot. It panics, rather than wrap around, on a slot whose
+// offset from genesis overflows time.Duration (~292 years), so callers must bound the slot first.
 func (b *Beacon) SlotStartTime(slot phase0.Slot) time.Time {
-	if slot > math.MaxInt64 {
+	sinceGenesis, ok := b.slotsDuration(uint64(slot))
+	if !ok {
 		panic(fmt.Sprintf("slot %d out of range", slot))
 	}
-	durationSinceGenesisStart := time.Duration(slot) * b.SlotDuration // #nosec G115: slot cannot exceed math.MaxInt64
-	start := b.GenesisTime.Add(durationSinceGenesisStart)
-	return start
+	return b.GenesisTime.Add(sinceGenesis)
+}
+
+// slotsDuration returns how long n slots last, and false where that overflows time.Duration.
+func (b *Beacon) slotsDuration(n uint64) (time.Duration, bool) {
+	// #nosec G115 -- converted only once n <= math.MaxInt64
+	if n > math.MaxInt64 || (b.SlotDuration > 0 && time.Duration(n) > math.MaxInt64/b.SlotDuration) {
+		return 0, false
+	}
+	return time.Duration(n) * b.SlotDuration, true // #nosec G115 -- checked above
 }
 
 // PayloadAttestationCutoff is the point 75% into the slot (PAYLOAD_ATTESTATION_DUE) at which a
@@ -72,17 +82,17 @@ func (b *Beacon) EstimatedCurrentSlot() phase0.Slot {
 }
 
 // EstimatedSlotAtTime estimates slot at the given time
-func (b *Beacon) EstimatedSlotAtTime(time time.Time) phase0.Slot {
-	if time.Before(b.GenesisTime) {
-		panic(fmt.Sprintf("time %v is before genesis time %v", time, b.GenesisTime))
+func (b *Beacon) EstimatedSlotAtTime(t time.Time) phase0.Slot {
+	if t.Before(b.GenesisTime) {
+		panic(fmt.Sprintf("time %v is before genesis time %v", t, b.GenesisTime))
 	}
-	timeAfterGenesis := time.Sub(b.GenesisTime)
-	return phase0.Slot(timeAfterGenesis / b.SlotDuration) // #nosec G115: genesis can't be negative
+	timeAfterGenesis := t.Sub(b.GenesisTime)
+	return phase0.Slot(timeAfterGenesis / b.SlotDuration) // #nosec G115 -- t is not before genesis, checked above
 }
 
 // EstimatedTimeIntoSlot returns the duration passed since EstimatedCurrentSlot.
 func (b *Beacon) EstimatedTimeIntoSlot() time.Duration {
-	return time.Since(b.TimeAtSlot(b.EstimatedCurrentSlot()))
+	return time.Since(b.SlotStartTime(b.EstimatedCurrentSlot()))
 }
 
 // EstimatedCurrentEpoch estimates the current epoch
@@ -96,7 +106,12 @@ func (b *Beacon) EstimatedEpochAtSlot(slot phase0.Slot) phase0.Epoch {
 	return phase0.Epoch(uint64(slot) / b.SlotsPerEpoch)
 }
 
-// IsFirstSlotOfEpoch estimates epoch at the given slot
+// EstimatedEpochAtTime estimates epoch at the given time
+func (b *Beacon) EstimatedEpochAtTime(t time.Time) phase0.Epoch {
+	return b.EstimatedEpochAtSlot(b.EstimatedSlotAtTime(t))
+}
+
+// IsFirstSlotOfEpoch reports whether the slot is the first of its epoch
 func (b *Beacon) IsFirstSlotOfEpoch(slot phase0.Slot) bool {
 	return uint64(slot)%b.SlotsPerEpoch == 0
 }
@@ -106,19 +121,23 @@ func (b *Beacon) EstimatedSyncCommitteePeriodAtEpoch(epoch phase0.Epoch) uint64 
 	return uint64(epoch) / b.EpochsPerSyncCommitteePeriod
 }
 
+// SyncCommitteeDutyPeriodAtSlot returns the period whose sync committee is on duty (messages and contributions)
+// during the given slot. A message for slot s is included in block s+1 and checked against that slot's committee,
+// so in a period's last slot the next period's committee is on duty (Altair validator spec, "Sync committee").
+func (b *Beacon) SyncCommitteeDutyPeriodAtSlot(slot phase0.Slot) uint64 {
+	return b.EstimatedSyncCommitteePeriodAtEpoch(b.EstimatedEpochAtSlot(slot + 1))
+}
+
 // FirstEpochOfSyncPeriod calculates the first epoch of the given sync period.
 func (b *Beacon) FirstEpochOfSyncPeriod(period uint64) phase0.Epoch {
 	return phase0.Epoch(period * b.EpochsPerSyncCommitteePeriod)
 }
 
-// LastActionableSlotOfSyncPeriod calculates the last slot of the given sync period for which
-// producing a sync committee message still makes sense. Note this is one slot before the period's
-// literal last slot (a message produced during that final slot would never be included).
+// LastActionableSlotOfSyncPeriod returns the last slot in which the given period's sync committee is on duty: the
+// period's second-to-last slot, as the next period's committee takes over in its last one (see
+// SyncCommitteeDutyPeriodAtSlot).
 func (b *Beacon) LastActionableSlotOfSyncPeriod(period uint64) phase0.Slot {
-	lastEpoch := b.FirstEpochOfSyncPeriod(period+1) - 1
-	// If we are in the sync committee that ends at slot x we do not generate a message during slot x-1
-	// as it will never be included, hence -1.
-	return b.FirstSlotAtEpoch(lastEpoch+1) - 2
+	return b.FirstSlotAtEpoch(b.FirstEpochOfSyncPeriod(period+1)) - 2
 }
 
 func (b *Beacon) FirstSlotAtEpoch(epoch phase0.Epoch) phase0.Slot {
@@ -126,17 +145,7 @@ func (b *Beacon) FirstSlotAtEpoch(epoch phase0.Epoch) phase0.Slot {
 }
 
 func (b *Beacon) EpochStartTime(epoch phase0.Epoch) time.Time {
-	firstSlot := b.FirstSlotAtEpoch(epoch)
-	t := b.TimeAtSlot(firstSlot)
-	return t
-}
-
-func (b *Beacon) TimeAtSlot(slot phase0.Slot) time.Time {
-	if slot > math.MaxInt64 {
-		panic(fmt.Sprintf("slot %d out of range", slot))
-	}
-	d := time.Duration(slot) * b.SlotDuration // #nosec G115: slot cannot exceed math.MaxInt64
-	return b.GenesisTime.Add(d)
+	return b.SlotStartTime(b.FirstSlotAtEpoch(epoch))
 }
 
 // IntervalDuration is the slot fraction that duty deadlines are multiples of: 1/3 of the slot before
@@ -150,11 +159,13 @@ func (b *Beacon) IntervalDuration(slot phase0.Slot) time.Duration {
 	return b.SlotDuration / time.Duration(intervalsPerSlot)
 }
 
+// EpochDuration returns an epoch's length. It panics, rather than wrap around, where it overflows time.Duration.
 func (b *Beacon) EpochDuration() time.Duration {
-	if b.SlotsPerEpoch > math.MaxInt64 {
+	epochDuration, ok := b.slotsDuration(b.SlotsPerEpoch)
+	if !ok {
 		panic("slots per epoch out of range")
 	}
-	return b.SlotDuration * time.Duration(b.SlotsPerEpoch) // #nosec G115: slot cannot exceed math.MaxInt64
+	return epochDuration
 }
 
 // ForkAtEpoch returns the beacon fork active at the epoch, Gloas included, so fork-versioned values —
@@ -304,13 +315,6 @@ func DescribeForkSchedule(fork phase0.Fork) string {
 // scheduled identically on both: they are on different chains otherwise. A disagreement confined to forks
 // still ahead of both is a *ForkScheduleLagError.
 func assertSameForks(ours, theirs map[spec.DataVersion]phase0.Fork, currentEpoch phase0.Epoch) error {
-	schedule := func(forks map[spec.DataVersion]phase0.Fork, version spec.DataVersion) (phase0.Fork, bool) {
-		fork, ok := forks[version]
-		if !ok || fork.Epoch == FarFutureEpoch {
-			return phase0.Fork{Epoch: FarFutureEpoch}, false
-		}
-		return fork, true
-	}
 	versions := make(map[spec.DataVersion]struct{}, len(ours)+len(theirs))
 	for version := range ours {
 		versions[version] = struct{}{}
@@ -320,8 +324,8 @@ func assertSameForks(ours, theirs map[spec.DataVersion]phase0.Fork, currentEpoch
 	}
 	var lag *ForkScheduleLagError
 	for _, version := range slices.Sorted(maps.Keys(versions)) {
-		mine, mineScheduled := schedule(ours, version)
-		other, otherScheduled := schedule(theirs, version)
+		mine, mineScheduled := scheduledFork(ours, version)
+		other, otherScheduled := scheduledFork(theirs, version)
 		if (!mineScheduled && !otherScheduled) || mine == other {
 			continue
 		}
@@ -338,4 +342,36 @@ func assertSameForks(ours, theirs map[spec.DataVersion]phase0.Fork, currentEpoch
 		return lag
 	}
 	return nil
+}
+
+// scheduledFork returns a fork's schedule and whether it is scheduled: a fork left out of forks, or named at
+// FarFutureEpoch, is unscheduled and comes back at FarFutureEpoch with no version.
+func scheduledFork(forks map[spec.DataVersion]phase0.Fork, version spec.DataVersion) (phase0.Fork, bool) {
+	fork, ok := forks[version]
+	if !ok || fork.Epoch == FarFutureEpoch {
+		return phase0.Fork{Epoch: FarFutureEpoch}, false
+	}
+	return fork, true
+}
+
+// ExtendsForkSchedule reports whether b is other plus forks: the two differ only by a fork-schedule lag
+// (AssertSame), and b schedules each fork other schedules the same way, plus at least one more. Such a b is usually
+// the more up-to-date config, as a client gains a fork by being upgraded, but not always: a client left on a release
+// whose fork was later dropped or postponed still names it.
+func (b *Beacon) ExtendsForkSchedule(other *Beacon) bool {
+	var lag *ForkScheduleLagError
+	if !errors.As(other.AssertSame(b), &lag) {
+		return false
+	}
+	for version := range other.Forks {
+		theirs, scheduled := scheduledFork(other.Forks, version)
+		if !scheduled {
+			continue
+		}
+		if mine, _ := scheduledFork(b.Forks, version); mine != theirs {
+			return false
+		}
+	}
+	// The schedules differ, yet not in a fork other schedules: b schedules one more.
+	return true
 }
