@@ -3,11 +3,13 @@ package goclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
@@ -29,6 +31,42 @@ func TestFirstClientResult_NoClients(t *testing.T) {
 	require.False(t, called)
 }
 
+// firstClientResult tries the beacon clients in their configured order and stops at the first success. When
+// every client fails, the error holds each one's failure, in that order.
+func TestFirstClientResult_TriesClientsInOrder(t *testing.T) {
+	const first, second, third = "http://first:5052", "http://second:5052", "http://third:5052"
+	gc := &GoClient{
+		log:           zap.NewNop(),
+		commonTimeout: defaultCommonTimeout,
+		clients:       []Client{clientAt(first), clientAt(second), clientAt(third)},
+	}
+	var tried []string
+	// try fails every client but the one at succeeding.
+	try := func(succeeding string) (string, error) {
+		tried = nil
+		return firstClientResult(t.Context(), gc, "Route", http.MethodGet, func(_ context.Context, client Client) (string, error) {
+			tried = append(tried, client.Address())
+			if client.Address() != succeeding {
+				return "", errors.New("down")
+			}
+			return client.Address(), nil
+		})
+	}
+
+	got, err := try(second)
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+	require.Equal(t, []string{first, second}, tried)
+
+	_, err = try("")
+	require.Error(t, err)
+	failures := strings.Split(err.Error(), "\n") // joined errors read one to a line
+	require.Len(t, failures, 3)
+	for i, addr := range []string{first, second, third} {
+		require.Contains(t, failures[i], addr)
+	}
+}
+
 // With no beacon clients, fastestClientResult fails instead of returning the zero result as a success.
 func TestFastestClientResult_NoClients(t *testing.T) {
 	called := false
@@ -40,33 +78,46 @@ func TestFastestClientResult_NoClients(t *testing.T) {
 	require.False(t, called)
 }
 
-// fastestClientResult bounds each client's attempt by the common timeout, whatever fn itself bounds and
-// although the caller's context carries no deadline: beacon nodes that never answer fail the call once the
-// timeout is up.
+// fastestClientResult bounds each client's attempt by the common timeout, although the caller's context
+// carries no deadline: beacon nodes that never answer fail the call once the timeout is up.
 func TestFastestClientResult_TimesOutEachAttempt(t *testing.T) {
-	gc := &GoClient{
-		log:           zap.NewNop(),
-		commonTimeout: 50 * time.Millisecond,
-		clients:       []Client{clientAt("http://first:5052"), clientAt("http://second:5052")},
-	}
-	_, hasDeadline := t.Context().Deadline()
-	require.False(t, hasDeadline)
+	synctest.Test(t, func(t *testing.T) {
+		gc := &GoClient{
+			log:           zap.NewNop(),
+			commonTimeout: defaultCommonTimeout,
+			clients:       []Client{clientAt("http://first:5052"), clientAt("http://second:5052")},
+		}
+		_, hasDeadline := t.Context().Deadline()
+		require.False(t, hasDeadline)
 
-	done := make(chan error, 1)
-	go func() {
+		start := time.Now()
 		_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, _ Client) (int, error) {
 			<-ctx.Done() // a beacon node that never answers
 			return 0, ctx.Err()
 		})
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-	case <-time.After(defaultCommonTimeout):
-		t.Fatal("the clients' attempts were not timed out")
-	}
+		require.Equal(t, defaultCommonTimeout, time.Since(start))
+	})
+}
+
+// An attempt that loses the race still ends: the results channel has room for its result. Unbuffered, the
+// channel would block the attempt on its send for good, response and all, and synctest fails a test that
+// leaves a goroutine blocked.
+func TestFastestClientResult_LosingAttemptEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loser, winner := clientAt("http://loser:5052"), clientAt("http://winner:5052")
+		gc := &GoClient{log: zap.NewNop(), commonTimeout: defaultCommonTimeout, clients: []Client{loser, winner}}
+
+		got, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, client Client) (string, error) {
+			if client == loser {
+				<-ctx.Done() // ends only once the winner's result has canceled it
+				return "", ctx.Err()
+			}
+			return client.Address(), nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, winner.Address(), got)
+	})
 }
 
 func TestHealthy(t *testing.T) {

@@ -387,9 +387,22 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 	return nil
 }
 
-// firstClientResult runs fn against each beacon client in turn, each under its own common-timeout
-// budget, and returns the first success. When every client fails it returns their joined errors; with no
-// clients it fails outright. Each attempt is recorded as one request under httpMethod.
+// tryClient runs fn against one beacon client under its own common-timeout budget and records the attempt
+// as one request under httpMethod. A failure comes back naming the client and the route.
+func tryClient[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, client Client, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
+	defer cancel()
+	start := time.Now()
+	res, err := fn(ctx, client)
+	recordRequest(ctx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+	if err != nil {
+		return res, errSingleClient(err, client.Address(), routeName)
+	}
+	return res, nil
+}
+
+// firstClientResult tries each beacon client in turn (see tryClient) and returns the first success. When
+// every client fails it returns their joined errors; with no clients it fails outright.
 //
 // A slow or hung client holds back the ones behind it for its whole response time, up to the common
 // timeout: a route that can't wait that long uses fastestClientResult.
@@ -401,29 +414,21 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 	}
 	var errs error
 	for _, client := range gc.clients {
-		// Per-client timeout so a hung primary doesn't starve the fallbacks.
-		clientCtx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
-		start := time.Now()
-		res, err := fn(clientCtx, client)
-		recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
-		cancel()
-		if err != nil {
-			errs = errors.Join(errs, errSingleClient(err, client.Address(), routeName))
-			continue
+		res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
+		if err == nil {
+			return res, nil
 		}
-		return res, nil
+		errs = errors.Join(errs, err)
 	}
 	return zero, errs
 }
 
-// fastestClientResult runs fn against every beacon client at once, each under its own common-timeout
-// budget, and returns the first success, canceling the requests still in flight. It is for a time-critical
-// route such as block production: a slow or hung client delays the result only when no other one answers.
-// When every client fails it returns their errors, joined in the clients' configured order; with no clients
-// it fails outright. Each client's attempt is recorded as one request under httpMethod, as in
-// firstClientResult.
+// fastestClientResult tries every beacon client at once (see tryClient) and returns the first success,
+// canceling the attempts still in flight. It is for a time-critical route such as block production: a slow
+// or hung client delays the result only when no other one answers. When every client fails it returns their
+// errors, joined in the clients' configured order; with no clients it fails outright.
 //
-// The common timeout is the only bound on the wait, so ctx need not carry a deadline. A request that lost
+// The common timeout is the only bound on the wait, so ctx need not carry a deadline. A canceled attempt
 // may still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
 func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
 	var zero T
@@ -432,7 +437,7 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 		return zero, errMultiClient(errors.New("no clients available"), routeName)
 	}
 
-	// Canceled on return: once a client has succeeded, that stops the requests still in flight.
+	// Canceled on return: once a client has succeeded, that stops the attempts still in flight.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -441,15 +446,11 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 		res       T
 		err       error
 	}
-	// Buffered for every client, so a request that ends after the winner's doesn't block on its send.
+	// Buffered for every client, so an attempt that ends after the winner's doesn't block on its send.
 	results := make(chan clientResult, len(gc.clients))
 	for i, client := range gc.clients {
 		go func() {
-			clientCtx, cancelClient := context.WithTimeout(ctx, gc.commonTimeout)
-			defer cancelClient()
-			start := time.Now()
-			res, err := fn(clientCtx, client)
-			recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+			res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
 			results <- clientResult{clientIdx: i, res: res, err: err}
 		}()
 	}
@@ -460,7 +461,7 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 		if r.err == nil {
 			return r.res, nil
 		}
-		clientErrs[r.clientIdx] = errSingleClient(r.err, gc.clients[r.clientIdx].Address(), routeName)
+		clientErrs[r.clientIdx] = r.err
 	}
 	return zero, errors.Join(clientErrs...)
 }

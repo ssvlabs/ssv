@@ -155,8 +155,8 @@ func (gc *GoClient) GetBeaconBlock(
 // it sees.
 //
 // This minimizes latency for time-critical block proposals, while still affording
-// some time for selecting maximally profitable proposals. Remaining requests are
-// canceled immediately to reduce load.
+// some time for selecting maximally profitable proposals. The requests still pending
+// when it returns are not canceled.
 //
 // Note: We used to prioritize speed over fee recipient validation - returning
 // the first response rather than waiting to compare fee recipients, as missing
@@ -166,9 +166,9 @@ func (gc *GoClient) GetBeaconBlock(
 //
 // We never give up early on getting a block proposal - missing a proposal is
 // catastrophic - so past the collection period we wait for as long as a request is
-// still pending. What bounds each request is its beacon client's own timeout
-// (CommonTimeout), not slot timing: the context the proposer runner calls with
-// carries no duty deadline.
+// still pending. Each request is bounded by its beacon client's timeout
+// (CommonTimeout), not by slot timing: the proposer runner's context carries no
+// duty deadline.
 func (gc *GoClient) getProposalParallel(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -182,9 +182,8 @@ func (gc *GoClient) getProposalParallel(
 	softCtx, cancelSoft := context.WithTimeout(ctx, gc.proposalSoftTimeout)
 	defer cancelSoft()
 
-	// Note: The requests run on the parent context (ctx), with no timeout of our own on top.
-	// Each one is bounded by its beacon client's timeout; ctx itself isn't bounded by slot
-	// timing (see above), so it is no deadline to rely on.
+	// Note: The requests run on the parent context (ctx), with no timeout of our own on top:
+	// see above for what bounds them.
 
 	type result struct {
 		proposal *api.VersionedProposal
@@ -290,7 +289,7 @@ collect:
 				continue
 			}
 
-			// Got a successful response, cancel other requests and return.
+			// Got a successful response: return it, leaving the other requests to finish.
 			proposalScore := gc.scoreProposal(res.proposal)
 			logger.Debug("received proposal; selected first proposal",
 				zap.String("client", res.client),
