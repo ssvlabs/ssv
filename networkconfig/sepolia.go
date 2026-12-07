@@ -24,4 +24,9 @@ var SepoliaSSV = &SSV{
 	Forks: SSVForks{
 		Boole: math.MaxUint64,
 	},
+	// Sepolia's GAS_LIMIT_SCHEDULE, copied from eth-clients/sepolia metadata/config.yaml: 200M from the Gloas fork
+	// epoch.
+	GasLimitSchedule: []GasLimitScheduleEntry{
+		{Epoch: 353024, GasLimit: 200_000_000},
+	},
 }

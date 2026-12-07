@@ -590,7 +590,7 @@ func TestProposerPreferencesSlotRunner_buildFallsBackToLastDependentRoot(t *test
 }
 
 // The target gas limit (EIP-8261): the operator's configured value always wins, even above the schedule; otherwise
-// the GAS_LIMIT_SCHEDULE value for the proposal slot's epoch — not the current one; otherwise DefaultGasLimit.
+// the SSV config's schedule value for the proposal slot's epoch — not the current one; otherwise DefaultGasLimit.
 func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 	keySet := spectestingutils.Testing4SharesSet()
 	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)

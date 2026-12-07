@@ -18,23 +18,23 @@ import (
 
 func TestWarnGasLimitAboveSchedule(t *testing.T) {
 	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
-	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Beacon {
-		b := *networkconfig.TestNetwork.Beacon
-		b.GasLimitSchedule = entries
-		return &b
+	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Network {
+		ssvCfg := *networkconfig.TestNetwork.SSV
+		ssvCfg.GasLimitSchedule = entries
+		return &networkconfig.Network{Beacon: networkconfig.TestNetwork.Beacon, SSV: &ssvCfg}
 	}
 	past := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 60_000_000}
 	upcoming := networkconfig.GasLimitScheduleEntry{Epoch: now + 10, GasLimit: 100_000_000}
 	superseded := networkconfig.GasLimitScheduleEntry{Epoch: now - 20, GasLimit: 30_000_000}
 
 	tests := map[string]struct {
-		cfg        *networkconfig.Beacon
+		cfg        *networkconfig.Network
 		configured uint64
 		exceeded   []string
 	}{
 		"not configured":                   {cfg: withSchedule(past), configured: 0},
 		"no schedule":                      {cfg: withSchedule(), configured: 300_000_000},
-		"no beacon config":                 {configured: 300_000_000},
+		"no network config":                {configured: 300_000_000},
 		"at or below every value":          {cfg: withSchedule(past, upcoming), configured: 60_000_000},
 		"a superseded entry doesn't count": {cfg: withSchedule(superseded, past), configured: 45_000_000},
 		"above the current value": {
@@ -79,11 +79,11 @@ func TestNewController_WarnsAboutGasLimitAboveSchedule(t *testing.T) {
 	registryStorage, err := storage.NewNodeStorage(networkconfig.TestNetwork.Beacon, logger, db)
 	require.NoError(t, err)
 
-	beaconCfg := *networkconfig.TestNetwork.Beacon
-	beaconCfg.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: 0, GasLimit: 60_000_000}}
+	ssvCfg := *networkconfig.TestNetwork.SSV
+	ssvCfg.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: 0, GasLimit: 60_000_000}}
 	core, logs := observer.New(zapcore.WarnLevel)
 	control := NewController(zap.New(core), ControllerOptions{
-		NetworkConfig:     &networkconfig.Network{SSV: networkconfig.TestNetwork.SSV, Beacon: &beaconCfg},
+		NetworkConfig:     &networkconfig.Network{SSV: &ssvCfg, Beacon: networkconfig.TestNetwork.Beacon},
 		Beacon:            bc,
 		FullNode:          true,
 		Network:           network,

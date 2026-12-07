@@ -32,9 +32,6 @@ type Beacon struct {
 	GenesisTime                          time.Time
 	GenesisValidatorsRoot                phase0.Root
 	Forks                                map[spec.DataVersion]phase0.Fork
-	// GasLimitSchedule is the beacon node's GAS_LIMIT_SCHEDULE (EIP-8261), sorted by epoch; nil when the node
-	// serves none. Deliberately left out of AssertSame (see EffectiveGasLimitSchedule).
-	GasLimitSchedule []GasLimitScheduleEntry
 }
 
 func (b *Beacon) String() string {

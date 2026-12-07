@@ -1,10 +1,12 @@
 package networkconfig
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewGasLimitSchedule(t *testing.T) {
@@ -37,16 +39,16 @@ func TestNewGasLimitSchedule(t *testing.T) {
 	})
 }
 
-func TestBeacon_ScheduledGasLimit(t *testing.T) {
+func TestSSV_ScheduledGasLimit(t *testing.T) {
 	t.Run("no schedule", func(t *testing.T) {
-		b := &Beacon{}
+		b := &SSV{}
 		for _, epoch := range []phase0.Epoch{0, 143616, FarFutureEpoch} {
 			_, ok := b.ScheduledGasLimit(epoch)
 			require.False(t, ok, "epoch %d", epoch)
 		}
 	})
 
-	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60_000_000}, {Epoch: 200, GasLimit: 200_000_000}}}
+	b := &SSV{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60_000_000}, {Epoch: 200, GasLimit: 200_000_000}}}
 	tests := map[string]struct {
 		epoch    phase0.Epoch
 		gasLimit uint64
@@ -70,87 +72,73 @@ func TestBeacon_ScheduledGasLimit(t *testing.T) {
 	}
 
 	t.Run("entry at genesis", func(t *testing.T) {
-		gasLimit, ok := (&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 0, GasLimit: 1}}}).ScheduledGasLimit(0)
+		gasLimit, ok := (&SSV{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 0, GasLimit: 1}}}).ScheduledGasLimit(0)
 		require.True(t, ok)
 		require.Equal(t, uint64(1), gasLimit)
 	})
 }
 
-func TestBeacon_EffectiveGasLimitSchedule(t *testing.T) {
-	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 200, GasLimit: 200}}}
+// The schedule is read from the SSV network config, including a custom network's YAML, and validated there.
+func TestSSVConfig_GasLimitSchedule(t *testing.T) {
+	t.Run("YAML, unsorted, comes back sorted", func(t *testing.T) {
+		var cfg SSV
+		require.NoError(t, yaml.Unmarshal([]byte(`
+DomainType: "0x01020304"
+DiscoveryProtocolID: "0x05060708090a"
+GasLimitSchedule:
+  - Epoch: 200
+    GasLimit: 200000000
+  - Epoch: 100
+    GasLimit: 60000000
+`), &cfg))
+		require.Equal(t, []GasLimitScheduleEntry{{100, 60_000_000}, {200, 200_000_000}}, cfg.GasLimitSchedule)
 
-	before := b.EffectiveGasLimitSchedule(50)
-	require.Equal(t, EffectiveGasLimitSchedule{Upcoming: b.GasLimitSchedule}, before)
-	require.False(t, before.IsEmpty())
-	require.Equal(t, "current: none, from epoch 100: 60, from epoch 200: 200", before.String())
+		out, err := yaml.Marshal(&cfg)
+		require.NoError(t, err)
+		var back SSV
+		require.NoError(t, yaml.Unmarshal(out, &back))
+		require.Equal(t, cfg.GasLimitSchedule, back.GasLimitSchedule)
+	})
 
-	at := b.EffectiveGasLimitSchedule(100)
-	require.Equal(t, EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 200, GasLimit: 200}}}, at)
-	require.Equal(t, "current: 60, from epoch 200: 200", at.String())
+	t.Run("JSON round trip", func(t *testing.T) {
+		out, err := json.Marshal(HoodiSSV)
+		require.NoError(t, err)
+		var back SSV
+		require.NoError(t, json.Unmarshal(out, &back))
+		require.Equal(t, HoodiSSV.GasLimitSchedule, back.GasLimitSchedule)
+	})
 
-	after := b.EffectiveGasLimitSchedule(300)
-	require.Equal(t, EffectiveGasLimitSchedule{Current: 200}, after)
+	t.Run("absent: no schedule", func(t *testing.T) {
+		var cfg SSV
+		require.NoError(t, yaml.Unmarshal([]byte("DomainType: \"0x01020304\"\nDiscoveryProtocolID: \"0x05060708090a\"\n"), &cfg))
+		require.Nil(t, cfg.GasLimitSchedule)
+		_, ok := cfg.ScheduledGasLimit(FarFutureEpoch)
+		require.False(t, ok)
+	})
 
-	require.True(t, (&Beacon{}).EffectiveGasLimitSchedule(5).IsEmpty())
-	require.Equal(t, "current: none", (&Beacon{}).EffectiveGasLimitSchedule(5).String())
-
-	// Only what can still change a value counts: a superseded entry, or when the current value took effect, doesn't.
-	other := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 5}, {Epoch: 150, GasLimit: 200}}}
-	require.True(t, b.EffectiveGasLimitSchedule(250).Equal(other.EffectiveGasLimitSchedule(250)))
-	require.False(t, b.EffectiveGasLimitSchedule(180).Equal(other.EffectiveGasLimitSchedule(180)), "current values differ")
-	sameNow := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 201, GasLimit: 200}}}
-	require.False(t, b.EffectiveGasLimitSchedule(120).Equal(sameNow.EffectiveGasLimitSchedule(120)), "upcoming entries differ")
-	require.True(t, (&Beacon{}).EffectiveGasLimitSchedule(5).Equal((&Beacon{GasLimitSchedule: []GasLimitScheduleEntry{}}).EffectiveGasLimitSchedule(5)), "nil and empty are the same: no schedule")
-}
-
-// An upcoming entry that repeats the value before it changes no gas limit, so it doesn't make schedules differ.
-func TestEffectiveGasLimitSchedule_EqualNormalizes(t *testing.T) {
-	plain := EffectiveGasLimitSchedule{Current: 60}
-	repeating := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 105, GasLimit: 60}}}
-	require.True(t, plain.Equal(repeating))
-	require.True(t, repeating.Equal(plain))
-
-	stepped := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{{Epoch: 110, GasLimit: 100}}}
-	steppedRepeating := EffectiveGasLimitSchedule{Current: 60, Upcoming: []GasLimitScheduleEntry{
-		{Epoch: 105, GasLimit: 60}, {Epoch: 110, GasLimit: 100}, {Epoch: 120, GasLimit: 100},
-	}}
-	require.True(t, stepped.Equal(steppedRepeating))
-	require.False(t, plain.Equal(stepped))
-
-	// From a config: the repeating entry is left out, so logs and dedup keys are canonical too.
-	b := &Beacon{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 60}, {Epoch: 105, GasLimit: 60}, {Epoch: 110, GasLimit: 100}}}
-	require.Equal(t, stepped, b.EffectiveGasLimitSchedule(102))
-	require.Equal(t, "current: 60, from epoch 110: 100", b.EffectiveGasLimitSchedule(102).String())
-}
-
-func TestBeacon_ExtendsGasLimitSchedule(t *testing.T) {
-	schedule := func(entries ...GasLimitScheduleEntry) *Beacon { return &Beacon{GasLimitSchedule: entries} }
-	e0 := GasLimitScheduleEntry{Epoch: 100, GasLimit: 36}
-	e1 := GasLimitScheduleEntry{Epoch: 110, GasLimit: 60}
-	e2 := GasLimitScheduleEntry{Epoch: 120, GasLimit: 60}
-	base, more := schedule(e0, e1), schedule(e0, e1, e2)
-
-	require.True(t, more.ExtendsGasLimitSchedule(base))
-	require.True(t, base.ExtendsGasLimitSchedule(schedule()))
-	require.True(t, schedule(e0, e1).ExtendsGasLimitSchedule(schedule(e0)), "whether or not the added entry took effect yet")
-	require.True(t, more.ExtendsGasLimitSchedule(schedule(e0, e2)),
-		"an added entry that the next one repeats: containment is on the schedules as served, not normalized")
-	for name, extends := range map[string]bool{
-		"less":            base.ExtendsGasLimitSchedule(more),
-		"the same":        base.ExtendsGasLimitSchedule(base),
-		"none vs none":    schedule().ExtendsGasLimitSchedule(schedule()),
-		"an entry moved":  schedule(e0, GasLimitScheduleEntry{Epoch: 111, GasLimit: 60}, e2).ExtendsGasLimitSchedule(base),
-		"a value changed": schedule(GasLimitScheduleEntry{Epoch: 100, GasLimit: 40}, e1, e2).ExtendsGasLimitSchedule(base),
+	for name, schedule := range map[string]string{
+		"duplicate epoch": "[{Epoch: 1, GasLimit: 2}, {Epoch: 1, GasLimit: 3}]",
+		"zero gas limit":  "[{Epoch: 1, GasLimit: 0}]",
 	} {
-		require.False(t, extends, name)
+		t.Run("rejects "+name, func(t *testing.T) {
+			var cfg SSV
+			err := yaml.Unmarshal([]byte("DomainType: \"0x01020304\"\nDiscoveryProtocolID: \"0x05060708090a\"\nGasLimitSchedule: "+schedule+"\n"), &cfg)
+			require.ErrorContains(t, err, "invalid gas limit schedule")
+		})
 	}
 }
 
-// A gas-limit schedule difference never fails AssertSame: it is reported separately (EffectiveGasLimitSchedule).
-func TestBeacon_AssertSameIgnoresGasLimitSchedule(t *testing.T) {
-	ours := *TestNetwork.Beacon
-	theirs := *TestNetwork.Beacon
-	theirs.GasLimitSchedule = []GasLimitScheduleEntry{{Epoch: 1, GasLimit: 200_000_000}}
-	require.NoError(t, ours.AssertSame(&theirs))
-	require.False(t, ours.EffectiveGasLimitSchedule(0).Equal(theirs.EffectiveGasLimitSchedule(0)))
+// The shipped schedules match the upstream network configs (eth-clients/hoodi, eth-clients/sepolia), are valid, and
+// mainnet has none until core devs settle its value.
+func TestShippedGasLimitSchedules(t *testing.T) {
+	for _, cfg := range supportedSSVConfigs {
+		schedule, err := NewGasLimitSchedule(cfg.GasLimitSchedule)
+		require.NoError(t, err, cfg.Name)
+		require.Equal(t, schedule, cfg.GasLimitSchedule, "%s: sorted", cfg.Name)
+	}
+	hoodi := []GasLimitScheduleEntry{{Epoch: 143616, GasLimit: 200_000_000}}
+	require.Equal(t, hoodi, HoodiSSV.GasLimitSchedule)
+	require.Equal(t, hoodi, HoodiStageSSV.GasLimitSchedule)
+	require.Equal(t, []GasLimitScheduleEntry{{Epoch: 353024, GasLimit: 200_000_000}}, SepoliaSSV.GasLimitSchedule)
+	require.Nil(t, MainnetSSV.GasLimitSchedule)
 }

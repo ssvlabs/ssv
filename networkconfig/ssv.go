@@ -60,6 +60,12 @@ type SSV struct {
 	// with default or per-network value(s) as fallback
 	TotalEthereumValidators int
 	Forks                   SSVForks
+	// GasLimitSchedule is the network's gas-limit schedule (EIP-8261 GAS_LIMIT_SCHEDULE), sorted by epoch: the
+	// default target gas limit of proposer preferences (ScheduledGasLimit). It is the only source of that default,
+	// never read from the beacon node, so every operator on the network signs the same value whichever beacon
+	// client it runs. Copied from the upstream network config; a new entry has to ship in a release before its
+	// epoch. nil when the network has none.
+	GasLimitSchedule []GasLimitScheduleEntry
 }
 
 // SSVForks holds the resolved fork schedule; serialization goes through marshaledForks.
@@ -87,7 +93,8 @@ type marshaledConfig struct {
 	TotalEthereumValidators int               `json:"total_ethereum_validators,omitempty" yaml:"TotalEthereumValidators,omitempty"`
 	// Forks is a pointer so unmarshaling can distinguish "forks block absent" (nil) from
 	// "forks block present" (non-nil); marshaledForks then distinguishes per-fork fields.
-	Forks *marshaledForks `json:"forks,omitempty" yaml:"Forks,omitempty"`
+	Forks            *marshaledForks         `json:"forks,omitempty" yaml:"Forks,omitempty"`
+	GasLimitSchedule []GasLimitScheduleEntry `json:"gas_limit_schedule,omitempty" yaml:"GasLimitSchedule,omitempty"`
 }
 
 // marshaledForks is the wire form of SSVForks. Each fork epoch is a pointer so unmarshaling
@@ -116,6 +123,7 @@ func (s *SSV) marshal() *marshaledConfig {
 		DiscoveryProtocolID:     s.DiscoveryProtocolID[:],
 		TotalEthereumValidators: s.TotalEthereumValidators,
 		Forks:                   forks,
+		GasLimitSchedule:        s.GasLimitSchedule,
 	}
 }
 
@@ -155,6 +163,11 @@ func (s *SSV) unmarshalFromConfig(aux marshaledConfig) error {
 		forks.Boole = *aux.Forks.Boole
 	}
 
+	gasLimitSchedule, err := NewGasLimitSchedule(aux.GasLimitSchedule)
+	if err != nil {
+		return fmt.Errorf("invalid gas limit schedule: %w", err)
+	}
+
 	*s = SSV{
 		Name:                    aux.Name,
 		DomainType:              spectypes.DomainType(aux.DomainType),
@@ -165,6 +178,7 @@ func (s *SSV) unmarshalFromConfig(aux marshaledConfig) error {
 		DiscoveryProtocolID:     [6]byte(aux.DiscoveryProtocolID),
 		TotalEthereumValidators: aux.TotalEthereumValidators,
 		Forks:                   forks,
+		GasLimitSchedule:        gasLimitSchedule,
 	}
 
 	return nil

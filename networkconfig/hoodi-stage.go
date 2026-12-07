@@ -22,4 +22,5 @@ var HoodiStageSSV = &SSV{
 	Forks: SSVForks{
 		Boole: math.MaxUint64,
 	},
+	GasLimitSchedule: HoodiGasLimitSchedule, // stage runs on the Hoodi chain
 }

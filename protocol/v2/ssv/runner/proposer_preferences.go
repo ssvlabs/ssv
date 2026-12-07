@@ -611,7 +611,7 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 	}
 
 	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
-	gasLimit := proposerPreferencesGasLimit(logger, r.NetworkConfig.Beacon, r.gasLimit, epoch)
+	gasLimit := proposerPreferencesGasLimit(logger, r.NetworkConfig.SSV, r.gasLimit, epoch)
 	dependentRoot, err := r.beacon.ProposerDutiesDependentRoot(ctx, epoch)
 	if err != nil {
 		// The scheduler emitted this duty moments ago under a root it fetched through the same beacon
@@ -653,20 +653,20 @@ const (
 	gasLimitSourceDefault  = "default"
 )
 
-// proposerPreferencesGasLimit is the target gas limit of the proposer preference for a proposal in epoch (EIP-8261):
-// the operator's configured gas limit (ExperimentalGasLimit) when set, as operator preferences are always honored;
-// otherwise the beacon config's GAS_LIMIT_SCHEDULE value for the proposal's epoch (not the current one: preferences
-// are emitted ahead, possibly across a schedule entry); otherwise DefaultGasLimit. A configured value above the
-// schedule is warned about once, node-wide, at startup (validator.NewController), not here per duty.
+// proposerPreferencesGasLimit is the target gas limit of the proposer preference for a proposal in epoch, in SIP-94
+// §5's order: the operator's configured gas limit (ExperimentalGasLimit) when set; otherwise the SSV network config's
+// gas-limit schedule entry for the proposal's epoch (not the current one: preferences are emitted ahead, possibly
+// across an entry); otherwise DefaultGasLimit. A configured value above the schedule is warned about once,
+// node-wide, at startup (validator.NewController), not here per duty.
 //
 // A cluster's operators threshold-sign the preference without a consensus round, so they must all arrive at the same
-// value: the configured one is documented as having to match across the committee, and the schedule comes from
-// each operator's beacon node, which every node of a network serves identically.
-func proposerPreferencesGasLimit(logger *zap.Logger, beaconCfg *networkconfig.Beacon, configured uint64, epoch phase0.Epoch) uint64 {
+// value. The schedule therefore comes only from the SSV network config, never from the beacon node: beacon clients
+// differ in whether they serve GAS_LIMIT_SCHEDULE, and the default must not depend on which one an operator runs.
+func proposerPreferencesGasLimit(logger *zap.Logger, ssvCfg *networkconfig.SSV, configured uint64, epoch phase0.Epoch) uint64 {
 	gasLimit, source := DefaultGasLimit, gasLimitSourceDefault
 	if configured != 0 {
 		gasLimit, source = configured, gasLimitSourceOperator
-	} else if scheduled, ok := beaconCfg.ScheduledGasLimit(epoch); ok {
+	} else if scheduled, ok := ssvCfg.ScheduledGasLimit(epoch); ok {
 		gasLimit, source = scheduled, gasLimitSourceSchedule
 	}
 	logger.Debug("proposer preferences: target gas limit",

@@ -96,11 +96,6 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 			fields: []zap.Field{fields.Address(clAddrs)},
 		}
 	}
-	// The gas-limit schedule sets the default gas limit of proposer preferences, which an exporter doesn't sign and a
-	// configured gas limit overrides (the schedule then only backs a startup warning); its problems are then not
-	// worth an error.
-	cliopt.GasLimitScheduleUnused = res.isExporter()
-	cliopt.GasLimitConfigured = cfg.SSVOptions.ValidatorOptions.GasLimit != 0
 	consensusClient, err := goclient.New(ctx, logger, cliopt)
 	if err != nil {
 		return nil, startupError{
