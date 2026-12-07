@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -436,6 +435,7 @@ func RedactBeaconAddr(addrs string) string {
 }
 
 func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
+	addr = normalizeBeaconAddr(addr)
 	httpClient, err := eth2clienthttp.New(
 		ctx,
 		// WithAddress supplies the address of the beacon node, in host:port format.
@@ -462,16 +462,6 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 	gc.clients = append(gc.clients, svc)
 
 	return nil
-}
-
-// withoutRequestURL unwraps a *url.Error down to its cause: the *url.Error quotes the URL, and with it any
-// credentials the beacon address carries.
-func withoutRequestURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
-	}
-	return err
 }
 
 func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {

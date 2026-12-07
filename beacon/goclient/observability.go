@@ -159,7 +159,7 @@ func recordRequest(
 			zap.Bool("maybe_fallback", maybeFallback),
 			fields.Took(duration),
 			zap.String("success", success),
-			zap.Error(err),
+			zap.Error(withoutRequestURL(err)),
 		)
 	}
 

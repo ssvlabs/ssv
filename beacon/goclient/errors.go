@@ -4,19 +4,33 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/attestantio/go-eth2-client/api"
 )
 
-// errSingleClient wraps provided error adding more details to it, useful for single-client errors.
+// errSingleClient adds the client's address and the route to a single-client error, without the request URL a
+// transport error quotes (see withoutRequestURL).
 func errSingleClient(err error, clientAddr string, routeName string) error {
-	return fmt.Errorf("single-client request %s -> %s: %w", clientAddr, routeName, err)
+	return fmt.Errorf("single-client request %s -> %s: %w", clientAddr, routeName, withoutRequestURL(err))
 }
 
-// errMultiClient wraps provided error adding more details to it, useful for multi-client errors.
+// errMultiClient adds the route to a multi-client error, without the request URL a transport error quotes (see
+// withoutRequestURL).
 func errMultiClient(err error, routeName string) error {
-	return fmt.Errorf("multi-client request -> %s: %w", routeName, err)
+	return fmt.Errorf("multi-client request -> %s: %w", routeName, withoutRequestURL(err))
+}
+
+// withoutRequestURL returns the cause of the *url.Error in err's chain, if there is one, in place of err.
+// net/http quotes the whole request URL in a transport error, masking only its password, so any credential in
+// the beacon address's path or query would show; the client's own Address() masks them.
+func withoutRequestURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 // isNotFound reports whether err is a beacon-API 404: the beacon node has no such resource (a missing

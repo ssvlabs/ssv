@@ -1,13 +1,20 @@
 package goclient
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
 
 func TestNormalizeBeaconAddr(t *testing.T) {
@@ -59,4 +66,62 @@ func TestNew_MalformedAddressOmitsCredentials(t *testing.T) {
 		require.NotContains(t, logged, apiKey)
 	}
 	require.NotZero(t, logs.FilterMessage("Consensus http client initialization failed").Len())
+}
+
+// A scheme-less address that starts with "http" reaches go-eth2-client with http://, which it adds only to an
+// address that doesn't start with "http".
+func TestNew_NormalizesBeaconAddr(t *testing.T) {
+	node := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
+	addr := "httpuser@" + strings.TrimPrefix(node.srv.URL, "http://") // no scheme, but starts with "http"
+
+	client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: addr, CommonTimeout: time.Second, LongTimeout: time.Second})
+	require.NoError(t, err)
+	require.Equal(t, "http://"+addr, client.clients[0].Address())
+	_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	require.NoError(t, err)
+}
+
+// A transport error quotes the request URL, so neither a route's error nor its request log may carry it: it
+// holds any credential in the beacon address's path.
+func TestRequestErrorOmitsAddressPath(t *testing.T) {
+	const apiKey = "s3cret-api-key"
+	beaconNode := mocks.NewServer(nil)
+	t.Cleanup(beaconNode.Close)
+	// The beacon node sits behind the key's path and hangs up on the produce and the preferences submit, a
+	// transport error.
+	front := httptest.NewServer(http.StripPrefix("/"+apiKey, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == produceRoute || r.URL.Path == proposerPreferencesRoute {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		beaconNode.Config.Handler.ServeHTTP(w, r)
+	})))
+	t.Cleanup(front.Close)
+
+	core, logs := observer.New(zap.DebugLevel)
+	client, err := New(t.Context(), zap.New(core), Options{BeaconNodeAddr: front.URL + "/" + apiKey, CommonTimeout: time.Second, LongTimeout: time.Second})
+	require.NoError(t, err)
+
+	_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil) // the single-client errors, joined
+	require.ErrorContains(t, err, "EOF")
+	require.NotContains(t, err.Error(), apiKey)
+
+	err = client.SubmitProposerPreferences(t.Context(), testProposerPreferences()) // and wrapped as a multi-client error
+	require.ErrorContains(t, err, "EOF")
+	require.NotContains(t, err.Error(), apiKey)
+	for _, entry := range logs.All() {
+		require.NotContains(t, fmt.Sprint(entry.Message, entry.ContextMap()), apiKey)
+	}
+}
+
+// errSingleClient and errMultiClient keep a transport error's cause but drop the request URL it quotes.
+func TestClientErrorsOmitRequestURL(t *testing.T) {
+	transport := fmt.Errorf("failed to call POST endpoint: %w",
+		&url.Error{Op: "Post", URL: "http://127.0.0.1:1/s3cret-api-key/eth/v1/route", Err: errors.New("connection refused")})
+	for _, err := range []error{errSingleClient(transport, "http://127.0.0.1:1/xxxxx", "Route"), errMultiClient(transport, "Route")} {
+		require.ErrorContains(t, err, "connection refused")
+		require.NotContains(t, err.Error(), "s3cret-api-key")
+	}
 }
