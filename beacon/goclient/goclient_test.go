@@ -100,16 +100,17 @@ func TestFastestClientResult_TimesOutEachAttempt(t *testing.T) {
 	})
 }
 
-// An attempt that loses the race still ends: the results channel has room for its result. Unbuffered, the
-// channel would block the attempt on its send for good, response and all, and synctest fails a test that
-// leaves a goroutine blocked.
-func TestFastestClientResult_LosingAttemptEnds(t *testing.T) {
+// Attempts that lose the race still end: the results channel has room for their results. A loser left without
+// room would block on its send for good, response and all, and synctest fails a test that leaves a goroutine
+// blocked. There are two losers, so that room for just one fails too.
+func TestFastestClientResult_LosingAttemptsEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		loser, winner := clientAt("http://loser:5052"), clientAt("http://winner:5052")
-		gc := &GoClient{log: zap.NewNop(), commonTimeout: defaultCommonTimeout, clients: []Client{loser, winner}}
+		winner := clientAt("http://winner:5052")
+		clients := []Client{clientAt("http://loser1:5052"), winner, clientAt("http://loser2:5052")}
+		gc := &GoClient{log: zap.NewNop(), commonTimeout: defaultCommonTimeout, clients: clients}
 
 		got, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, client Client) (string, error) {
-			if client == loser {
+			if client != winner {
 				<-ctx.Done() // ends only once the winner's result has canceled it
 				return "", ctx.Err()
 			}

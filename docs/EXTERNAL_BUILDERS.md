@@ -88,10 +88,10 @@ the block it returns, so a bid below its `MinBid` can still be proposed: Lightho
 build fails and no bid reaches the minimum.
 
 An operator with several beacon nodes sends the request to all of them at once and uses the first block that
-passes these checks, so a beacon node that is slow, down, too old for the POST or returning a refused block
-doesn't delay the proposal. The order of the beacon nodes plays no part and the blocks aren't compared: a
-self-built block that arrives first is used, even when another beacon node would have returned a builder's
-bid ([issue #3227](https://github.com/ssvlabs/ssv/issues/3227)).
+passes these checks and, if self-built, comes with its payload, so a beacon node that is slow, down, too old
+for the POST or returning a refused block doesn't delay the proposal. The order of the beacon nodes plays no
+part and the blocks aren't compared: a self-built block that arrives first is used, even when another beacon
+node would have returned a builder's bid ([issue #3227](https://github.com/ssvlabs/ssv/issues/3227)).
 
 With `Builders` configured, each of those beacon nodes contacts the builders, with the same per-slot auth. A
 beacon node that gets no bid, because it can't reach a builder or the builder turns down the repeated
