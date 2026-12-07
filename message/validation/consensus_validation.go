@@ -447,7 +447,7 @@ func (mv *messageValidator) processSignerState(
 }
 
 // validateJustifications applies the rejecting rules on a message's justifications and reports whether one carries
-// full data, which validateConsensusMessageSemantics ignores only once every rejecting rule has passed.
+// full data, which validateConsensusMessageSemantics ignores only once every rejecting semantic rule has passed.
 func (mv *messageValidator) validateJustifications(message *specqbft.Message) (withFullData bool, err error) {
 	// Rule: Can only exist for Proposal messages
 	if len(message.PrepareJustification) != 0 && message.MsgType != specqbft.ProposalMsgType {
