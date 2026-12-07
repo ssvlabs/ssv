@@ -79,8 +79,10 @@ Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse
 26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
 404/405, and the node moves on to its next beacon node.
 
-The node requests the block through go-eth2-client, which checks it against the request (its slot and RANDAO
-reveal) and refuses one that doesn't match, so the node moves on to its next beacon node as well. Neither
+The node requests the block through go-eth2-client, which refuses a block that doesn't match the request (its
+slot or RANDAO reveal), one inconsistent with itself (a payload envelope for another block, a self-built block
+whose bid carries a value) and a malformed response (a required header missing, a value header that isn't a
+decimal integer), so the node moves on to its next beacon node as well. Neither the node nor go-eth2-client
 checks the bid against this config. The beacon node applies `MinBid`, `MaxExecutionPayment` and
 `BuilderBoostFactor` when it picks a bid, and the node proposes the block it returns, so a bid below its
 `MinBid` can still be proposed: Lighthouse returns one when its own build fails and no bid reaches the

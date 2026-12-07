@@ -98,8 +98,8 @@ type BuilderEntry struct {
 	// from this builder must be signed with (keymanager-APIs#88). Empty accepts a bid from any builder.
 	BuilderPubKeys []string `yaml:"BuilderPubKeys"`
 	// MaxExecutionPayment caps, in Gwei, the execution-layer (trusted, off-protocol) payment accepted
-	// from this builder; submitted via submitBuilderPreferences and the local backstop when valuing
-	// bids (builder-specs).
+	// from this builder; submitted via submitBuilderPreferences (builder-specs) and sent on the produce
+	// request, for the beacon node to apply when it picks a bid.
 	MaxExecutionPayment uint64 `yaml:"MaxExecutionPayment"`
 	// MinBid is the minimum bid value (Gwei) below which this builder's bids are ignored in favor of
 	// the local payload; nil inherits the enclosing BuilderConfig's MinBid.

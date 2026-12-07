@@ -20,10 +20,12 @@ import (
 // comes back as the bare block. builderConfig is the request body (beacon-APIs#630): the direct-builder
 // overlay when configured, else a neutral local-build config.
 //
-// go-eth2-client refuses a block that doesn't match the request (its slot or RANDAO reveal), and the next
-// beacon node is asked. Asking them in turn rather than through the multi client keeps such a refusal from
-// penalizing the beacon node for the node's other calls. go-eth2-client's bid checks are skipped: the beacon
-// node applies the builder config when it picks a bid, and the node takes the first block it gets without
+// go-eth2-client refuses a block that doesn't match the request (its slot or RANDAO reveal), one inconsistent
+// with itself (an envelope for another block, a self-build whose bid carries a value), and a malformed response
+// (a required header missing, a value header that isn't a decimal integer); the next beacon node is then asked.
+// Asking them in turn rather than through the multi client keeps such a refusal from penalizing the beacon
+// node for the node's other calls. go-eth2-client's checks of a bid against the builder config are skipped:
+// the beacon node applies that config when it picks a bid, and the node takes the first block it gets without
 // comparing values, so a refused bid could only cost the proposal.
 func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
 	if builderConfig == nil {

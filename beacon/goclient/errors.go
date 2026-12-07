@@ -5,33 +5,48 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/attestantio/go-eth2-client/api"
+
+	"github.com/ssvlabs/ssv/utils/format"
 )
 
-// errSingleClient adds the client's address and the route to a single-client error, without the request URL a
-// transport error quotes (see withoutRequestURL).
+// errSingleClient adds the client's address and the route to a single-client error, with the request URL a
+// transport error quotes masked (see maskRequestURL).
 func errSingleClient(err error, clientAddr string, routeName string) error {
-	return fmt.Errorf("single-client request %s -> %s: %w", clientAddr, routeName, withoutRequestURL(err))
+	return fmt.Errorf("single-client request %s -> %s: %w", clientAddr, routeName, maskRequestURL(err))
 }
 
-// errMultiClient adds the route to a multi-client error, without the request URL a transport error quotes (see
-// withoutRequestURL).
+// errMultiClient adds the route to a multi-client error, with the request URL a transport error quotes masked
+// (see maskRequestURL).
 func errMultiClient(err error, routeName string) error {
-	return fmt.Errorf("multi-client request -> %s: %w", routeName, withoutRequestURL(err))
+	return fmt.Errorf("multi-client request -> %s: %w", routeName, maskRequestURL(err))
 }
 
-// withoutRequestURL returns the cause of the *url.Error in err's chain, if there is one, in place of err.
-// net/http quotes the whole request URL in a transport error, masking only its password, so any credential in
-// the beacon address's path or query would show; the client's own Address() masks them.
-func withoutRequestURL(err error) error {
+// maskRequestURL masks the request URL that a *url.Error in err's chain quotes, as format.RedactURL does.
+// net/http quotes the whole URL in a transport error, masking only its password, so any credential in the
+// beacon address's path or query would show. Only the text changes: the error still wraps err, so a
+// cancellation joined beside the transport error still matches errors.Is.
+func maskRequestURL(err error) error {
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
+	if !errors.As(err, &urlErr) {
+		return err
 	}
-	return err
+	// The wrappers above the *url.Error already carry its text, with the URL quoted, in their own.
+	masked := strings.ReplaceAll(err.Error(), strconv.Quote(urlErr.URL), strconv.Quote(format.RedactURL(urlErr.URL)))
+	return &maskedURLError{err: err, text: masked}
 }
+
+// maskedURLError is err with its text replaced by maskRequestURL's masked copy.
+type maskedURLError struct {
+	err  error
+	text string
+}
+
+func (e *maskedURLError) Error() string { return e.text }
+func (e *maskedURLError) Unwrap() error { return e.err }
 
 // isNotFound reports whether err is a beacon-API 404: the beacon node has no such resource (a missing
 // route, or no aggregate under a given root), as opposed to a transport or beacon-node failure worth

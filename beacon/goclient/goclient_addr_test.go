@@ -1,6 +1,7 @@
 package goclient
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -56,7 +57,8 @@ func TestNew_MalformedAddressOmitsCredentials(t *testing.T) {
 		CommonTimeout:  time.Second,
 		LongTimeout:    time.Second,
 	})
-	require.ErrorContains(t, err, "beacon node address #1: create http client: invalid port")
+	require.ErrorContains(t, err, "beacon node address #1: create http client: ")
+	require.ErrorContains(t, err, `parse "<malformed>": invalid port`) // masked whole, as it can't be parsed
 	require.NotContains(t, err.Error(), password)
 	require.NotContains(t, err.Error(), apiKey)
 
@@ -81,8 +83,8 @@ func TestNew_NormalizesBeaconAddr(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// A transport error quotes the request URL, so neither a route's error nor its request log may carry it: it
-// holds any credential in the beacon address's path.
+// A transport error quotes the request URL, which holds any credential in the beacon address's path, so neither
+// a route's error nor its request log may carry it unmasked.
 func TestRequestErrorOmitsAddressPath(t *testing.T) {
 	const apiKey = "s3cret-api-key"
 	beaconNode := mocks.NewServer(nil)
@@ -116,12 +118,20 @@ func TestRequestErrorOmitsAddressPath(t *testing.T) {
 	}
 }
 
-// errSingleClient and errMultiClient keep a transport error's cause but drop the request URL it quotes.
-func TestClientErrorsOmitRequestURL(t *testing.T) {
+// errSingleClient and errMultiClient mask the request URL a transport error quotes and keep the rest of the
+// error: its text, and the cancellation go-eth2-client's multi client joins beside it once its context is done.
+func TestClientErrorsMaskRequestURL(t *testing.T) {
 	transport := fmt.Errorf("failed to call POST endpoint: %w",
 		&url.Error{Op: "Post", URL: "http://127.0.0.1:1/s3cret-api-key/eth/v1/route", Err: errors.New("connection refused")})
-	for _, err := range []error{errSingleClient(transport, "http://127.0.0.1:1/xxxxx", "Route"), errMultiClient(transport, "Route")} {
-		require.ErrorContains(t, err, "connection refused")
+	canceled := fmt.Errorf("%w; last error: %w", context.Canceled, transport)
+	for _, err := range []error{
+		errSingleClient(transport, "http://127.0.0.1:1/xxxxx", "Route"),
+		errMultiClient(transport, "Route"),
+		errMultiClient(canceled, "Route"),
+	} {
+		require.ErrorContains(t, err, `-> Route: `)
+		require.ErrorContains(t, err, `failed to call POST endpoint: Post "http://127.0.0.1:1/xxxxx": connection refused`)
 		require.NotContains(t, err.Error(), "s3cret-api-key")
 	}
+	require.ErrorIs(t, errMultiClient(canceled, "Route"), context.Canceled)
 }

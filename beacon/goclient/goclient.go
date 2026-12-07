@@ -448,8 +448,8 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 		eth2clienthttp.WithHooks(gc.singleClientHooks()),
 	)
 	if err != nil {
-		// A malformed address fails here, and the error quotes it raw (see withoutRequestURL).
-		err = withoutRequestURL(err)
+		// A malformed address fails here, and the error quotes it raw.
+		err = maskRequestURL(err)
 		gc.log.Error("Consensus http client initialization failed",
 			fields.Address(RedactBeaconAddr(addr)),
 			zap.Error(err),
