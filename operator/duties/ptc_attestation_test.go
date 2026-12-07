@@ -2,6 +2,7 @@ package duties
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -222,51 +223,30 @@ func newTestPTCHandler(ctrl *gomock.Controller, netCfg *networkconfig.Network, s
 	return h
 }
 
-// The look-ahead also runs in the epoch before the Gloas fork, so the fork epoch's duties are in the
-// store before its first slot rather than fetched against the cutoff (ssv#3027).
-func TestPTCAttestationHandler_handleTick_lookaheadAcrossFork(t *testing.T) {
+// No tick before the Gloas fork fetches, the look-ahead included: beacon nodes serve the fork epoch's PTC
+// only from the fork on (ssv#3087).
+func TestPTCAttestationHandler_handleTick_noFetchBeforeFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
 	const forkEpoch = phase0.Epoch(10)
 	idx := phase0.ValidatorIndex(7)
 	firstForkSlot := networkconfig.TestNetwork.FirstSlotAtEpoch(forkEpoch)
+	netCfg := networkconfig.TestNetworkWithGloas(forkEpoch)
 
-	t.Run("second half of the pre-fork epoch fetches the fork epoch once", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		slot := firstForkSlot - 8
-		netCfg := gloasTestNetwork(forkEpoch, slot)
+	store := dutystore.NewDuties[gloas.PTCDuty]()
+	h := newTestPTCHandler(ctrl, netCfg, store, NewMockBeaconNode(ctrl), idx) // any beacon call fails the test
 
-		bn := NewMockBeaconNode(ctrl)
-		bn.EXPECT().PayloadAttestationDuties(gomock.Any(), forkEpoch, []phase0.ValidatorIndex{idx}).
-			Return(&gloas.PTCDuties{Duties: []*gloas.PTCDuty{{ValidatorIndex: idx, Slot: firstForkSlot}}}, nil).
-			Times(1)
-
-		store := dutystore.NewDuties[gloas.PTCDuty]()
-		h := newTestPTCHandler(ctrl, netCfg, store, bn, idx)
-
+	for slot := networkconfig.TestNetwork.FirstSlotAtEpoch(forkEpoch - 1); slot < firstForkSlot; slot++ {
 		h.handleTick(context.Background(), slot)
-		h.handleTick(context.Background(), slot+1) // cached: no second fetch
+	}
 
-		require.True(t, store.IsEpochSet(forkEpoch))
-		require.False(t, store.IsEpochSet(forkEpoch-1), "PTC is a Gloas-only duty")
-		require.Contains(t, h.lookahead, forkEpoch, "awaits reconciliation at the fork's first tick")
-	})
-
-	t.Run("first half of the pre-fork epoch fetches nothing", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		slot := firstForkSlot - 30
-		netCfg := gloasTestNetwork(forkEpoch, slot)
-
-		store := dutystore.NewDuties[gloas.PTCDuty]()
-		h := newTestPTCHandler(ctrl, netCfg, store, NewMockBeaconNode(ctrl), idx) // any beacon call fails the test
-
-		h.handleTick(context.Background(), slot)
-
-		require.False(t, store.IsEpochSet(forkEpoch))
-	})
+	require.False(t, store.IsEpochSet(forkEpoch))
+	require.Empty(t, h.lookahead)
 }
 
-// HandleInitialDuties pre-fetches the fork epoch when the node starts in the second half of the epoch
-// before the fork.
-func TestPTCAttestationHandler_HandleInitialDuties_prefetchesForkEpochBeforeFork(t *testing.T) {
+// A node starting before the Gloas fork fetches nothing, even in the second half of the epoch before it
+// (ssv#3087).
+func TestPTCAttestationHandler_HandleInitialDuties_noFetchBeforeFork(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
 	const forkEpoch = phase0.Epoch(10)
@@ -274,18 +254,113 @@ func TestPTCAttestationHandler_HandleInitialDuties_prefetchesForkEpochBeforeFork
 	firstForkSlot := networkconfig.TestNetwork.FirstSlotAtEpoch(forkEpoch)
 	netCfg := gloasTestNetwork(forkEpoch, firstForkSlot-8)
 
-	bn := NewMockBeaconNode(ctrl)
-	bn.EXPECT().PayloadAttestationDuties(gomock.Any(), forkEpoch, gomock.Any()).
-		Return(&gloas.PTCDuties{Duties: []*gloas.PTCDuty{{ValidatorIndex: idx, Slot: firstForkSlot}}}, nil).
-		Times(1)
-
 	store := dutystore.NewDuties[gloas.PTCDuty]()
-	h := newTestPTCHandler(ctrl, netCfg, store, bn, idx)
+	h := newTestPTCHandler(ctrl, netCfg, store, NewMockBeaconNode(ctrl), idx) // any beacon call fails the test
 
 	h.HandleInitialDuties(context.Background())
 
-	require.True(t, store.IsEpochSet(forkEpoch))
-	require.False(t, store.IsEpochSet(forkEpoch-1))
+	require.False(t, store.IsEpochSet(forkEpoch))
+}
+
+// A fork-slot fetch refused because the beacon node hasn't registered the fork yet (Teku answers 503) is
+// retried within the slot, so the slot's duty still fires at its cutoff (ssv#3087).
+func TestPTCAttestationHandler_handleTick_retriesWithinForkSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+
+		const forkEpoch = phase0.Epoch(10)
+		idx := phase0.ValidatorIndex(7)
+		firstForkSlot := networkconfig.TestNetwork.FirstSlotAtEpoch(forkEpoch)
+		netCfg := gloasTestNetwork(forkEpoch, firstForkSlot)
+
+		bn := NewMockBeaconNode(ctrl)
+		bn.EXPECT().PayloadAttestationDuties(gomock.Any(), forkEpoch, gomock.Any()).
+			Return(nil, errors.New("503 Service Unavailable")).Times(2)
+		bn.EXPECT().PayloadAttestationDuties(gomock.Any(), forkEpoch, gomock.Any()).
+			Return(&gloas.PTCDuties{Duties: []*gloas.PTCDuty{{ValidatorIndex: idx, Slot: firstForkSlot}}}, nil).Times(1)
+
+		store := dutystore.NewDuties[gloas.PTCDuty]()
+		h := newTestPTCHandler(ctrl, netCfg, store, bn, idx)
+		executed := make(chan []*spectypes.ValidatorDuty, 1)
+		h.dutiesExecutor = &captureExecutor{executed: executed}
+
+		h.handleTick(context.Background(), firstForkSlot)
+		require.WithinDuration(t, netCfg.SlotStartTime(firstForkSlot).Add(2*ptcDutiesRetryInterval), time.Now(), 0,
+			"settled on the third attempt")
+		require.True(t, store.IsEpochSet(forkEpoch))
+
+		time.Sleep(time.Until(netCfg.PayloadAttestationCutoff(firstForkSlot)) + time.Millisecond)
+		synctest.Wait()
+		select {
+		case got := <-executed:
+			require.Len(t, got, 1)
+			require.Equal(t, idx, got[0].ValidatorIndex)
+			require.Equal(t, firstForkSlot, got[0].Slot)
+		default:
+			t.Fatal("fork slot's duty not executed at the cutoff")
+		}
+	})
+}
+
+// A beacon node that keeps failing is retried only until the slot's cutoff, and nothing executes.
+func TestPTCAttestationHandler_handleTick_retriesUntilCutoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+
+		idx := phase0.ValidatorIndex(7)
+		epoch := phase0.Epoch(6)
+		slot := networkconfig.TestNetwork.FirstSlotAtEpoch(epoch) + 2 // first half: no look-ahead
+		netCfg := gloasTestNetwork(0, slot)
+		cutoff := netCfg.PayloadAttestationCutoff(slot)
+
+		var attemptsAt []time.Time
+		bn := NewMockBeaconNode(ctrl)
+		bn.EXPECT().PayloadAttestationDuties(gomock.Any(), epoch, gomock.Any()).
+			DoAndReturn(func(context.Context, phase0.Epoch, []phase0.ValidatorIndex) (*gloas.PTCDuties, error) {
+				attemptsAt = append(attemptsAt, time.Now())
+				return nil, errors.New("beacon node unavailable")
+			}).AnyTimes()
+
+		store := dutystore.NewDuties[gloas.PTCDuty]()
+		h := newTestPTCHandler(ctrl, netCfg, store, bn, idx)
+		executed := make(chan []*spectypes.ValidatorDuty, 1)
+		h.dutiesExecutor = &captureExecutor{executed: executed}
+
+		h.handleTick(context.Background(), slot)
+
+		require.Greater(t, len(attemptsAt), 1)
+		require.True(t, attemptsAt[len(attemptsAt)-1].Before(cutoff), "last attempt starts before the cutoff")
+		require.False(t, time.Now().After(cutoff), "the tick returns by the cutoff")
+		require.False(t, store.IsEpochSet(epoch))
+
+		time.Sleep(time.Until(netCfg.SlotStartTime(slot + 1)))
+		synctest.Wait()
+		require.Empty(t, executed)
+	})
+}
+
+// An epoch without participating validators has nothing to fetch: the tick neither calls the beacon node
+// nor waits to retry.
+func TestPTCAttestationHandler_handleTick_noRetryWithoutParticipants(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+
+		epoch := phase0.Epoch(6)
+		slot := networkconfig.TestNetwork.FirstSlotAtEpoch(epoch) + 2 // first half: no look-ahead
+
+		vp := NewMockValidatorProvider(ctrl)
+		vp.EXPECT().Validators().Return(nil).AnyTimes()
+
+		h := NewPTCAttestationHandler(dutystore.NewDuties[gloas.PTCDuty](), false)
+		h.logger = zap.NewNop()
+		h.netCfg = gloasTestNetwork(0, slot)
+		h.validatorProvider = vp
+		h.beaconNode = NewMockBeaconNode(ctrl) // any beacon call fails the test
+
+		start := time.Now()
+		h.handleTick(context.Background(), slot)
+		require.WithinDuration(t, start, time.Now(), 0)
+	})
 }
 
 // An epoch cached by the look-ahead is re-fetched at its first tick and the settled answer replaces
@@ -490,5 +565,38 @@ func TestPTCAttestationHandler_handleReorg_dropsAffectedEpochOnly(t *testing.T) 
 		require.True(t, store.IsEpochSet(epoch))
 		require.False(t, store.IsEpochSet(epoch+1))
 		require.NotContains(t, h.lookahead, epoch+1)
+	})
+}
+
+// During the Gloas fork epoch, its PTC depends on the "current" root (the last pre-fork block), so a change
+// of that root drops the fork epoch too, not only the next one (ssv#3087).
+func TestPTCAttestationHandler_handleReorg_forkEpoch(t *testing.T) {
+	const forkEpoch = phase0.Epoch(10)
+	netCfg := gloasTestNetwork(forkEpoch, networkconfig.TestNetwork.FirstSlotAtEpoch(forkEpoch)+3)
+
+	newHandler := func() (*PTCAttestationHandler, *dutystore.Duties[gloas.PTCDuty]) {
+		store := dutystore.NewDuties[gloas.PTCDuty]()
+		store.Set(forkEpoch, nil)
+		store.Set(forkEpoch+1, nil)
+		h := NewPTCAttestationHandler(store, false)
+		h.logger = zap.NewNop()
+		h.netCfg = netCfg
+		return h, store
+	}
+
+	t.Run("current root changed: the fork epoch and the next are re-fetched", func(t *testing.T) {
+		h, store := newHandler()
+		h.handleReorg(ReorgEvent{CurrentDutyDependentRootChanged: true})
+
+		require.False(t, store.IsEpochSet(forkEpoch))
+		require.False(t, store.IsEpochSet(forkEpoch+1))
+	})
+
+	t.Run("previous root changed: the fork epoch is re-fetched", func(t *testing.T) {
+		h, store := newHandler()
+		h.handleReorg(ReorgEvent{PreviousDutyDependentRootChanged: true})
+
+		require.False(t, store.IsEpochSet(forkEpoch))
+		require.True(t, store.IsEpochSet(forkEpoch+1))
 	})
 }
