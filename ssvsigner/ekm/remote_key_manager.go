@@ -425,8 +425,9 @@ func (km *RemoteKeyManager) prepareSignRequest(
 
 	case spectypes.DomainBeaconBuilder:
 		// Web3Signer's EXECUTION_PAYLOAD_ENVELOPE request takes the full execution payload, but operators sign
-		// the blinded envelope, and only the one that built the payload holds it (SIP #94 §6). The cluster
-		// still reveals a self-built payload while at most f of its operators sign remotely.
+		// the blinded envelope, and only the one that built the payload holds it (SIP #94 §6). So a remote
+		// signer counts against f like an offline operator: the cluster reveals a self-built payload only while
+		// at most f of its operators sign remotely or are offline.
 		// TODO(gloas): sign it once the remote-signing API takes the blinded envelope (#3000).
 		return web3signer.SignRequest{}, phase0.Root{}, ErrEnvelopeSigningUnsupported
 
