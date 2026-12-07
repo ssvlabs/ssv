@@ -687,25 +687,18 @@ func TestProposerRunnerGloasPostConsensusNonBuilderDoesNotPublish(t *testing.T) 
 // The envelope root is optional per packet and reconstructs independently: when the block reaches quorum
 // first (a peer signed the block alone), the duty finishes but keeps accepting post-consensus packets until
 // the envelope reconstructs, so the reveal is not lost (SIP #94 §4). The builder operator's reveal watch
-// stays quiet: the window is still open while the envelope is a share short, and the reveal settles the
-// watch before the window closes.
+// stays quiet: the window is still open while the envelope is a share short, and the reveal stops the watch
+// before the window closes.
 func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	t.Parallel()
 
 	const slot = phase0.Slot(8)
 	ctx := context.Background()
-	core, logs := observer.New(zapcore.WarnLevel)
-	logger := zap.New(core)
-	unrevealed := func() bool { return logs.FilterMessageSnippet("self-built payload not revealed").Len() > 0 }
-
-	// The reveal window closes when slot 9 starts, two seconds from now, so the test outlasts it.
-	windowEnd := time.Now().Add(2 * time.Second)
-	cfg := networkconfig.TestNetworkWithGloas(0)
-	cfg.GenesisTime = windowEnd.Add(-time.Duration(slot+1) * cfg.SlotDuration)
-
+	logger, unrevealed := revealMissLogger()
+	windowEnd := time.Now().Add(2 * time.Second) // so the test outlasts the window
 	proposal, produced := gloasSelfBuildProposal(t, slot)
 	beacon := newProposerTestBeacon(nil)
-	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, cfg)
+	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasRevealWindowConfig(slot, windowEnd))
 	setupRunnerForPostConsensus(t, runner, keySet, gloasProposerDuty(slot), gloasConsensusData(t, proposal), 1)
 	runner.gloasDuty.producedEnvelope = produced
 
@@ -723,7 +716,7 @@ func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	require.True(t, awaiting)
 	require.Equal(t, slot, awaitingSlot)
 	require.NotNil(t, runner.gloasDuty.producedEnvelope, "the reveal data is kept while its quorum is pending")
-	require.NotNil(t, runner.gloasDuty.envelopeSettled, "the builder operator watches for the reveal")
+	require.NotNil(t, runner.gloasDuty.revealWatch, "the builder operator watches for the reveal")
 	require.Never(t, unrevealed, 50*time.Millisecond, 5*time.Millisecond, "the window is still open")
 
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 4, proposal, true)))
@@ -733,9 +726,58 @@ func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	require.Equal(t, produced.Envelope, beacon.submittedEnvelopes[0].SignedExecutionPayloadEnvelope.Message)
 	requireNotAwaitingPostConsensus(t, runner)
 	require.Nil(t, runner.gloasDuty.producedEnvelope)
-	require.True(t, runner.gloasDuty.envelopeHandled, "the reveal settled, which stops the watch")
 	require.Never(t, unrevealed, time.Until(windowEnd)+200*time.Millisecond, 10*time.Millisecond,
-		"the reveal settled the watch before the window closed")
+		"the reveal stopped the watch before the window closed")
+}
+
+// An envelope signature that reaches quorum but fails to reconstruct for good loses the reveal, so the builder
+// operator's reveal watch counts the miss when the window closes.
+func TestProposerRunnerGloasPostConsensusLostRevealIsMissed(t *testing.T) {
+	t.Parallel()
+
+	const slot = phase0.Slot(8)
+	ctx := context.Background()
+	logger, unrevealed := revealMissLogger()
+	windowEnd := time.Now().Add(2 * time.Second) // so the test outlasts the window
+	proposal, produced := gloasSelfBuildProposal(t, slot)
+	beacon := newProposerTestBeacon(nil)
+	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasRevealWindowConfig(slot, windowEnd))
+	setupRunnerForPostConsensus(t, runner, keySet, gloasProposerDuty(slot), gloasConsensusData(t, proposal), 1)
+	runner.gloasDuty.producedEnvelope = produced
+
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 1, proposal, true)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 2, proposal, true)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 3, proposal, false))) // block alone
+	require.Len(t, beacon.submittedGloasBlocks, 1)
+
+	// The envelope shares still verify one by one but no longer combine to the validator's key, so its
+	// reconstruct fails with no bad share to drop.
+	share := runner.GetShare()
+	runner.Share[share.ValidatorIndex] = withUnrelatedValidatorKey(share)
+	err := runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 4, proposal, true))
+	require.ErrorContains(t, err, "invalid signatures")
+	require.False(t, isRecoverableReconstructError(err))
+
+	require.Empty(t, beacon.submittedEnvelopes)
+	require.True(t, runner.gloasDuty.envelopeHandled, "the reveal is over")
+	require.Nil(t, runner.gloasDuty.producedEnvelope)
+	require.False(t, unrevealed(), "the window is still open")
+	require.Eventually(t, unrevealed, time.Until(windowEnd)+time.Second, 10*time.Millisecond,
+		"the watch counts the lost reveal when the window closes")
+}
+
+// gloasRevealWindowConfig schedules Gloas from genesis and sets the clock so that slot's reveal window, which
+// closes as the next slot starts, closes at windowEnd, less than a slot from now.
+func gloasRevealWindowConfig(slot phase0.Slot, windowEnd time.Time) *networkconfig.Network {
+	cfg := networkconfig.TestNetworkWithGloas(0)
+	cfg.GenesisTime = windowEnd.Add(-time.Duration(slot+1) * cfg.SlotDuration)
+	return cfg
+}
+
+// revealMissLogger is a logger whose reveal-miss warnings unrevealed reports.
+func revealMissLogger() (logger *zap.Logger, unrevealed func() bool) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	return zap.New(core), func() bool { return logs.FilterMessageSnippet("self-built payload not revealed").Len() > 0 }
 }
 
 // A bad block share next to a good envelope share makes the block's reconstruction fail in a packet where the
@@ -977,43 +1019,46 @@ func TestProposerRunnerProcessConsensusGloasSignsBlockAndEnvelope(t *testing.T) 
 	require.NotEqual(t, blockRoot, envelopeRoot)
 }
 
-// The builder operator warns if the reveal window closes with the reveal unsettled, and stays quiet once it
-// settles.
+// The builder operator's reveal watch warns when the reveal window closes, unless the envelope signature
+// reconstructed and stopped it first, or the node is shutting down.
 func TestProposerRunnerWatchEnvelopeReveal(t *testing.T) {
 	t.Parallel()
 
 	const slot = phase0.Slot(8)
-	unrevealed := func(logs *observer.ObservedLogs) func() bool {
-		return func() bool { return logs.FilterMessageSnippet("self-built payload not revealed").Len() > 0 }
+	watch := func(t *testing.T, ctx context.Context) (*ProposerRunner, func() bool) {
+		t.Helper()
+		runner, _, _ := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
+		logger, unrevealed := revealMissLogger()
+		runner.watchEnvelopeReveal(ctx, logger, slot, time.Now().Add(10*time.Millisecond))
+		return runner, unrevealed
 	}
 
-	t.Run("unsettled", func(t *testing.T) {
+	t.Run("window closes", func(t *testing.T) {
 		t.Parallel()
-
-		runner, _, _ := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
-		core, logs := observer.New(zapcore.WarnLevel)
-		runner.watchEnvelopeReveal(t.Context(), zap.New(core), slot, time.Now().Add(10*time.Millisecond))
-
-		require.Eventually(t, unrevealed(logs), time.Second, 5*time.Millisecond)
+		_, unrevealed := watch(t, t.Context())
+		require.Eventually(t, unrevealed, time.Second, 5*time.Millisecond)
 	})
 
-	t.Run("settled", func(t *testing.T) {
+	t.Run("stopped", func(t *testing.T) {
 		t.Parallel()
+		runner, unrevealed := watch(t, t.Context())
+		runner.stopRevealWatch()
+		require.Never(t, unrevealed, 100*time.Millisecond, 5*time.Millisecond)
+	})
 
-		runner, _, _ := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
-		core, logs := observer.New(zapcore.WarnLevel)
-		runner.watchEnvelopeReveal(t.Context(), zap.New(core), slot, time.Now().Add(10*time.Millisecond))
-		runner.settleEnvelope()
-
-		require.Never(t, unrevealed(logs), 100*time.Millisecond, 5*time.Millisecond)
-		require.True(t, runner.gloasDuty.envelopeHandled)
+	t.Run("shutting down", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		_, unrevealed := watch(t, ctx)
+		cancel()
+		require.Never(t, unrevealed, 100*time.Millisecond, 5*time.Millisecond)
 	})
 }
 
 // An operator whose signer can't sign the §6 envelope still broadcasts its block partial: the envelope entry is
-// optional, so its failure must not cost the block's (SIP #94 §4/§6). The remote signer's refusal is expected
-// and only logged, at debug. Any other failure is logged at warn and, once the block partial is out, returned
-// with ssv-spec's ProposerEnvelopeSignFailedErrorCode.
+// optional, so its failure must not cost the block's (SIP #94 §4/§6). Once the block partial is out, the failure
+// is returned with ssv-spec's ProposerEnvelopeSignFailedErrorCode. The remote signer's refusal is expected, so it
+// is logged at debug, any other failure at warn.
 func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPartial(t *testing.T) {
 	t.Parallel()
 
@@ -1021,10 +1066,9 @@ func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPart
 		name  string
 		err   error
 		level zapcore.Level
-		code  int // the spec error code returned, or 0 for none
 	}{
 		{name: "remote signer refusal", err: ekm.ErrEnvelopeSigningUnsupported, level: zapcore.DebugLevel},
-		{name: "other failure", err: errors.New("signing failed"), level: zapcore.WarnLevel, code: spectypes.ProposerEnvelopeSignFailedErrorCode},
+		{name: "other failure", err: errors.New("signing failed"), level: zapcore.WarnLevel},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1039,12 +1083,8 @@ func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPart
 			core, logs := observer.New(zapcore.DebugLevel)
 			proposal, _ := gloasSelfBuildProposal(t, slot)
 			err := decideProposerDutyLogging(t, zap.New(core), runner, keySet, slot, gloasConsensusData(t, proposal))
-			if tt.code == 0 {
-				require.NoError(t, err)
-			} else {
-				requireSpecCode(t, err, tt.code)
-				require.ErrorIs(t, err, tt.err)
-			}
+			requireSpecCode(t, err, spectypes.ProposerEnvelopeSignFailedErrorCode)
+			require.ErrorIs(t, err, tt.err)
 
 			var packets []*spectypes.PartialSignatureMessages
 			for _, msg := range network.BroadcastedMsgs {

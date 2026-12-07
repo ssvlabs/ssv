@@ -101,8 +101,9 @@ type gloasDutyState struct {
 	// envelopeHandled is set once the reveal is settled: its signature reconstructed, or failed in a way no
 	// later share can fix. The reveal runs at most once.
 	envelopeHandled bool
-	// envelopeSettled tells watchEnvelopeReveal that envelopeHandled is set; nil unless it's watching.
-	envelopeSettled chan struct{}
+	// revealWatch counts a reveal miss when the slot ends unless the envelope signature reconstructs first
+	// (watchEnvelopeReveal). Only the builder operator starts it, as it submits the block.
+	revealWatch *time.Timer
 }
 
 var _ PostConsensusAwaiter = (*ProposerRunner)(nil)
@@ -510,18 +511,18 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 		if err != nil {
 			// The envelope entry is optional, so a signing failure mustn't cost the block entry: send the block
 			// alone, leave the envelope to the other operators, and return the failure once the block is sent, as
-			// ssv-spec does. A remote signer always refuses the envelope, so that expected refusal is only logged,
-			// at debug.
+			// ssv-spec does. A remote signer refuses the envelope on every self-built proposal, so its refusal
+			// is logged at debug rather than warn.
 			if errors.Is(err, ekm.ErrEnvelopeSigningUnsupported) {
 				logger.Debug("remote signer can't sign the blinded envelope, sending the block partial alone",
 					fields.Slot(cd.Duty.Slot))
 			} else {
 				logger.Warn("could not sign the blinded envelope, sending the block partial alone",
 					fields.Slot(cd.Duty.Slot), zap.Error(err))
-				envelopeSignErr = withCode(spectypes.ProposerEnvelopeSignFailedErrorCode,
-					fmt.Errorf("could not sign the blinded envelope: %w", err))
 			}
 			span.AddEvent("blinded envelope not signed")
+			envelopeSignErr = withCode(spectypes.ProposerEnvelopeSignFailedErrorCode,
+				fmt.Errorf("could not sign the blinded envelope: %w", err))
 		} else {
 			entries = append(entries, envelopeMsg)
 		}
@@ -801,18 +802,21 @@ func (r *ProposerRunner) submitGloasBlock(ctx context.Context, logger *zap.Logge
 // the reveal — but only on the builder operator, the one whose own produceBlockV4 response holds the
 // decided block, so that its produced envelope is the one the decided value commits to. Every other
 // operator reconstructs and publishes nothing (SIP #94 §6). The duty's outcome is the block's, already
-// recorded; a failure here is logged and counted (recordEnvelopePublish) but does not re-conclude the duty.
+// recorded; a failure here is logged and counted (recordEnvelopePublish, or watchEnvelopeReveal for a lost
+// reconstruct) but does not re-conclude the duty.
 func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger, cd *spectypes.ProposerConsensusData, proposalData *gloas.GloasProposalData, signingRoot [32]byte) error {
 	sig, err := r.reconstructPostConsensusSig(signingRoot)
 	if err != nil {
 		if !isRecoverableReconstructError(err) {
-			// No bad share to drop, so no later share can fix it: the reveal is lost.
-			r.settleEnvelope()
+			// No bad share to drop, so no later share can fix it: the reveal is lost, and the reveal watch
+			// counts the miss when the slot ends.
+			r.gloasDuty.envelopeHandled = true
 			r.releaseProducedEnvelope()
 		}
 		return err
 	}
-	r.settleEnvelope()
+	r.gloasDuty.envelopeHandled = true
+	r.stopRevealWatch()
 
 	switch r.matchProducedEnvelope(logger, proposalData) {
 	case envelopeMatchBuilder:
@@ -848,39 +852,26 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 	return nil
 }
 
-// settleEnvelope marks the reveal settled (envelopeHandled) and tells watchEnvelopeReveal.
-func (r *ProposerRunner) settleEnvelope() {
-	r.gloasDuty.envelopeHandled = true
-	if r.gloasDuty.envelopeSettled != nil {
-		select {
-		case r.gloasDuty.envelopeSettled <- struct{}{}:
-		default:
+// watchEnvelopeReveal warns and counts a reveal miss if the envelope signature hasn't reconstructed by
+// deadline, the end of the reveal window (see awaitingEnvelope): the self-built block then lands without its
+// payload. The signature may have reached no quorum (as when more than f operators sign remotely or are
+// offline), failed to reconstruct for good, or still been waiting on the block submit. Only the builder
+// operator, the one that would publish the reveal, starts it, just before submitting the block.
+func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Logger, slot phase0.Slot, deadline time.Time) {
+	r.gloasDuty.revealWatch = time.AfterFunc(time.Until(deadline), func() {
+		if ctx.Err() != nil {
+			return // shutting down
 		}
-	}
+		recordEnvelopeRevealMiss(ctx)
+		logger.Warn("self-built payload not revealed before the slot ended", fields.Slot(slot))
+	})
 }
 
-// watchEnvelopeReveal warns and counts a reveal miss if the reveal hasn't settled by deadline, the end of
-// the reveal window (see awaitingEnvelope), so the self-built block lands without its payload: the envelope
-// signature reached no quorum, as when more than f operators sign remotely or are offline, or the block
-// submit the reveal waits for hadn't returned. It starts on the builder operator, the one that would publish
-// the reveal, just before the block is submitted.
-func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Logger, slot phase0.Slot, deadline time.Time) {
-	settled := make(chan struct{}, 1)
-	r.gloasDuty.envelopeSettled = settled
-
-	go func() {
-		select {
-		case <-settled:
-		case <-ctx.Done():
-		case <-time.After(time.Until(deadline)):
-			select {
-			case <-settled:
-			default:
-				recordEnvelopeRevealMiss(ctx)
-				logger.Warn("self-built payload not revealed before the slot ended", fields.Slot(slot))
-			}
-		}
-	}()
+// stopRevealWatch stops the reveal watch, if running: the envelope signature has reconstructed.
+func (r *ProposerRunner) stopRevealWatch() {
+	if r.gloasDuty.revealWatch != nil {
+		r.gloasDuty.revealWatch.Stop()
+	}
 }
 
 // envelopeMatch is the outcome of matching this operator's produced envelope to the decided value.

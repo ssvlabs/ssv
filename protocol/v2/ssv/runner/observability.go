@@ -147,7 +147,7 @@ var (
 		meter.Int64Counter(
 			observability.InstrumentName(observabilityNamespace, "envelope.reveal_misses"),
 			metric.WithUnit("{envelope}"),
-			metric.WithDescription("self-built Gloas payloads the builder operator didn't reveal before the slot ended")))
+			metric.WithDescription("self-built Gloas payloads whose reveal the builder operator didn't attempt before the slot ended")))
 
 	requestAuthReconstructionCounter = metrics.New(
 		meter.Int64Counter(
@@ -228,8 +228,8 @@ func recordEnvelopePublish(ctx context.Context, success bool) {
 	envelopePublishCounter.Add(ctx, 1, metric.WithAttributes(observability.SubmitOutcomeAttribute(success)))
 }
 
-// recordEnvelopeRevealMiss counts a self-built payload the builder operator didn't reveal before the slot
-// ended (watchEnvelopeReveal).
+// recordEnvelopeRevealMiss counts a self-built payload whose reveal the builder operator didn't attempt before
+// the slot ended (watchEnvelopeReveal). Attempts count under recordEnvelopePublish.
 func recordEnvelopeRevealMiss(ctx context.Context) {
 	envelopeRevealMissCounter.Add(ctx, 1)
 }
