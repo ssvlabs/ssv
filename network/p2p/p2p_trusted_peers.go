@@ -33,7 +33,7 @@ func (n *p2pNetwork) parseTrustedPeers() error {
 		for addr := range strings.SplitSeq(addrs, ",") {
 			addrInfo, err := peer.AddrInfoFromString(addr)
 			if err != nil {
-				return fmt.Errorf("could not parse trusted peer: %w", err)
+				return fmt.Errorf("could not parse trusted peer %q: %w", addr, err)
 			}
 			trusted := n.trustedPeers[addrInfo.ID]
 			trusted.ID = addrInfo.ID
@@ -77,7 +77,8 @@ func (n *p2pNetwork) keepTrustedPeersConnected(startDelay, interval time.Duratio
 
 // dialTrustedPeers dials every trusted peer the node isn't connected to, and waits for the dials to finish. A failed
 // dial is logged as a warning; libp2p then backs off re-dialing the address, for up to 5 minutes, and a dial skipped
-// for the backoff is logged at debug level.
+// for the backoff is logged at debug level. A peer that connects but fails the handshake is dropped, with a warning,
+// by the connection handler.
 func (n *p2pNetwork) dialTrustedPeers() {
 	h := n.Host()
 	var wg sync.WaitGroup

@@ -1,10 +1,12 @@
 package p2pv1
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	p2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
@@ -21,7 +23,7 @@ import (
 var badGossipScore = params.PeerScoreThresholds().GraylistThreshold
 
 // TestParseTrustedPeers checks that the addresses of a peer listed in several TrustedPeers entries end up together
-// under its ID, and that an entry that isn't a peer's multiaddr is an error.
+// under its ID, and that an entry that isn't a peer's multiaddr is an error naming it.
 func TestParseTrustedPeers(t *testing.T) {
 	const (
 		idA = "16Uiu2HAkvaBh2xjstjs1koEx3jWUkVM9AMqSTE8Jn2ZTDyy5Zo3d"
@@ -43,7 +45,22 @@ func TestParseTrustedPeers(t *testing.T) {
 	require.Equal(t, []ma.Multiaddr{ma.StringCast(strings.TrimSuffix(b1, "/p2p/"+idB))}, addrs(idB))
 
 	n = &p2pNetwork{cfg: &Config{TrustedPeers: []string{"/ip4/10.0.0.1/tcp/13001"}}}
-	require.ErrorContains(t, n.parseTrustedPeers(), "could not parse trusted peer")
+	require.ErrorContains(t, n.parseTrustedPeers(), `could not parse trusted peer "/ip4/10.0.0.1/tcp/13001"`)
+}
+
+// TestTrustedPeers_DialedOnStart checks that a started node dials its trusted peer when dialStartDelay passes, rather
+// than before it or a re-dial interval after it.
+func TestTrustedPeers_DialedOnStart(t *testing.T) {
+	keys, err := p2ptesting.CreateKeys(2)
+	require.NoError(t, err)
+	trusted := newTrustedPeersTestNode(t, keys, 0)
+	require.NoError(t, trusted.Start())
+	node := newTrustedPeersTestNode(t, keys, 1, trusted)
+	connected := func() bool { return node.idx.State(trusted.Host().ID()) == peers.StateConnected }
+
+	require.NoError(t, node.Start())
+	require.Never(t, connected, dialStartDelay/2, 100*time.Millisecond, "the trusted peer was dialed before dialStartDelay")
+	require.Eventually(t, connected, trustedPeersRedialInterval, 100*time.Millisecond, "the trusted peer wasn't dialed on start")
 }
 
 // TestTrustedPeers_Redialed checks that a node dials its trusted peer, and dials it again once it disconnects, even
@@ -67,9 +84,12 @@ func TestTrustedPeers_Redialed(t *testing.T) {
 	node.idx.SetScores(map[peer.ID]float64{trustedID: badGossipScore})
 	require.NoError(t, node.Host().Network().ClosePeer(trustedID))
 
+	// A re-dial tries every address identify reported for the peer, and libp2p keeps each connection that succeeds:
+	// require a fresh connection, not a single one.
 	require.Eventually(t, func() bool {
 		conns := node.Host().Network().ConnsToPeer(trustedID)
-		return len(conns) == 1 && conns[0].ID() != firstConn && node.idx.State(trustedID) == peers.StateConnected
+		fresh := len(conns) > 0 && !slices.ContainsFunc(conns, func(c p2pnet.Conn) bool { return c.ID() == firstConn })
+		return fresh && node.idx.State(trustedID) == peers.StateConnected
 	}, 10*time.Second, 50*time.Millisecond, "the trusted peer wasn't dialed again")
 }
 
@@ -108,6 +128,22 @@ func TestDialTrustedPeers_LogLevels(t *testing.T) {
 		require.Equal(t, "could not connect to trusted peer", entries[0].Message)
 		require.Equal(t, level, entries[0].Level)
 	}
+}
+
+// TestDialTrustedPeers_SkipsSelf checks that a node listed in its own TrustedPeers, as when one list is shared across
+// an operator's nodes, doesn't dial itself.
+func TestDialTrustedPeers_SkipsSelf(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	h := newTestHost(t)
+	n := &p2pNetwork{
+		ctx:          t.Context(),
+		logger:       zap.New(core),
+		trustedPeers: map[peer.ID]peer.AddrInfo{h.ID(): {ID: h.ID(), Addrs: h.Addrs()}},
+	}
+	n.host.Store(&h)
+
+	n.dialTrustedPeers()
+	require.Empty(t, logs.All(), "the node dialed itself")
 }
 
 // newTrustedPeersTestNode creates and sets up node i of a local net, trusting the given nodes. Its cleanup closes it.

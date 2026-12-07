@@ -43,7 +43,8 @@ type connHandler struct {
 }
 
 // NewConnHandler creates a new connection handler. It keeps a peer isTrustedPeer reports even past the peers limit,
-// or sharing no subnet with the node.
+// or sharing no subnet with the node; dropping one anyway (a failed handshake, say) is a warning, as the node keeps
+// re-dialing it.
 func NewConnHandler(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -202,7 +203,7 @@ func (ch *connHandler) Handle() *libp2pnetwork.NotifyBundle {
 
 				logger := connLogger(conn)
 				err := acceptConnection(logger, net, conn)
-				if err == nil && !ch.isTrustedPeer(conn.RemotePeer()) {
+				if err == nil && !ch.isTrustedPeer(pid) {
 					if ch.connIdx.AtLimit(conn.Stat().Direction) {
 						err = errors.New("reached total connected peers limit")
 					}
@@ -212,7 +213,11 @@ func (ch *connHandler) Handle() *libp2pnetwork.NotifyBundle {
 				}
 				if err != nil {
 					disconnect(logger, net, conn)
-					logger.Debug("not gonna connect this peer", zap.Error(err))
+					level := zap.DebugLevel
+					if ch.isTrustedPeer(pid) {
+						level = zap.WarnLevel
+					}
+					logger.Log(level, "not gonna connect this peer", zap.Error(err))
 					return
 				}
 

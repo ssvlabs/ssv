@@ -284,7 +284,8 @@ func (n *p2pNetwork) getConnector() chan peer.AddrInfo {
 	return connector
 }
 
-// Start starts the discovery service, garbage collector (peer index), and reporting.
+// Start starts the node's discovery, trusted-peer re-dialing, peer trimming and reporting, then subscribes to its
+// persistent subnets.
 func (n *p2pNetwork) Start() (err error) {
 	if atomic.SwapInt32(&n.state, stateReady) == stateReady {
 		return fmt.Errorf("network already started")
