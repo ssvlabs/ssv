@@ -739,9 +739,9 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 	// runners, and one role must not cost the other its partials here either: the decided value is processed
 	// once, so nothing signs it again. On Gloas the remote signer refuses every aggregate-and-proof (Web3Signer
 	// has no Gloas type for it) yet still signs contributions.
-	// A timeout, or the duty's context ending, stops signing instead (stopSigning): the signer isn't answering, so
-	// each remaining entry would only wait out its own timeout, holding up this slot's queue meanwhile. The
-	// entries signed before it are still broadcast.
+	// A timeout stops signing instead (stopSigning): the signer isn't answering, so each remaining entry would only
+	// wait out its own timeout, holding up this slot's queue meanwhile. So does the duty's context ending, after which
+	// every remaining request fails anyway. The entries signed before the stop are still broadcast.
 	var signErrs error
 	defer func() {
 		err = errors.Join(signErrs, err)
@@ -771,6 +771,8 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		// Sign the aggregate and proof
 		hashRoot, err := ssvtypes.GetAggregateAndProofHashRoot(aggProof)
 		if err != nil {
+			// Not per-entry, unlike a signing failure: only the decided value's version can fail this, and
+			// GetAggregateAndProofs has accepted it already.
 			return fmt.Errorf("failed to get aggregate and proof hash root: %w", err)
 		}
 
