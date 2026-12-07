@@ -195,42 +195,68 @@ func TestAggregatorCommitteeRunnerProcessConsensus_NotesFailureAfterDecision(t *
 	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
 }
 
-// A signing failure skips only its own entry, whichever role it hits: when every aggregate fails to sign, as with
-// the remote signer on Gloas, the contributions are still broadcast, and the other way around. The failure is still
-// returned and noted for the watcher.
+// A signing failure skips only the failing entries: the rest are still broadcast, whether a whole role fails, as
+// every aggregate does with the remote signer on Gloas, or one of its validators. The failure is still returned and
+// noted for the watcher.
 func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherPartials(t *testing.T) {
 	const version = spec.DataVersionElectra
 
-	// Validator 1 is the aggregator and validator 2 the contributor.
+	// Validator 1 fails to sign under failDomain: alone in its role in the first two cases, one of two in the others.
 	tests := []struct {
-		name       string
-		failDomain phase0.DomainType
-		wantErr    string
-		wantSigned phase0.ValidatorIndex
+		name         string
+		aggregators  []int
+		contributors []int
+		failDomain   phase0.DomainType
+		wantErr      string
+		wantSigned   []phase0.ValidatorIndex
 	}{
 		{
-			name:       "aggregate fails",
-			failDomain: spectypes.DomainAggregateAndProof,
-			wantErr:    "failed to sign aggregate and proof for validator 1",
-			wantSigned: 2,
+			name:         "aggregator fails",
+			aggregators:  []int{1},
+			contributors: []int{2},
+			failDomain:   spectypes.DomainAggregateAndProof,
+			wantErr:      "failed to sign aggregate and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{2},
 		},
 		{
-			name:       "contribution fails",
-			failDomain: spectypes.DomainContributionAndProof,
-			wantErr:    "failed to sign contribution and proof for validator 2",
-			wantSigned: 1,
+			name:         "contributor fails",
+			aggregators:  []int{2},
+			contributors: []int{1},
+			failDomain:   spectypes.DomainContributionAndProof,
+			wantErr:      "failed to sign contribution and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{2},
+		},
+		{
+			name:         "one of two aggregators fails",
+			aggregators:  []int{1, 2},
+			contributors: []int{3},
+			failDomain:   spectypes.DomainAggregateAndProof,
+			wantErr:      "failed to sign aggregate and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{2, 3},
+		},
+		{
+			name:         "one of two contributors fails",
+			aggregators:  []int{3},
+			contributors: []int{1, 2},
+			failDomain:   spectypes.DomainContributionAndProof,
+			wantErr:      "failed to sign contribution and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{2, 3},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
-			env.runner.signer = failingDomainSigner{BeaconSigner: env.runner.signer, domain: tt.failDomain}
-			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{2}, version)
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2, 3}, protocoltesting.NewTestingBeaconNodeWrapped())
+			env.runner.signer = failingDomainSigner{
+				BeaconSigner: env.runner.signer,
+				domain:       tt.failDomain,
+				pubKey:       phase0.BLSPubKey(env.runner.Share[1].SharePubKey),
+			}
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators(tt.aggregators, tt.contributors, version)
 
 			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
 			require.ErrorContains(t, err, tt.wantErr)
 			requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
-			require.Equal(t, []phase0.ValidatorIndex{tt.wantSigned}, env.postConsensusValidators(t), "only the other role's partials are signed")
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
 		})
 	}
 }

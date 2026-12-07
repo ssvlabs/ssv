@@ -333,11 +333,13 @@ func requireNotedFailure(t *testing.T, b *BaseRunner, concluded chan dutyConclus
 	}
 }
 
-// failingDomainSigner fails every signature under domain and passes the others to the embedded signer, so a test
-// can fail one step of a duty, such as its post-consensus signature, and leave the rest intact.
+// failingDomainSigner fails every signature under domain (only pubKey's, if set) and passes the others to the
+// embedded signer, so a test can fail one step of a duty, such as its post-consensus signature, and leave the rest
+// intact.
 type failingDomainSigner struct {
 	ekm.BeaconSigner
 	domain phase0.DomainType
+	pubKey phase0.BLSPubKey
 }
 
 func (s failingDomainSigner) SignBeaconObject(
@@ -348,7 +350,7 @@ func (s failingDomainSigner) SignBeaconObject(
 	slot phase0.Slot,
 	signatureDomain phase0.DomainType,
 ) (spectypes.Signature, phase0.Root, error) {
-	if signatureDomain == s.domain {
+	if signatureDomain == s.domain && (s.pubKey == phase0.BLSPubKey{} || pubKey == s.pubKey) {
 		return nil, phase0.Root{}, errors.New("signing failed")
 	}
 	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
