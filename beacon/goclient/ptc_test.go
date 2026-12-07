@@ -30,7 +30,7 @@ const (
 var _ beacon.PTCCalls = (*GoClient)(nil)
 
 // The duties come with the dependent_root they were derived from; only the look-ahead reconciliation reads
-// it, so a response without one still yields the duties.
+// it, so a response without one still yields the duties. A response without duties fails.
 func TestPayloadAttestationDuties(t *testing.T) {
 	duty := &gloas.PTCDuty{PubKey: phase0.BLSPubKey{0x11, 0x22}, ValidatorIndex: 7, Slot: 3*32 + 9} // in epoch 3
 	dutyJSON, err := json.Marshal(duty)
@@ -41,6 +41,7 @@ func TestPayloadAttestationDuties(t *testing.T) {
 		name     string
 		response string
 		wantRoot phase0.Root
+		wantErr  string
 	}{
 		{
 			name:     "dependent root",
@@ -51,11 +52,20 @@ func TestPayloadAttestationDuties(t *testing.T) {
 			name:     "no dependent root",
 			response: fmt.Sprintf(`{"execution_optimistic":false,"data":[%s]}`, dutyJSON),
 		},
+		{
+			name:     "null duties",
+			response: fmt.Sprintf(`{"dependent_root":"%#x","execution_optimistic":false,"data":null}`, dependentRoot),
+			wantErr:  "PTC duties",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := newFakeNode(t, "/eth/v1/validator/duties/ptc/3", mocks.NewResponse(json.RawMessage(tc.response)))
 
 			duties, err := newFakeNodeClient(t, node).PayloadAttestationDuties(t.Context(), 3, []phase0.ValidatorIndex{7, 8})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, &gloas.PTCDuties{DependentRoot: tc.wantRoot, Duties: []*gloas.PTCDuty{duty}}, duties)
 
