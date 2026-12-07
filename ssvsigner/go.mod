@@ -119,4 +119,4 @@ require (
 )
 
 // Renovate is disabled for both module paths in ../.github/renovate.json; re-enable them there if this replace is removed.
-replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a
+replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261207092314-2697c161ed56

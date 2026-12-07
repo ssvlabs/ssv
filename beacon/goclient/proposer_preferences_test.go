@@ -75,7 +75,8 @@ func TestSubmitProposerPreferencesFailures(t *testing.T) {
 	require.NotContains(t, err.Error(), "beacon node lacks")
 }
 
-// The dependent root comes from the v2 proposer-duties response; a response without a valid one fails.
+// The dependent root comes from the v2 proposer-duties response; a response without a valid one, or with a null
+// duty (which go-eth2-client decodes), fails.
 func TestProposerDutiesDependentRoot(t *testing.T) {
 	root := phase0.Root{0xde, 0xad, 0xbe, 0xef}
 	for _, tc := range []struct {
@@ -86,6 +87,7 @@ func TestProposerDutiesDependentRoot(t *testing.T) {
 		{name: "dependent root", response: `{"dependent_root":"` + root.String() + `","execution_optimistic":false,"data":[]}`},
 		{name: "malformed dependent root", response: `{"dependent_root":"0x00","execution_optimistic":false,"data":[]}`, wantErr: "dependent root"},
 		{name: "no dependent root", response: `{"execution_optimistic":false,"data":[]}`, wantErr: "carry no dependent root"},
+		{name: "null duty", response: `{"dependent_root":"` + root.String() + `","execution_optimistic":false,"data":[null]}`, wantErr: "nil proposer duty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
