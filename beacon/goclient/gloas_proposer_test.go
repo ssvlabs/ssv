@@ -184,18 +184,17 @@ func TestGetGloasBeaconBlock_BuilderBid(t *testing.T) {
 }
 
 // GetGloasBeaconBlock moves on from a beacon node that is down, from one that predates the beacon-APIs#630
-// POST, and from one whose block go-eth2-client refuses (here a builder bid below its entry's min_bid); the
-// next beacon node serves the block. Each request is recorded against the beacon node it went to.
+// POST, and from one whose block go-eth2-client refuses (here a block for another slot); the next beacon node
+// serves the block. Each request is recorded against the beacon node it went to.
 func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
 	const builderURL = "https://builder.example.com"
-	belowMinBid := testGloasBlock()
-	bid := belowMinBid.Body.SignedExecutionPayloadBid.Message
-	bid.BuilderIndex, bid.Value = 5, 9
+	otherSlot := testGloasBlock()
+	otherSlot.Slot = 8
 
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close() // refuses connections: the first beacon node is down
 	predating := newFakeNode(t, produceRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)))
-	refused := newFakeNode(t, produceRoute, produceResponse(t, belowMinBid, false, mocks.WithHeader("Eth-Builder-Url", builderURL)))
+	refused := newFakeNode(t, produceRoute, produceResponse(t, otherSlot, false))
 	serving := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
 
 	client, err := New(t.Context(), zap.NewNop(), Options{
@@ -223,6 +222,58 @@ func TestGetGloasBeaconBlock_NextClient(t *testing.T) {
 		{server: refusedAddr, method: http.MethodPost, failed: true}:                                        1, // a block refused after a 200
 		{server: servingAddr, method: http.MethodPost}:                                                      1,
 	}, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
+}
+
+// go-eth2-client's bid checks are skipped, so a builder's bid comes back although they would refuse it: below
+// its entry's min_bid, or with a reported value that counts an execution payment above the entry's cap, as
+// Lighthouse and Lodestar report it.
+func TestGetGloasBeaconBlock_BidChecksSkipped(t *testing.T) {
+	const builderURL = "https://builder.example.com"
+	for _, tc := range []struct {
+		name     string
+		value    phase0.Gwei
+		payment  phase0.Gwei
+		reported string // Eth-Execution-Payload-Value, in wei
+	}{
+		{name: "below min_bid", value: 9, reported: "9000000000"},
+		{name: "uncapped payment in the reported value", value: 10, payment: 5, reported: "15000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := testGloasBlock()
+			bid := block.Body.SignedExecutionPayloadBid.Message
+			bid.BuilderIndex, bid.Value, bid.ExecutionPayment = 5, tc.value, tc.payment
+			node := newFakeNode(t, produceRoute, produceResponse(t, block, false,
+				mocks.WithHeader("Eth-Builder-Url", builderURL), mocks.WithHeader("Eth-Execution-Payload-Value", tc.reported)))
+
+			got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig(builderURL, 10))
+			require.NoError(t, err)
+			require.Equal(t, gloas.BuilderIndex(5), got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+			require.Equal(t, builderURL, got.BuilderURL)
+		})
+	}
+}
+
+// beacon-APIs requires a produce response to carry Eth-Consensus-Version and, as SSZ,
+// Eth-Execution-Payload-Included; go-eth2-client refuses one without either.
+func TestGetGloasBeaconBlock_RequiredHeaders(t *testing.T) {
+	ssz, err := testGloasBlock().MarshalSSZ()
+	require.NoError(t, err)
+	contentType := mocks.WithHeader("Content-Type", contentTypeSSZ)
+	for _, tc := range []struct {
+		name    string
+		header  mocks.ResponseOption
+		missing string
+	}{
+		{name: "no consensus version", header: mocks.WithHeader("Eth-Execution-Payload-Included", "false"), missing: consensusVersionHeader},
+		{name: "no payload flag", header: mocks.WithHeader(consensusVersionHeader, consensusVersionGloas), missing: "Eth-Execution-Payload-Included"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newFakeNode(t, produceRoute, mocks.NewResponse(ssz, contentType, tc.header))
+
+			_, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+			require.ErrorContains(t, err, tc.missing)
+		})
+	}
 }
 
 const blocksRoute = "/eth/v2/beacon/blocks"
