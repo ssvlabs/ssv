@@ -859,10 +859,11 @@ func (r *ProposerRunner) settleEnvelope() {
 	}
 }
 
-// watchEnvelopeReveal warns and counts a reveal miss if the envelope hasn't settled by deadline, the end
-// of the reveal window (see awaitingEnvelope): its signature reached no quorum, so the self-built block
-// lands without its payload, as when more than f operators sign remotely. It runs on the builder
-// operator, the one that would publish the reveal, once the block is submitted.
+// watchEnvelopeReveal warns and counts a reveal miss if the reveal hasn't settled by deadline, the end of
+// the reveal window (see awaitingEnvelope), so the self-built block lands without its payload: the envelope
+// signature reached no quorum, as when more than f operators sign remotely or are offline, or the block
+// submit the reveal waits for hadn't returned. It starts on the builder operator, the one that would publish
+// the reveal, just before the block is submitted.
 func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Logger, slot phase0.Slot, deadline time.Time) {
 	settled := make(chan struct{}, 1)
 	r.gloasDuty.envelopeSettled = settled
@@ -876,8 +877,7 @@ func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Lo
 			case <-settled:
 			default:
 				recordEnvelopeRevealMiss(ctx)
-				logger.Warn("self-built payload not revealed: the envelope signature reached no quorum before the slot ended",
-					fields.Slot(slot))
+				logger.Warn("self-built payload not revealed before the slot ended", fields.Slot(slot))
 			}
 		}
 	}()
