@@ -996,7 +996,8 @@ func TestProposerRunnerWatchEnvelopeReveal(t *testing.T) {
 
 // An operator whose signer can't sign the §6 envelope still broadcasts its block partial: the envelope entry is
 // optional, so its failure must not cost the block's (SIP #94 §4/§6). The remote signer's refusal is expected
-// and logged at debug, any other failure at warn.
+// and only logged, at debug. Any other failure is logged at warn and, once the block partial is out, returned
+// with ssv-spec's ProposerEnvelopeSignFailedErrorCode.
 func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPartial(t *testing.T) {
 	t.Parallel()
 
@@ -1004,9 +1005,10 @@ func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPart
 		name  string
 		err   error
 		level zapcore.Level
+		code  int // the spec error code returned, or 0 for none
 	}{
 		{name: "remote signer refusal", err: ekm.ErrEnvelopeSigningUnsupported, level: zapcore.DebugLevel},
-		{name: "other failure", err: errors.New("signing failed"), level: zapcore.WarnLevel},
+		{name: "other failure", err: errors.New("signing failed"), level: zapcore.WarnLevel, code: spectypes.ProposerEnvelopeSignFailedErrorCode},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1020,7 +1022,13 @@ func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPart
 
 			core, logs := observer.New(zapcore.DebugLevel)
 			proposal, _ := gloasSelfBuildProposal(t, slot)
-			require.NoError(t, decideProposerDutyLogging(t, zap.New(core), runner, keySet, slot, gloasConsensusData(t, proposal)))
+			err := decideProposerDutyLogging(t, zap.New(core), runner, keySet, slot, gloasConsensusData(t, proposal))
+			if tt.code == 0 {
+				require.NoError(t, err)
+			} else {
+				requireSpecCode(t, err, tt.code)
+				require.ErrorIs(t, err, tt.err)
+			}
 
 			var packets []*spectypes.PartialSignatureMessages
 			for _, msg := range network.BroadcastedMsgs {

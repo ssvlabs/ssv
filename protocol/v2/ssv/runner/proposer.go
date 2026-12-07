@@ -489,6 +489,7 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 	}
 	entries := []*spectypes.PartialSignatureMessage{msg}
 
+	var envelopeSignErr error
 	if proposalData != nil && proposalData.SelfBuild() {
 		// The §6 blinded envelope derives from the decided value alone, so every operator signs its root
 		// under DomainBeaconBuilder as a second entry of the block's packet — the reveal needs no round of
@@ -508,14 +509,17 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 		)
 		if err != nil {
 			// The envelope entry is optional, so a signing failure mustn't cost the block entry: send the block
-			// alone and leave the envelope to the other operators. A remote signer always refuses it, so that
-			// expected refusal is logged at debug.
+			// alone, leave the envelope to the other operators, and return the failure once the block is sent, as
+			// ssv-spec does. A remote signer always refuses the envelope, so that expected refusal is only logged,
+			// at debug.
 			if errors.Is(err, ekm.ErrEnvelopeSigningUnsupported) {
 				logger.Debug("remote signer can't sign the blinded envelope, sending the block partial alone",
 					fields.Slot(cd.Duty.Slot))
 			} else {
 				logger.Warn("could not sign the blinded envelope, sending the block partial alone",
 					fields.Slot(cd.Duty.Slot), zap.Error(err))
+				envelopeSignErr = withCode(spectypes.ProposerEnvelopeSignFailedErrorCode,
+					fmt.Errorf("could not sign the blinded envelope: %w", err))
 			}
 			span.AddEvent("blinded envelope not signed")
 		} else {
@@ -538,7 +542,7 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 	logger.Debug(broadcastedPostConsensusMsgEvent)
 	span.AddEvent(broadcastedPostConsensusMsgEvent)
 
-	return nil
+	return envelopeSignErr
 }
 
 func (r *ProposerRunner) ProcessPostConsensus(ctx context.Context, logger *zap.Logger, signedMsg *spectypes.PartialSignatureMessages) (err error) {
