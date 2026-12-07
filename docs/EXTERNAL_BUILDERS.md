@@ -79,11 +79,12 @@ Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse
 26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
 404/405, and the node moves on to its next beacon node.
 
-The node requests the block through go-eth2-client, which also checks it against this config: a builder
-bid below its `MinBid`, or a reported value that doesn't match the signed bid, makes it refuse the block,
-and the node moves on to its next beacon node as well. Lighthouse and Lodestar report a bid's full
-execution payment, so the latter happens there when a builder pays more than its entry's
-`MaxExecutionPayment`, which a builder holding the cluster's preferences doesn't do.
+The node requests the block through go-eth2-client, which checks it against the request (its slot and RANDAO
+reveal) and refuses one that doesn't match, so the node moves on to its next beacon node as well. Neither
+checks the bid against this config. The beacon node applies `MinBid`, `MaxExecutionPayment` and
+`BuilderBoostFactor` when it picks a bid, and the node proposes the block it returns, so a bid below its
+`MinBid` can still be proposed: Lighthouse returns one when its own build fails and no bid reaches the
+minimum.
 
 ### MEV-Boost and commit-boost after Gloas
 
