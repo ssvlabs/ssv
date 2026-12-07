@@ -235,8 +235,40 @@ func TestSyncCommitteePeriodHelpers(t *testing.T) {
 			require.Equal(t, tc.firstNextSlot, config.FirstSlotAtEpoch(config.FirstEpochOfSyncPeriod(tc.period+1)))
 			require.Equal(t, tc.lastActionableSlot, config.LastActionableSlotOfSyncPeriod(tc.period))
 			require.Equal(t, tc.firstNextSlot-2, config.LastActionableSlotOfSyncPeriod(tc.period))
+
+			// On duty: the period's committee through its last actionable slot, the next one after it.
+			require.Equal(t, tc.period, config.SyncCommitteeDutyPeriodAtSlot(tc.lastActionableSlot))
+			require.Equal(t, tc.period+1, config.SyncCommitteeDutyPeriodAtSlot(tc.lastActionableSlot+1))
+			require.Equal(t, tc.period+1, config.SyncCommitteeDutyPeriodAtSlot(tc.firstNextSlot))
 		})
 	}
+
+	// Period 0's committee is on duty from genesis.
+	require.Equal(t, uint64(0), config.SyncCommitteeDutyPeriodAtSlot(0))
+}
+
+// EstimatedEpochAtTime counts the whole epochs since genesis: an epoch begins at its first slot's start and lasts
+// to the last nanosecond before the next epoch's. A time before genesis has no epoch and panics.
+func TestEstimatedEpochAtTime(t *testing.T) {
+	config := &Beacon{SlotDuration: 12 * time.Second, SlotsPerEpoch: 32, GenesisTime: time.Unix(1606824023, 0)}
+	const epochDuration = 32 * 12 * time.Second
+
+	for _, tc := range []struct {
+		sinceGenesis time.Duration
+		want         phase0.Epoch
+	}{
+		{sinceGenesis: 0, want: 0},
+		{sinceGenesis: 12 * time.Second, want: 0},
+		{sinceGenesis: epochDuration - time.Nanosecond, want: 0},
+		{sinceGenesis: epochDuration, want: 1},
+		{sinceGenesis: 1000*epochDuration + 31*12*time.Second, want: 1000},
+		{sinceGenesis: 1001*epochDuration - time.Nanosecond, want: 1000},
+		{sinceGenesis: 1001 * epochDuration, want: 1001},
+	} {
+		require.Equal(t, tc.want, config.EstimatedEpochAtTime(config.GenesisTime.Add(tc.sinceGenesis)), "%v after genesis", tc.sinceGenesis)
+	}
+
+	require.Panics(t, func() { config.EstimatedEpochAtTime(config.GenesisTime.Add(-time.Nanosecond)) })
 }
 
 // SlotStartTime panics, rather than wrap around, on a slot whose offset from genesis overflows time.Duration:

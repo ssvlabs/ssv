@@ -8,7 +8,7 @@ require (
 	github.com/OffchainLabs/go-bitfield v0.0.0-20260504143531-5cbb6d0f5f2e
 	github.com/RoaringBitmap/roaring/v2 v2.10.0
 	github.com/aquasecurity/table v1.8.0
-	github.com/attestantio/go-eth2-client v0.30.3
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/brianvoe/gofakeit/v7 v7.2.1
 	github.com/btcsuite/btcd/btcec/v2 v2.3.4
 	github.com/cespare/xxhash/v2 v2.3.0
@@ -43,7 +43,7 @@ require (
 	github.com/sourcegraph/conc v0.3.0
 	github.com/spf13/cobra v1.8.1
 	github.com/ssvlabs/eth2-key-manager v1.5.7-0.20260901124029-39a18877e131
-	github.com/ssvlabs/ssv-spec v1.2.3-0.20260924161701-0c82ee096544
+	github.com/ssvlabs/ssv-spec v1.2.3-0.20261203103919-c04cf604dbb6
 	github.com/ssvlabs/ssv/ssvsigner v0.0.0-20260415125841-05316f77d5e5
 	github.com/status-im/keycard-go v0.2.0
 	github.com/stretchr/testify v1.12.1
@@ -270,7 +270,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.46.0
 	go.uber.org/dig v1.19.0 // indirect
 	go.uber.org/fx v1.24.0 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
+	golang.org/x/crypto v0.58.0
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/term v0.47.0 // indirect
@@ -291,9 +291,9 @@ replace github.com/google/flatbuffers => github.com/google/flatbuffers v1.11.0
 // Renovate is disabled for this module in .github/renovate.json; re-enable it there if this replace is removed.
 replace github.com/dgraph-io/ristretto => github.com/dgraph-io/ristretto v0.1.1-0.20211108053508-297c39e6640f
 
-// SSV fork of go-eth2-client (its fork branch): upstream v0.30.3, which includes Gloas, plus SSV-specific changes.
+// SSV fork of go-eth2-client (its fork branch): upstream v0.30.4, which includes Gloas, plus SSV-specific changes.
 // Renovate is disabled for both module paths in .github/renovate.json; re-enable them there if this replace is removed.
-replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261111102804-718d8acfd021
+replace github.com/attestantio/go-eth2-client => github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a
 
 // Renovate is disabled for own modules in .github/renovate.json; re-enable it there if this replace is removed.
 replace github.com/ssvlabs/ssv/ssvsigner => ./ssvsigner
