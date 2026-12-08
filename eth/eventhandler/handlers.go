@@ -581,8 +581,9 @@ func (eh *EventHandler) handleFeeRecipientAddressUpdated(txn basedb.Txn, event *
 	feeRecipient := bellatrix.ExecutionAddress(event.RecipientAddress)
 
 	// The block's timestamp decides which proposer preferences the change applies to (SIP-94 §5), so operators
-	// must agree on it. The execution client fills it in with the logs. An event that comes without one (a
-	// local event) keeps it unknown (zero), and the change counts as preceding every cutoff.
+	// must agree on it. The execution client fills it in with the logs of recent blocks. An event that comes
+	// without one (from an older block, or a local event) keeps it unknown (zero), and the change counts as
+	// preceding every cutoff.
 	block := registrystorage.EventBlock{Number: event.Raw.BlockNumber, Timestamp: event.Raw.BlockTimestamp}
 
 	// Save or update fee recipient (handles all logic internally)

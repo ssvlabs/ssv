@@ -152,6 +152,14 @@ func (s *storage) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellat
 	return s.recipientStore.GetFeeRecipientAt(owner, cutoff)
 }
 
+func (s *storage) FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error) {
+	return s.recipientStore.FeeRecipientHistoryBackfilled(r)
+}
+
+func (s *storage) BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []registrystorage.FeeRecipientUpdate) error {
+	return s.recipientStore.BackfillFeeRecipientHistory(rw, updates)
+}
+
 func (s *storage) FeeRecipientEventCoverage() uint64 {
 	return s.recipientStore.FeeRecipientEventCoverage()
 }

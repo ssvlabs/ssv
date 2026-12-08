@@ -801,6 +801,99 @@ func TestStorage_GetFeeRecipientAt(t *testing.T) {
 	})
 }
 
+// A database that an earlier version synced has each owner's current fee recipient only. The backfill records
+// the changes of the last blocks that version processed, and what an owner had before the first of them is
+// unknown: a cutoff there gets no answer, rather than the current value.
+func TestStorage_BackfillFeeRecipientHistory(t *testing.T) {
+	logger := log.TestLogger(t)
+	changed := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	unchanged := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	recipientA := bellatrix.ExecutionAddress{0xa}
+	recipientB := bellatrix.ExecutionAddress{0xb}
+	recipientC := bellatrix.ExecutionAddress{0xc}
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	// What the earlier version stored: the current values.
+	for owner, current := range map[common.Address]bellatrix.ExecutionAddress{changed: recipientC, unchanged: recipientA} {
+		legacy, err := json.Marshal(map[string]any{"ownerAddress": owner, "feeRecipientAddress": [20]byte(current), "nonce": 3})
+		require.NoError(t, err)
+		require.NoError(t, db.Set([]byte("test"), append([]byte("recipients/"), owner.Bytes()...), legacy))
+	}
+
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+	s.SetFeeRecipientEventCoverage(1_000)
+	backfilled, err := s.FeeRecipientHistoryBackfilled(nil)
+	require.NoError(t, err)
+	require.False(t, backfilled)
+
+	// Without the backfill the current value is read at every cutoff, also before the change that set it.
+	got, err := s.GetFeeRecipientAt(changed, 100)
+	require.NoError(t, err)
+	require.Equal(t, recipientC, got)
+
+	require.NoError(t, s.BackfillFeeRecipientHistory(nil, []storage.FeeRecipientUpdate{
+		// Too old to have a timestamp, and so for any cutoff still in use: not recorded.
+		{Owner: changed, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 10}},
+		{Owner: changed, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 20, Timestamp: 200}},
+		// Two changes in one block: the last one is the block's.
+		{Owner: changed, FeeRecipient: recipientB, Block: storage.EventBlock{Number: 30, Timestamp: 300}},
+		{Owner: changed, FeeRecipient: recipientC, Block: storage.EventBlock{Number: 30, Timestamp: 300}},
+	}))
+	backfilled, err = s.FeeRecipientHistoryBackfilled(nil)
+	require.NoError(t, err)
+	require.True(t, backfilled)
+	// The unknown value and the changes of blocks 20 and 30.
+	requireHistoryKeys(t, db, 3)
+
+	check := func(t *testing.T, s storage.Recipients) {
+		t.Helper()
+		_, err := s.GetFeeRecipientAt(changed, 199)
+		require.ErrorIs(t, err, storage.ErrFeeRecipientUnknown)
+		for cutoff, want := range map[uint64]bellatrix.ExecutionAddress{200: recipientA, 299: recipientA, 300: recipientC, 999: recipientC} {
+			atCutoff, err := s.GetFeeRecipientAt(changed, cutoff)
+			require.NoError(t, err)
+			require.Equal(t, want, atCutoff, "cutoff %d", cutoff)
+		}
+		// An owner without a change in those blocks had its current value at every cutoff still in use.
+		ofUnchanged, err := s.GetFeeRecipientAt(unchanged, 100)
+		require.NoError(t, err)
+		require.Equal(t, recipientA, ofUnchanged)
+	}
+	check(t, s)
+
+	// It survives a restart.
+	reopened, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+	reopened.SetFeeRecipientEventCoverage(1_000)
+	check(t, reopened)
+	backfilled, err = reopened.FeeRecipientHistoryBackfilled(nil)
+	require.NoError(t, err)
+	require.True(t, backfilled)
+
+	// Later changes are recorded after the backfilled ones.
+	_, err = reopened.SaveRecipientData(nil, changed, recipientB, storage.EventBlock{Number: 40, Timestamp: 400})
+	require.NoError(t, err)
+	check(t, s)
+	got, err = reopened.GetFeeRecipientAt(changed, 400)
+	require.NoError(t, err)
+	require.Equal(t, recipientB, got)
+	_, err = reopened.GetFeeRecipientAt(changed, 199)
+	require.ErrorIs(t, err, storage.ErrFeeRecipientUnknown)
+
+	t.Run("a database without processed events is marked with no updates", func(t *testing.T) {
+		s, done := newRecipientStorageForTest(logger)
+		defer done()
+		require.NoError(t, s.BackfillFeeRecipientHistory(nil, nil))
+		backfilled, err := s.FeeRecipientHistoryBackfilled(nil)
+		require.NoError(t, err)
+		require.True(t, backfilled)
+	})
+}
+
 // requireHistoryKeys checks how many fee recipient history entries the database holds under the "test" prefix.
 func requireHistoryKeys(t *testing.T, db basedb.Database, want int64) {
 	t.Helper()

@@ -89,8 +89,8 @@ type SchedulerOptions struct {
 	ValidatorController ValidatorController
 	DutyExecutor        DutyExecutor
 	// FeeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
-	// processed. Proposer preferences are held back until it is past their fee recipient cutoff; nil disables
-	// the hold.
+	// processed. Proposer preferences are signed once it is past their fee recipient cutoff; nil means it
+	// always is.
 	FeeRecipientEventCoverage func() uint64
 	IndicesChgCh              chan struct{}
 	ValidatorRegistrationCh   <-chan RegistrationDescriptor

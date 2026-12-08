@@ -15,6 +15,7 @@ import (
 
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
+	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
@@ -612,7 +613,7 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 	cfg := cloneTestNetworkConfig()
 	const quorum = 3
 
-	newRunner := func(t *testing.T, feeRecipients *cutoffRecordingFeeRecipientProvider) (*ProposerPreferencesRunner, *protocoltesting.TestingNetwork) {
+	newRunner := func(t *testing.T, feeRecipients *cutoffRecordingFeeRecipientProvider, builders ...gloas.BuilderEntry) (*ProposerPreferencesRunner, *protocoltesting.TestingNetwork) {
 		t.Helper()
 		network := protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1])
 		runnerIface, err := NewProposerPreferencesRunner(ProposerPreferencesRunnerOptions{
@@ -625,6 +626,8 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 				OperatorSigner: spectestingutils.NewOperatorSigner(keySet, 1),
 			},
 			FeeRecipientProvider: feeRecipients,
+			Builders:             gloas.BuilderConfig{Entries: builders},
+			RequestAuthCache:     ssv.NewRequestAuthCache(cfg.EstimatedCurrentSlot),
 		})
 		require.NoError(t, err)
 		return runnerIface.(*ProposerPreferencesRunner), network
@@ -666,6 +669,35 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Equal(t, []uint64{cutoff}, feeRecipients.asked)
 		require.Empty(t, network.BroadcastedMsgs)
 		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
+		// It isn't a failed duty: the slot is emitted again once the events are past the cutoff.
+		require.True(t, disp.bySlot[proposalSlot].hasDutyRunning())
+	})
+
+	// SIP #94 §5: neither round gates the other. The request-auth round has no fee recipient in it, so it
+	// goes out while the preference waits for the events; the emission that follows signs the preference and
+	// doesn't repeat the auth partial.
+	t.Run("the request-auth round doesn't wait for the events", func(t *testing.T) {
+		asOfCutoff := bellatrix.ExecutionAddress{0xc0}
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{
+			byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: asOfCutoff},
+			err:      fmt.Errorf("as of %d: %w", cutoff, registrystorage.ErrFeeRecipientEventsNotCovered),
+		}
+		disp, network := newRunner(t, feeRecipients, gloas.BuilderEntry{URL: "https://builder-a.example.com"})
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Len(t, network.BroadcastedMsgs, 1)
+		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs))
+		waiting := disp.bySlot[proposalSlot]
+		require.Nil(t, waiting.proposerPreferences)
+		require.True(t, waiting.hasDutyRunning())
+
+		// The events are processed past the cutoff and the scheduler emits the slot again.
+		feeRecipients.err = nil
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Len(t, network.BroadcastedMsgs, 2)
+		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs), "the auth partial is broadcast once")
+		require.NotSame(t, waiting, disp.bySlot[proposalSlot])
+		require.Equal(t, asOfCutoff, disp.bySlot[proposalSlot].proposerPreferences.FeeRecipient)
 	})
 
 	t.Run("the first epochs share the genesis cutoff", func(t *testing.T) {

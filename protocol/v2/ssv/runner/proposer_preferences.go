@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
@@ -19,6 +20,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
@@ -548,6 +550,14 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 		logger.Warn("proposer preferences: could not rebuild preferences, keeping the one already broadcast",
 			fields.Slot(proposalSlot), zap.Error(err))
 		preferences = r.broadcastPreferences
+	case errors.Is(err, registrystorage.ErrFeeRecipientEventsNotCovered):
+		// Not a failure: this operator's contract events lag the cutoff, so it can't tell yet which fee
+		// recipient its peers sign. The scheduler emits the slot again once the events are past the cutoff,
+		// and that emission takes the slot over and signs. Until then the duty stays open with no preference
+		// frozen: the request-auth round above went out, and peers' preference partials wait in the stash.
+		logger.Info("proposer preferences not signed yet: contract events are not processed past the fee recipient cutoff",
+			fields.Slot(proposalSlot), zap.Error(err))
+		return nil
 	default:
 		// Building hits the beacon node (dependent-root fetch) and validator config (fee recipient);
 		// a failure there is operational, so record a failed duty to surface it in metrics.

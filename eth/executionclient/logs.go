@@ -4,12 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"sync"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
-
-	"github.com/ssvlabs/ssv/eth/contract"
 )
 
 // BlockLogs holds a block's number and its logs.
@@ -62,62 +59,46 @@ func PackLogs(logs []ethtypes.Log) []BlockLogs {
 	return all
 }
 
-// feeRecipientAddressUpdatedTopic returns the topic of the contract's FeeRecipientAddressUpdated event.
-var feeRecipientAddressUpdatedTopic = sync.OnceValues(func() (ethcommon.Hash, error) {
-	contractABI, err := contract.ContractMetaData.GetAbi()
-	if err != nil {
-		return ethcommon.Hash{}, fmt.Errorf("get the contract ABI: %w", err)
-	}
-	event, found := contractABI.Events["FeeRecipientAddressUpdated"]
-	if !found {
-		return ethcommon.Hash{}, fmt.Errorf("the contract ABI has no FeeRecipientAddressUpdated event")
-	}
-	return event.ID, nil
-})
+// BlockTimestampFillWindow is how many blocks at the end of a fetched range get their timestamp from the
+// block's header when the execution client's logs come without one.
+//
+// A block's timestamp decides which proposer preferences a FeeRecipientAddressUpdated event in it applies to,
+// and how far the contract events are known to be processed (SIP-94 §5), so operators must agree on it. Only
+// recent blocks need one: a fee recipient is read as of a cutoff at most MIN_SEED_LOOKAHEAD + 1 epochs (64
+// slots) in the past, and a block this far behind the range's end, which itself is behind the head, is more
+// than 256 slots old. Its events precede every cutoff still in use, which is what an unknown (zero)
+// timestamp means to the readers. Older blocks are left without one, so syncing the contract's history costs
+// no header requests.
+const BlockTimestampFillWindow = 256
 
-// fillFeeRecipientTimestamps sets the block timestamp on the logs of every block that has a
-// FeeRecipientAddressUpdated event and came without one, from the block's header. The timestamp of such a
-// block decides which proposer preferences the change applies to (SIP-94 §5), so operators must agree on it.
-// Execution clients that return the timestamp with the logs need no header.
+// fillBlockTimestamps sets the block timestamp on the logs that came without one, for blocks from fromBlock
+// on, from the block's header. Execution clients that return the timestamp with the logs need no header.
 //
 // The header is fetched by the log's block hash, so it is the header of the block the log is from, and once
 // per block. Fetching it here, with the logs, means a failure is retried the way a failed log fetch is.
-func fillFeeRecipientTimestamps(
+func fillBlockTimestamps(
 	ctx context.Context,
 	logs []ethtypes.Log,
+	fromBlock uint64,
 	headerByHash func(ctx context.Context, hash ethcommon.Hash) (*ethtypes.Header, error),
 ) error {
-	topic, err := feeRecipientAddressUpdatedTopic()
-	if err != nil {
-		return err
-	}
-
 	timestamps := make(map[ethcommon.Hash]uint64)
 	for i := range logs {
 		log := &logs[i]
-		if log.BlockTimestamp != 0 || len(log.Topics) == 0 || log.Topics[0] != topic {
+		// A removed log is dropped by the caller, and its block may be gone.
+		if log.BlockTimestamp != 0 || log.BlockNumber < fromBlock || log.Removed {
 			continue
 		}
-		if _, fetched := timestamps[log.BlockHash]; fetched {
-			continue
+		timestamp, fetched := timestamps[log.BlockHash]
+		if !fetched {
+			header, err := headerByHash(ctx, log.BlockHash)
+			if err != nil {
+				return fmt.Errorf("fetch header of block %d (%s) for its timestamp: %w", log.BlockNumber, log.BlockHash.Hex(), err)
+			}
+			timestamp = header.Time
+			timestamps[log.BlockHash] = timestamp
 		}
-		header, err := headerByHash(ctx, log.BlockHash)
-		if err != nil {
-			return fmt.Errorf("fetch header of block %d (%s) for its timestamp: %w", log.BlockNumber, log.BlockHash.Hex(), err)
-		}
-		timestamps[log.BlockHash] = header.Time
-	}
-	if len(timestamps) == 0 {
-		return nil
-	}
-
-	for i := range logs {
-		if logs[i].BlockTimestamp != 0 {
-			continue
-		}
-		if timestamp, fetched := timestamps[logs[i].BlockHash]; fetched {
-			logs[i].BlockTimestamp = timestamp
-		}
+		log.BlockTimestamp = timestamp
 	}
 	return nil
 }

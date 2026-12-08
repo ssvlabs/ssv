@@ -125,46 +125,41 @@ func TestPackLogsKeepsBlockTimestamp(t *testing.T) {
 	assert.Zero(t, packed[1].Timestamp)
 }
 
-func TestFillFeeRecipientTimestamps(t *testing.T) {
-	topic, err := feeRecipientAddressUpdatedTopic()
-	require.NoError(t, err)
-	otherTopic := ethcommon.HexToHash("0x01")
+func TestFillBlockTimestamps(t *testing.T) {
 	hash := func(b byte) ethcommon.Hash { return ethcommon.Hash{b} }
 
 	t.Run("fetches the header once per block that needs it, by hash", func(t *testing.T) {
 		logs := []types.Log{
-			// Block 1: no fee recipient event, so no header is needed.
-			{BlockNumber: 1, BlockHash: hash(1), Topics: []ethcommon.Hash{otherTopic}},
-			// Block 2: two fee recipient events and another one.
-			{BlockNumber: 2, BlockHash: hash(2), Index: 0, Topics: []ethcommon.Hash{otherTopic}},
-			{BlockNumber: 2, BlockHash: hash(2), Index: 1, Topics: []ethcommon.Hash{topic}},
-			{BlockNumber: 2, BlockHash: hash(2), Index: 2, Topics: []ethcommon.Hash{topic}},
+			// Block 1 is before the blocks to fill.
+			{BlockNumber: 1, BlockHash: hash(1)},
+			// Block 2 has three logs.
+			{BlockNumber: 2, BlockHash: hash(2), Index: 0},
+			{BlockNumber: 2, BlockHash: hash(2), Index: 1},
+			{BlockNumber: 2, BlockHash: hash(2), Index: 2},
 			// Block 3: the execution client sent the timestamp.
-			{BlockNumber: 3, BlockHash: hash(3), Topics: []ethcommon.Hash{topic}, BlockTimestamp: 3_000},
-			// A log without topics.
+			{BlockNumber: 3, BlockHash: hash(3), BlockTimestamp: 3_000},
 			{BlockNumber: 4, BlockHash: hash(4)},
+			// A removed log needs no timestamp.
+			{BlockNumber: 5, BlockHash: hash(5), Removed: true},
 		}
 		var fetched []ethcommon.Hash
-		err := fillFeeRecipientTimestamps(t.Context(), logs, func(_ context.Context, h ethcommon.Hash) (*types.Header, error) {
+		err := fillBlockTimestamps(t.Context(), logs, 2, func(_ context.Context, h ethcommon.Hash) (*types.Header, error) {
 			fetched = append(fetched, h)
-			return &types.Header{Time: 2_000}, nil
+			return &types.Header{Time: uint64(h[0]) * 1_000}, nil
 		})
 		require.NoError(t, err)
-		require.Equal(t, []ethcommon.Hash{hash(2)}, fetched)
+		require.Equal(t, []ethcommon.Hash{hash(2), hash(4)}, fetched)
 
 		timestamps := make([]uint64, 0, len(logs))
 		for _, log := range logs {
 			timestamps = append(timestamps, log.BlockTimestamp)
 		}
-		// Every log of block 2 gets the timestamp, so the block's packed logs carry it.
-		require.Equal(t, []uint64{0, 2_000, 2_000, 2_000, 3_000, 0}, timestamps)
-		packed := PackLogs(logs)
-		require.Equal(t, uint64(2_000), packed[1].Timestamp)
+		require.Equal(t, []uint64{0, 2_000, 2_000, 2_000, 3_000, 4_000, 0}, timestamps)
 	})
 
 	t.Run("a failed header fetch fails the batch", func(t *testing.T) {
-		logs := []types.Log{{BlockNumber: 2, BlockHash: hash(2), Topics: []ethcommon.Hash{topic}}}
-		err := fillFeeRecipientTimestamps(t.Context(), logs, func(context.Context, ethcommon.Hash) (*types.Header, error) {
+		logs := []types.Log{{BlockNumber: 2, BlockHash: hash(2)}}
+		err := fillBlockTimestamps(t.Context(), logs, 0, func(context.Context, ethcommon.Hash) (*types.Header, error) {
 			return nil, errors.New("no header")
 		})
 		require.ErrorContains(t, err, "no header")

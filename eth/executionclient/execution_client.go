@@ -173,6 +173,11 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 
 		const logBatchSize = 200 // subdivideLogFetch splits a batch the EL fails to serve
 
+		var timestampFillFrom uint64
+		if endBlock >= BlockTimestampFillWindow {
+			timestampFillFrom = endBlock - BlockTimestampFillWindow + 1
+		}
+
 		for fromBlock := startBlock; fromBlock <= endBlock; fromBlock += logBatchSize {
 			toBlock := min(fromBlock+logBatchSize-1, endBlock)
 
@@ -189,7 +194,7 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 			// Verify each block's logs against its bloom filter.
 			// Only enabled for streaming (near chain tip) where the Geth bug is most impactful.
 			// Skipped during historical sync to avoid ~200 extra header RPCs per batch.
-			// timestamps holds the block timestamps learned from headers; logs may carry their own.
+			// timestamps holds the timestamps of the blocks without logs, learned from their headers.
 			var timestamps map[uint64]uint64
 			if verifyBloom {
 				results, timestamps, err = ec.verifyLogsWithBloom(ctx, results, fromBlock, toBlock)
@@ -199,7 +204,8 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 			}
 
-			if err := fillFeeRecipientTimestamps(ctx, results, ec.headerByHash); err != nil {
+			// Blocks near the end of the range get a timestamp even if the logs came without one.
+			if err := fillBlockTimestamps(ctx, results, timestampFillFrom, ec.headerByHash); err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
 				}
@@ -239,9 +245,6 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 				var highestBlock uint64
 				for _, blockLogs := range PackLogs(validLogs) {
-					if blockLogs.Timestamp == 0 {
-						blockLogs.Timestamp = timestamps[blockLogs.BlockNumber]
-					}
 					logCh <- blockLogs
 					if blockLogs.BlockNumber > highestBlock {
 						highestBlock = blockLogs.BlockNumber

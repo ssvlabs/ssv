@@ -22,25 +22,39 @@ var (
 	// recipientsHistoryPrefix holds the fee recipient changes, one key per owner and block. It must not start
 	// with "recipients/", the prefix the recipient records are listed under.
 	recipientsHistoryPrefix = []byte("recipients-history")
+	// recipientsHistoryBackfilledKey marks a database whose fee recipient history is complete: one that was
+	// created with the history, or whose history was backfilled (see BackfillFeeRecipientHistory).
+	recipientsHistoryBackfilledKey = []byte("recipients-history-backfilled")
 )
 
 type Nonce uint16
 
 // feeRecipientHistoryRetention is how far back an owner's fee recipient changes are kept, counted from the
-// owner's newest change. Proposer preferences read the fee recipient as of a cutoff at most
-// MIN_SEED_LOOKAHEAD + 1 epochs in the past (SIP-94 §5), about 13 minutes on mainnet, so this is twice what
-// is needed there. Older changes are folded into the single entry that precedes the window.
+// owner's newest change. Older changes are folded into the single entry that precedes the window.
+//
+// The fee recipient is read as of a cutoff, the start of the epoch MIN_SEED_LOOKAHEAD before the proposal
+// epoch (SIP-94 §5), and the readers come within a slot of MIN_SEED_LOOKAHEAD + 1 epochs after it: the
+// preferences of an epoch's last slot are collected until that slot. A cutoff older than the oldest kept
+// entry fails the read, so the window must be longer than that with a margin: MIN_SEED_LOOKAHEAD + 2 epochs
+// are about 19 minutes on mainnet.
 const feeRecipientHistoryRetention = 30 * time.Minute
 
 // ErrFeeRecipientEventsNotCovered is returned by GetFeeRecipientAt while the contract events have not been
 // processed past the cutoff: a FeeRecipientAddressUpdated event at or before it may still be unseen.
 var ErrFeeRecipientEventsNotCovered = errors.New("contract events are not processed past the fee recipient cutoff")
 
+// ErrFeeRecipientUnknown is returned by GetFeeRecipientAt for a cutoff that precedes the owner's first
+// recorded change in a database that an earlier version, which kept no history, had synced: the value the
+// change replaced isn't known. Nothing can be signed for such a cutoff. It stops once the cutoffs in use
+// are past that change, at most MIN_SEED_LOOKAHEAD + 1 epochs after the first start on this version.
+var ErrFeeRecipientUnknown = errors.New("fee recipient as of the cutoff is unknown")
+
 // EventBlock is the execution block a contract event was emitted in.
 type EventBlock struct {
 	Number uint64
 	// Timestamp is the block's Unix timestamp. Zero means it is unknown; the event then counts as preceding
-	// every cutoff.
+	// every cutoff. The execution client leaves it unknown only for blocks too old for a cutoff still in use
+	// (see executionclient's BlockTimestampFillWindow).
 	Timestamp uint64
 }
 
@@ -54,15 +68,22 @@ type FeeRecipientChange struct {
 	// Timestamp is the Unix timestamp of the event's execution block. Zero means it is unknown: the entry is
 	// the value that preceded the owner's first recorded change, or the event came without a timestamp.
 	Timestamp uint64
+	// Unknown marks the entry that precedes the owner's first recorded change when the value that change
+	// replaced isn't known (see ErrFeeRecipientUnknown). FeeRecipient is then empty.
+	Unknown bool
 }
 
-const feeRecipientChangeValueLen = bellatrix.ExecutionAddressLength + 8
+const feeRecipientChangeValueLen = bellatrix.ExecutionAddressLength + 8 + 1
 
-// encodeValue returns the stored value of the change: the fee recipient, then the big-endian timestamp.
+// encodeValue returns the stored value of the change: the fee recipient, the big-endian timestamp, and a byte
+// that is 1 for an unknown value.
 func (c FeeRecipientChange) encodeValue() []byte {
 	value := make([]byte, feeRecipientChangeValueLen)
 	copy(value, c.FeeRecipient[:])
 	binary.BigEndian.PutUint64(value[bellatrix.ExecutionAddressLength:], c.Timestamp)
+	if c.Unknown {
+		value[feeRecipientChangeValueLen-1] = 1
+	}
 	return value
 }
 
@@ -78,9 +99,17 @@ func decodeFeeRecipientChange(key, value []byte) (common.Address, FeeRecipientCh
 	change := FeeRecipientChange{
 		BlockNumber: binary.BigEndian.Uint64(key[common.AddressLength:]),
 		Timestamp:   binary.BigEndian.Uint64(value[bellatrix.ExecutionAddressLength:]),
+		Unknown:     value[feeRecipientChangeValueLen-1] == 1,
 	}
 	copy(change.FeeRecipient[:], value)
 	return common.BytesToAddress(key[:common.AddressLength]), change, nil
+}
+
+// FeeRecipientUpdate is a FeeRecipientAddressUpdated event: the owner's new fee recipient and its block.
+type FeeRecipientUpdate struct {
+	Owner        common.Address
+	FeeRecipient bellatrix.ExecutionAddress
+	Block        EventBlock
 }
 
 // RecipientData the public data of a recipient
@@ -128,8 +157,17 @@ type Recipients interface {
 	// GetFeeRecipientAt returns the owner's fee recipient as of the cutoff, a Unix timestamp: the one set by
 	// the owner's last FeeRecipientAddressUpdated event in an execution block whose timestamp is at or before
 	// the cutoff, or the owner's own address if there is none (SIP-94 §5). It returns
-	// ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff.
+	// ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and with
+	// ErrFeeRecipientUnknown for a cutoff before a backfilled history's first change.
 	GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error)
+	// FeeRecipientHistoryBackfilled tells whether the fee recipient history is complete: the database was
+	// created with it, or BackfillFeeRecipientHistory has run.
+	FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error)
+	// BackfillFeeRecipientHistory completes the history of a database that an earlier version, which kept
+	// none, had synced, and marks it complete. updates are the FeeRecipientAddressUpdated events of the last
+	// blocks that version processed, in the order they were emitted. A database without processed events is
+	// marked with no updates.
+	BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []FeeRecipientUpdate) error
 	// FeeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
 	// processed, zero while it is unknown. Every FeeRecipientAddressUpdated event in a block with an earlier
 	// or equal timestamp has been applied.
@@ -263,14 +301,84 @@ func (s *recipientsStorage) GetFeeRecipientAt(owner common.Address, cutoff uint6
 		return bellatrix.ExecutionAddress{}, fmt.Errorf("fee recipient history of owner %s starts at timestamp %d, after cutoff %d",
 			owner.Hex(), history[0].Timestamp, cutoff)
 	}
-	recipient := history[0].FeeRecipient
+	asOfCutoff := history[0]
 	for _, change := range history[1:] {
 		if change.Timestamp > cutoff {
 			break
 		}
-		recipient = change.FeeRecipient
+		asOfCutoff = change
 	}
-	return recipient, nil
+	if asOfCutoff.Unknown {
+		return bellatrix.ExecutionAddress{}, fmt.Errorf("%w: owner %s, cutoff %d", ErrFeeRecipientUnknown, owner.Hex(), cutoff)
+	}
+	return asOfCutoff.FeeRecipient, nil
+}
+
+// FeeRecipientHistoryBackfilled implements Recipients.
+func (s *recipientsStorage) FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error) {
+	_, found, err := s.db.UsingReader(r).Get(s.prefix, recipientsHistoryBackfilledKey)
+	if err != nil {
+		return false, fmt.Errorf("could not get the fee recipient history backfill mark: %w", err)
+	}
+	return found, nil
+}
+
+// BackfillFeeRecipientHistory implements Recipients.
+//
+// An earlier version stored only an owner's current fee recipient. The history starts from it, as the value
+// at every cutoff, which is wrong for an owner whose fee recipient changed shortly before this version first
+// started: at a cutoff before that change, the owner's value was the one the change replaced. That one isn't
+// stored anywhere, and its event may be arbitrarily old. So each such owner gets a history that starts with
+// an unknown value, followed by its changes from updates. A cutoff before the first of them then fails with
+// ErrFeeRecipientUnknown, and the operator signs nothing for it rather than a value its peers don't sign.
+//
+// Only the updates with a known timestamp matter. One without is too old for a cutoff still in use (see
+// EventBlock.Timestamp), and so is the value it replaced.
+func (s *recipientsStorage) BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []FeeRecipientUpdate) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	histories := make(map[common.Address][]FeeRecipientChange)
+	for _, update := range updates {
+		if update.Block.Timestamp == 0 {
+			continue
+		}
+		if len(s.histories[update.Owner]) > 0 {
+			continue // already recorded with its history
+		}
+		history := histories[update.Owner]
+		if len(history) == 0 {
+			history = []FeeRecipientChange{{Unknown: true}}
+		}
+		change := FeeRecipientChange{
+			FeeRecipient: update.FeeRecipient,
+			BlockNumber:  update.Block.Number,
+			Timestamp:    update.Block.Timestamp,
+		}
+		if last := history[len(history)-1]; !last.Unknown && last.BlockNumber == change.BlockNumber {
+			// An owner's changes within a block share an entry: only the last one can answer a cutoff.
+			history[len(history)-1] = change
+		} else {
+			history = append(history, change)
+		}
+		histories[update.Owner] = history
+	}
+
+	for owner, history := range histories {
+		for _, change := range history {
+			if err := s.db.Using(rw).Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
+				return fmt.Errorf("could not set fee recipient history entry: %w", err)
+			}
+		}
+	}
+	if err := s.db.Using(rw).Set(s.prefix, recipientsHistoryBackfilledKey, []byte{1}); err != nil {
+		return fmt.Errorf("could not set the fee recipient history backfill mark: %w", err)
+	}
+
+	for owner, history := range histories {
+		s.histories[owner] = history
+	}
+	return nil
 }
 
 // FeeRecipientEventCoverage implements Recipients.

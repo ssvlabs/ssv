@@ -436,7 +436,10 @@ func TestProposerPreferencesHandler_recheckSurvivesFetchFailure(t *testing.T) {
 // An epoch's preferences are held back until the contract events are processed past the epoch's fee recipient
 // cutoff (SIP #94 §5): a lagging event sync delays the emission instead of letting the operator sign a fee
 // recipient its peers don't. The epoch is left unprocessed, so the next tick retries.
-func TestProposerPreferencesHandler_emitForEpoch_waitsForFeeRecipientEvents(t *testing.T) {
+// An epoch is emitted even while the contract events aren't processed past its fee recipient cutoff, so
+// that the duty's request-auth round isn't held back, and once more when they are, so that the preference
+// gets signed (the runner signs none before).
+func TestProposerPreferencesHandler_emitForEpoch_reEmitsOnceFeeRecipientEventsAreCovered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
 	epoch := phase0.Epoch(5)
@@ -450,17 +453,17 @@ func TestProposerPreferencesHandler_emitForEpoch_waitsForFeeRecipientEvents(t *t
 	vp := NewMockValidatorProvider(ctrl)
 	vp.EXPECT().SelfParticipatingValidators(epoch).
 		Return([]*types.SSVShare{{Share: spectypes.Share{ValidatorIndex: idx, ValidatorPubKey: spectypes.ValidatorPK(pk)}}}).
-		Times(3)
+		AnyTimes()
 
-	// The beacon node is asked only once the gate opens.
+	// The dependent root never changes: only the coverage causes the second emission.
 	bn := NewMockBeaconNode(ctrl)
-	bn.EXPECT().ProposerDutiesDependentRoot(gomock.Any(), epoch).Return(phase0.Root{0xaa}, nil).Times(1)
+	bn.EXPECT().ProposerDutiesDependentRoot(gomock.Any(), epoch).Return(phase0.Root{0xaa}, nil).AnyTimes()
 	bn.EXPECT().ProposerDuties(gomock.Any(), epoch, []phase0.ValidatorIndex{idx}).
 		Return([]*eth2apiv1.ProposerDuty{{PubKey: pk, ValidatorIndex: idx, Slot: proposalSlot}}, nil).
-		Times(1)
+		Times(2)
 
 	var coverage uint64
-	executed := make(chan []*spectypes.ValidatorDuty, 1)
+	executed := make(chan []*spectypes.ValidatorDuty, 4)
 	h := NewProposerPreferencesHandler(func() uint64 { return coverage })
 	h.logger = zap.NewNop()
 	h.netCfg = networkconfig.TestNetwork
@@ -468,17 +471,63 @@ func TestProposerPreferencesHandler_emitForEpoch_waitsForFeeRecipientEvents(t *t
 	h.beaconNode = bn
 	h.dutiesExecutor = &captureExecutor{executed: executed}
 
-	// Unknown coverage (just started), then processed up to the cutoff block itself: both hold the epoch back.
-	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
-	coverage = cutoff
-	h.emitForEpoch(context.Background(), epoch, currentSlot, true)
-	require.NotContains(t, h.emitted, epoch)
-	require.Empty(t, executed)
-	require.True(t, h.recheckLookahead, "a held-back recheck must be retried on the next tick")
-
-	// A block past the cutoff is processed: the epoch is emitted.
-	coverage = cutoff + 1
+	// Unknown coverage (just started): the epoch is emitted, for the request-auth round.
 	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
 	require.Contains(t, h.emitted, epoch)
+	require.Contains(t, h.awaitingFeeRecipientEvents, epoch)
+	require.Len(t, executed, 1)
+
+	// Processed up to the cutoff block itself, which is not past it: nothing more, with or without a recheck.
+	coverage = cutoff
+	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
+	h.emitForEpoch(context.Background(), epoch, currentSlot, true)
+	require.Contains(t, h.awaitingFeeRecipientEvents, epoch)
+	require.Len(t, executed, 1)
+
+	// A block past the cutoff is processed: the epoch is emitted once more, and only once.
+	coverage = cutoff + 1
+	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
+	require.NotContains(t, h.awaitingFeeRecipientEvents, epoch)
+	require.Len(t, executed, 2)
+	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
+	h.emitForEpoch(context.Background(), epoch, currentSlot, true)
+	require.Len(t, executed, 2)
+
+	h.evictOutdated(epoch + 1)
+	require.Empty(t, h.awaitingFeeRecipientEvents)
+}
+
+// An epoch that is first emitted with the contract events already past its cutoff is emitted once.
+func TestProposerPreferencesHandler_emitForEpoch_coveredEpochEmitsOnce(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	epoch := phase0.Epoch(5)
+	idx := phase0.ValidatorIndex(7)
+	pk := phase0.BLSPubKey{1, 2, 3}
+
+	vp := NewMockValidatorProvider(ctrl)
+	vp.EXPECT().SelfParticipatingValidators(epoch).
+		Return([]*types.SSVShare{{Share: spectypes.Share{ValidatorIndex: idx, ValidatorPubKey: spectypes.ValidatorPK(pk)}}}).
+		AnyTimes()
+	bn := NewMockBeaconNode(ctrl)
+	bn.EXPECT().ProposerDutiesDependentRoot(gomock.Any(), epoch).Return(phase0.Root{0xaa}, nil).AnyTimes()
+	bn.EXPECT().ProposerDuties(gomock.Any(), epoch, []phase0.ValidatorIndex{idx}).
+		Return([]*eth2apiv1.ProposerDuty{{PubKey: pk, ValidatorIndex: idx, Slot: 60}}, nil).
+		Times(1)
+
+	coverage := networkconfig.TestNetwork.ProposerPreferencesFeeRecipientCutoff(epoch) + 1
+	executed := make(chan []*spectypes.ValidatorDuty, 4)
+	h := NewProposerPreferencesHandler(func() uint64 { return coverage })
+	h.logger = zap.NewNop()
+	h.netCfg = networkconfig.TestNetwork
+	h.validatorProvider = vp
+	h.beaconNode = bn
+	h.dutiesExecutor = &captureExecutor{executed: executed}
+
+	h.emitForEpoch(context.Background(), epoch, 40, false)
+	coverage += 100
+	h.emitForEpoch(context.Background(), epoch, 40, false)
+	h.emitForEpoch(context.Background(), epoch, 40, true)
+	require.Empty(t, h.awaitingFeeRecipientEvents)
 	require.Len(t, executed, 1)
 }
