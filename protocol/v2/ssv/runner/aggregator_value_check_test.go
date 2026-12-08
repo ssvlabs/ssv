@@ -30,8 +30,7 @@ func TestAggregatorRunnerRunningDutySlot(t *testing.T) {
 }
 
 // An honest Gloas aggregator duty completes with the value check wired as in the validator controller: the
-// operator's own value, the leader's proposal and the decided value all pass the running-slot, Gloas-label and
-// aggregator-index checks.
+// operator's own value, the leader's proposal and the decided value all pass it.
 func TestAggregatorRunnerGloasDutyPassesValueCheck(t *testing.T) {
 	const version = spec.DataVersionGloas
 

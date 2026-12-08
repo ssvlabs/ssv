@@ -92,17 +92,12 @@ func NewAggregatorRunner(opts AggregatorRunnerOptions) (Runner, error) {
 	}, nil
 }
 
-// RunningDutySlot is the slot of the duty this runner last started, finished or not, or 0 before its first duty (or
-// on a nil runner). It feeds the value check's running-slot check, which skips on 0.
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
 func (r *AggregatorRunner) RunningDutySlot() phase0.Slot {
-	if r == nil || r.BaseRunner == nil {
+	if r == nil {
 		return 0
 	}
-	slot, err := r.currentDutySlot()
-	if err != nil {
-		return 0
-	}
-	return slot
+	return r.runningDutySlot()
 }
 
 func (r *AggregatorRunner) StartNewDuty(ctx context.Context, logger *zap.Logger, duty spectypes.Duty, quorum uint64) error {

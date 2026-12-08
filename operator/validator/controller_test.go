@@ -1910,6 +1910,47 @@ func TestSetupRunnersProposerFPostBooleFork(t *testing.T) {
 	require.Equal(t, expected, proposerF(state, specqbft.FirstRound))
 }
 
+// SetupRunners ties the proposer's and the aggregator's value checks to the runners it builds: once a runner has a
+// duty, its value check rejects a value for another slot.
+func TestSetupRunnersValueCheckRunningDutySlot(t *testing.T) {
+	netCfg := buildProposerFTestNetworkConfig(t, phase0.Epoch(math.MaxUint64)) // pre-Boole-fork, so the aggregator runner is built too
+	share := &types.SSVShare{
+		Share: spectypes.Share{
+			ValidatorIndex:  1,
+			ValidatorPubKey: createPubKey(byte('3')),
+			SharePubKey:     make([]byte, 48),
+		},
+	}
+	operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+	runners, err := SetupRunners(t.Context(), share, operator, nil, nil, &validator.CommonOptions{NetworkConfig: netCfg})
+	require.NoError(t, err)
+
+	proposerRunner, ok := runners[spectypes.RoleProposer].(*runner.ProposerRunner)
+	require.True(t, ok, "expected *runner.ProposerRunner")
+	aggregatorRunner, ok := runners[types.RoleAggregator].(*runner.AggregatorRunner)
+	require.True(t, ok, "expected *runner.AggregatorRunner")
+
+	const runningSlot = phase0.Slot(100)
+	for _, tc := range []struct {
+		role       spectypes.BeaconRole
+		baseRunner *runner.BaseRunner
+		checkValue func([]byte) error
+		code       int
+	}{
+		{spectypes.BNRoleProposer, proposerRunner.BaseRunner, proposerRunner.ValCheck.CheckValue, spectypes.ProposerDutySlotMismatchErrorCode},
+		{spectypes.BNRoleAggregator, aggregatorRunner.BaseRunner, aggregatorRunner.ValCheck.CheckValue, spectypes.QBFTValueInvalidErrorCode},
+	} {
+		tc.baseRunner.State = runner.NewRunnerState(3, &spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot})
+		value, err := (&spectypes.ProposerConsensusData{Duty: spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot + 1}}).Encode()
+		require.NoError(t, err)
+
+		var specErr *spectypes.Error
+		require.ErrorAs(t, tc.checkValue(value), &specErr, "role %s", tc.role)
+		require.Equal(t, tc.code, specErr.Code, "role %s", tc.role)
+		require.ErrorContains(t, specErr, "does not match running duty slot", "role %s", tc.role)
+	}
+}
+
 // TestSetupRunnersCutOffRoundPerRole pins that a runner's QBFT instances give up at the role's cutoff
 // (roundtimer.CutOffRoundFor): right after the proposer's round cap, and at the cluster-wide CutOffRound
 // for a role whose cap is not below it.

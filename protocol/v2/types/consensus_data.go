@@ -78,6 +78,25 @@ func GetAggregateAndProof(cd *spectypes.ProposerConsensusData) (*spec.VersionedA
 	}
 }
 
+// GetAggregatorIndexAndData returns the aggregator index of an aggregator duty's aggregate-and-proof and the data of the
+// attestation it aggregates.
+func GetAggregatorIndexAndData(cd *spectypes.ProposerConsensusData) (phase0.ValidatorIndex, *phase0.AttestationData, error) {
+	_, aggregateAndProof, err := GetAggregateAndProof(cd)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch aggregateAndProof := aggregateAndProof.(type) {
+	case *phase0.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	case *electra.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	case *eth2gloas.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	default:
+		return 0, nil, fmt.Errorf("unexpected aggregate and proof type %T", aggregateAndProof)
+	}
+}
+
 // GetSyncCommitteeContributions decodes the sync-committee-contribution payload carried in a (legacy,
 // pre-AggregatorCommittee) sync committee contribution duty's ProposerConsensusData.DataSSZ.
 // It is a Deprecated compat shim: v1.2.3 ssv-spec removed ValidatorConsensusData.GetSyncCommitteeContributions()
