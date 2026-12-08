@@ -302,7 +302,8 @@ func TestPTCAttestationHandler_handleTick_retriesWithinForkSlot(t *testing.T) {
 	})
 }
 
-// A beacon node that keeps failing is retried only until the slot's cutoff, and nothing executes.
+// A beacon node that keeps failing is retried every ptcDutiesRetryInterval while an attempt can still start
+// before the slot's cutoff, and nothing executes.
 func TestPTCAttestationHandler_handleTick_retriesUntilCutoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -312,6 +313,7 @@ func TestPTCAttestationHandler_handleTick_retriesUntilCutoff(t *testing.T) {
 		slot := networkconfig.TestNetwork.FirstSlotAtEpoch(epoch) + 2 // first half: no look-ahead
 		netCfg := gloasTestNetwork(0, slot)
 		cutoff := netCfg.PayloadAttestationCutoff(slot)
+		lastAttempt := cutoff.Add(-ptcDutiesRetryInterval)
 
 		var attemptsAt []time.Time
 		bn := NewMockBeaconNode(ctrl)
@@ -328,14 +330,40 @@ func TestPTCAttestationHandler_handleTick_retriesUntilCutoff(t *testing.T) {
 
 		h.handleTick(context.Background(), slot)
 
-		require.Greater(t, len(attemptsAt), 1)
-		require.True(t, attemptsAt[len(attemptsAt)-1].Before(cutoff), "last attempt starts before the cutoff")
-		require.False(t, time.Now().After(cutoff), "the tick returns by the cutoff")
+		require.Len(t, attemptsAt, int(cutoff.Sub(netCfg.SlotStartTime(slot))/ptcDutiesRetryInterval)) // 18 with 12 s slots
+		require.WithinDuration(t, lastAttempt, attemptsAt[len(attemptsAt)-1], 0)
+		require.WithinDuration(t, lastAttempt, time.Now(), 0, "the tick returns once the last attempt fails")
 		require.False(t, store.IsEpochSet(epoch))
 
 		time.Sleep(time.Until(netCfg.SlotStartTime(slot + 1)))
 		synctest.Wait()
 		require.Empty(t, executed)
+	})
+}
+
+// Canceling the handler's context, as on shutdown, ends the retry at once rather than at the cutoff.
+func TestPTCAttestationHandler_handleTick_stopsRetryingOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+
+		idx := phase0.ValidatorIndex(7)
+		epoch := phase0.Epoch(6)
+		slot := networkconfig.TestNetwork.FirstSlotAtEpoch(epoch) + 2 // first half: no look-ahead
+		netCfg := gloasTestNetwork(0, slot)
+
+		bn := NewMockBeaconNode(ctrl)
+		bn.EXPECT().PayloadAttestationDuties(gomock.Any(), epoch, gomock.Any()).
+			Return(nil, errors.New("beacon node unavailable")).Times(3)
+
+		h := newTestPTCHandler(ctrl, netCfg, dutystore.NewDuties[gloas.PTCDuty](), bn, idx)
+
+		// Canceled while waiting to retry after the third attempt.
+		ctx, cancel := context.WithCancel(context.Background())
+		canceledAt := netCfg.SlotStartTime(slot).Add(2*ptcDutiesRetryInterval + ptcDutiesRetryInterval/2)
+		time.AfterFunc(time.Until(canceledAt), cancel)
+
+		h.handleTick(ctx, slot)
+		require.WithinDuration(t, canceledAt, time.Now(), 0, "the tick returns once canceled")
 	})
 }
 

@@ -197,9 +197,9 @@ func (h *PTCAttestationHandler) fetchDuties(ctx context.Context, epoch phase0.Ep
 
 // fetchCurrentDuties records the current epoch's duties before the slot's are scheduled. A failed fetch
 // is retried while a new attempt can still start before the slot's cutoff, since the next tick comes too
-// late for this slot; ctx bounds each attempt. This matters most in the Gloas fork slot: the epoch's
-// duties exist only from the fork on, and the beacon node may not have registered the fork by the slot's
-// first tick (Teku answers 503 until its own clock reaches it).
+// late for this slot; ctx bounds the attempts and the waits between them. This matters most in the Gloas
+// fork slot: the epoch's duties exist only from the fork on, and the beacon node may not have registered
+// the fork by the slot's first tick (Teku answers 503 until its own clock reaches it).
 func (h *PTCAttestationHandler) fetchCurrentDuties(ctx context.Context, slot phase0.Slot, epoch phase0.Epoch) {
 	if h.duties.IsEpochSet(epoch) {
 		return
