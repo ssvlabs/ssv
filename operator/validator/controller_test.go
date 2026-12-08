@@ -13,6 +13,7 @@ import (
 	"time"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/herumi/bls-eth-go-binary/bls"
@@ -1976,6 +1977,84 @@ func TestSetupRunnersGloasRoles(t *testing.T) {
 			require.Equal(t, tt.want, preferences, "proposer preferences runner")
 		})
 	}
+}
+
+// unslashableSigner reports no block as slashable. The proposer value check calls no other signer method.
+type unslashableSigner struct{ ekm.BeaconSigner }
+
+func (unslashableSigner) IsBeaconBlockSlashable(phase0.BLSPubKey, phase0.Slot) error { return nil }
+
+// ownerFeeRecipientAt answers GetFeeRecipientAt for one owner and cutoff, and fails for any other.
+type ownerFeeRecipientAt struct {
+	owner  common.Address
+	cutoff uint64
+	addr   bellatrix.ExecutionAddress
+}
+
+func (f ownerFeeRecipientAt) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	if owner != f.owner || cutoff != f.cutoff {
+		return bellatrix.ExecutionAddress{}, fmt.Errorf("unexpected owner %s or cutoff %d", owner, cutoff)
+	}
+	return f.addr, nil
+}
+
+// SetupRunners gives the proposer value check the share owner's fee recipient as of the slot's cutoff (SIP #94 §5):
+// an external Gloas bid paying it passes, one paying another address doesn't.
+func TestSetupRunnersProposerBidFeeRecipient(t *testing.T) {
+	netCfg := networkconfig.TestNetworkWithGloas(0)
+	const epoch = phase0.Epoch(3)
+	slot := netCfg.FirstSlotAtEpoch(epoch) + 5
+	owner := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	feeRecipient := bellatrix.ExecutionAddress{0xb2}
+
+	share := &types.SSVShare{
+		Share: spectypes.Share{
+			ValidatorIndex:  1,
+			ValidatorPubKey: createPubKey(byte('4')),
+			SharePubKey:     make([]byte, 48),
+		},
+		OwnerAddress: owner,
+	}
+	operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+	options := &validator.CommonOptions{
+		NetworkConfig: netCfg,
+		Signer:        unslashableSigner{},
+		FeeRecipients: ownerFeeRecipientAt{
+			owner:  owner,
+			cutoff: uint64(netCfg.EpochStartTime(epoch - 1).Unix()), // #nosec G115 -- genesis is after the Unix epoch
+			addr:   feeRecipient,
+		},
+	}
+
+	runners, err := SetupRunners(t.Context(), share, operator, nil, nil, options)
+	require.NoError(t, err)
+	proposerRunner, ok := runners[spectypes.RoleProposer].(*runner.ProposerRunner)
+	require.True(t, ok, "expected *runner.ProposerRunner")
+
+	externalBidPaying := func(addr bellatrix.ExecutionAddress) []byte {
+		block := gloas.TestingBeaconBlock(slot)
+		block.ProposerIndex = share.ValidatorIndex
+		bid := block.Body.SignedExecutionPayloadBid.Message
+		bid.BuilderIndex, bid.FeeRecipient = 3, addr
+		dataSSZ, err := (&gloas.GloasProposalData{Block: block}).Encode()
+		require.NoError(t, err)
+		value, err := (&spectypes.ProposerConsensusData{
+			Duty: spectypes.ValidatorDuty{
+				Type:           spectypes.BNRoleProposer,
+				PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+				ValidatorIndex: share.ValidatorIndex,
+				Slot:           slot,
+			},
+			Version: networkconfig.DataVersionGloas,
+			DataSSZ: dataSSZ,
+		}).Encode()
+		require.NoError(t, err)
+		return value
+	}
+
+	require.NoError(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(feeRecipient)))
+	require.ErrorContains(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(bellatrix.ExecutionAddress{0xc3})),
+		"does not match the proposer preferences")
 }
 
 func TestSetupCommitteeRunnersProposerF(t *testing.T) {
