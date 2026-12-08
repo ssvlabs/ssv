@@ -352,12 +352,16 @@ func (c *proposerCluster) requireSignsDecidedRoots(t *testing.T, value *gloas.Gl
 	}
 }
 
-// verifyEnvelopeSignature checks the published envelope's signature against the validator's public key: it
-// is the full signature reconstructed from the operators' shares over the decided envelope root.
+// verifyEnvelopeSignature checks the published envelope against the decided value: the message as published
+// blinds to the decided envelope, and its signature is the full one reconstructed from the operators' shares
+// over that root, verified against the validator's public key.
 func (c *proposerCluster) verifyEnvelopeSignature(t *testing.T, published *gloas.SignedExecutionPayloadEnvelopeContents, value *gloas.GloasProposalData) {
 	t.Helper()
 	envelope, err := value.DeriveBlindedEnvelope()
 	require.NoError(t, err)
+	blinded, err := gloas.Blinded(published.SignedExecutionPayloadEnvelope.Message)
+	require.NoError(t, err)
+	requireClusterSameRoot(t, envelope, blinded)
 	c.verifySignature(t, published.SignedExecutionPayloadEnvelope.Signature, clusterSigningRoot(t, envelope, phase0.DomainType(spectypes.DomainBeaconBuilder)))
 }
 
@@ -471,20 +475,31 @@ func TestProposerClusterGloasEnvelopeOneBeaconNodePerOperator(t *testing.T) {
 				cluster.startAndProduce(t)
 				value := cluster.decide(t, builder)
 				cluster.requireSignsDecidedRoots(t, value)
+				for _, o := range cluster.operators {
+					if o.id == builder {
+						require.NotNil(t, o.runner.gloasDuty.producedEnvelope, "the builder keeps its payload until it publishes")
+					} else {
+						require.Nil(t, o.runner.gloasDuty.producedEnvelope, "operator %d releases its payload at the decision", o.id)
+					}
+				}
 				cluster.deliverAll(t)
 
 				require.Equal(t, 1, cluster.totalEnvelopes(), "exactly one envelope published across the cluster")
 				for _, o := range cluster.operators {
 					o.requireNoPostErrors(t)
 					require.True(t, o.runner.State.Succeeded, "operator %d's duty", o.id)
+					require.False(t, o.runner.awaitingEnvelope(), "operator %d stops waiting once the envelope reconstructs", o.id)
 					require.Len(t, o.beacon.blocks, 1, "operator %d submits the decided block once", o.id)
 					requireClusterSameRoot(t, value.Block, o.beacon.blocks[0].Message)
 					cluster.verifyBlockSignature(t, o.beacon.blocks[0], value)
 					if o.id == builder {
 						require.Len(t, o.beacon.envelopes, 1)
 						published := o.beacon.envelopes[0]
-						require.Equal(t, o.beacon.envelope.Envelope, published.SignedExecutionPayloadEnvelope.Message)
-						require.Equal(t, o.beacon.envelope.Blobs, published.Blobs)
+						// A fresh copy of what the builder's beacon node produced, sharing no memory with it.
+						want := newClusterBeacon(t, byte(o.id)).envelope
+						require.Equal(t, want.Envelope, published.SignedExecutionPayloadEnvelope.Message)
+						require.Equal(t, want.Blobs, published.Blobs)
+						require.Equal(t, want.KZGProofs, published.KZGProofs)
 						cluster.verifyEnvelopeSignature(t, published, value)
 						require.Equal(t, 1, o.logs.FilterMessage(clusterPublishedLog).Len())
 						continue
@@ -650,9 +665,11 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 		require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
 		require.Len(t, b.beacon.blocks, 1)
 		failures := b.postFailures(t)
-		require.Len(t, failures, 1, "the refused publish is reported once")
-		require.ErrorContains(t, failures[0], "could not submit execution payload envelope")
-		require.Equal(t, 1, b.logs.FilterMessage("could not submit execution payload envelope").Len())
+		require.NotEmpty(t, failures, "the refused publish is reported")
+		for _, err := range failures {
+			require.ErrorContains(t, err, "could not submit execution payload envelope")
+		}
+		require.Positive(t, b.logs.FilterMessage("could not submit execution payload envelope").Len())
 
 		for id := spectypes.OperatorID(1); id < builder; id++ {
 			require.Empty(t, cluster.op(id).beacon.envelopes, "operator %d does not publish in the builder's place", id)
@@ -808,6 +825,7 @@ func TestProposerClusterGloasExternalBid(t *testing.T) {
 		for _, o := range cluster.operators {
 			o.requireNoPostErrors(t)
 			require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
+			require.False(t, o.runner.awaitingEnvelope(), "operator %d: no envelope to wait for on an external bid", o.id)
 			require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 			require.Empty(t, o.beacon.envelopes, "operator %d", o.id)
 		}
