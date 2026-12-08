@@ -583,7 +583,10 @@ func (gc *GoClient) handleProposalPreparationsOnReconnect(ctx context.Context, c
 	}
 
 	err = gc.submitProposalPreparationBatches(preparations, func(batch []*eth2apiv1.ProposalPreparation) error {
-		return client.SubmitProposalPreparations(ctx, batch)
+		start := time.Now()
+		err := client.SubmitProposalPreparations(ctx, batch)
+		recordRequest(ctx, logger, "SubmitProposalPreparations", client, http.MethodPost, false, time.Since(start), err)
+		return err
 	})
 	if err != nil {
 		logger.Warn("failed to submit proposal preparations on reconnect", zap.Error(err))
