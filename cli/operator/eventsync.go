@@ -56,13 +56,6 @@ func syncContractEvents(
 		doppelgangerHandler,
 		eventhandler.WithFullNode(),
 		eventhandler.WithLogger(logger),
-		eventhandler.WithBlockTimestamps(func(ctx context.Context, blockNumber uint64) (uint64, error) {
-			header, err := executionClient.HeaderByNumber(ctx, new(big.Int).SetUint64(blockNumber))
-			if err != nil {
-				return 0, err
-			}
-			return header.Time, nil
-		}),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to setup event data handler: %w", err)

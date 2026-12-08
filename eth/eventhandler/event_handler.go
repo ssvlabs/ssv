@@ -70,9 +70,6 @@ type EventHandler struct {
 	keyManager          ekm.KeyManager
 	doppelgangerHandler DoppelgangerProvider
 
-	// blockTimestamp resolves the timestamp of a block whose logs arrived without one (see WithBlockTimestamps).
-	blockTimestamp BlockTimestampFunc
-
 	fullNode bool
 	logger   *zap.Logger
 }
@@ -396,7 +393,7 @@ func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event 
 			return nil, nil
 		}
 
-		updated, err := eh.handleFeeRecipientAddressUpdated(ctx, txn, feeRecipientAddressUpdatedEvent)
+		updated, err := eh.handleFeeRecipientAddressUpdated(txn, feeRecipientAddressUpdatedEvent)
 		if err != nil {
 			recordEventProcessFailure(ctx, abiEvent.Name)
 
@@ -523,7 +520,7 @@ func (eh *EventHandler) processLocalEvent(ctx context.Context, txn basedb.Txn, e
 		return nil
 	case FeeRecipientAddressUpdated:
 		data := event.Data.(contract.ContractFeeRecipientAddressUpdated)
-		_, err := eh.handleFeeRecipientAddressUpdated(ctx, txn, &data)
+		_, err := eh.handleFeeRecipientAddressUpdated(txn, &data)
 		if err != nil {
 			return fmt.Errorf("handle FeeRecipientAddressUpdated: %w", err)
 		}

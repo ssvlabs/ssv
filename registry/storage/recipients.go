@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,15 +19,18 @@ import (
 
 var (
 	recipientsPrefix = []byte("recipients")
+	// recipientsHistoryPrefix holds the fee recipient changes, one key per owner and block. It must not start
+	// with "recipients/", the prefix the recipient records are listed under.
+	recipientsHistoryPrefix = []byte("recipients-history")
 )
 
 type Nonce uint16
 
 // feeRecipientHistoryRetention is how far back an owner's fee recipient changes are kept, counted from the
 // owner's newest change. Proposer preferences read the fee recipient as of a cutoff at most
-// MIN_SEED_LOOKAHEAD + 1 epochs in the past (SIP-94 §5), about 13 minutes on mainnet, so a day leaves a
-// wide margin on any network. Older changes are folded into the single entry that precedes the window.
-const feeRecipientHistoryRetention = 24 * time.Hour
+// MIN_SEED_LOOKAHEAD + 1 epochs in the past (SIP-94 §5), about 13 minutes on mainnet, so this is twice what
+// is needed there. Older changes are folded into the single entry that precedes the window.
+const feeRecipientHistoryRetention = 30 * time.Minute
 
 // ErrFeeRecipientEventsNotCovered is returned by GetFeeRecipientAt while the contract events have not been
 // processed past the cutoff: a FeeRecipientAddressUpdated event at or before it may still be unseen.
@@ -41,49 +45,48 @@ type EventBlock struct {
 }
 
 // FeeRecipientChange is one change of an owner's fee recipient, as set by a FeeRecipientAddressUpdated event.
+// It is stored under its own key (owner, block number), so recording a change writes one small entry however
+// long the owner's history is. An owner's changes within one block share the key: only the last one can be
+// the answer for a cutoff, which is a block timestamp.
 type FeeRecipientChange struct {
-	FeeRecipient bellatrix.ExecutionAddress `json:"feeRecipientAddress"`
-	BlockNumber  uint64                     `json:"blockNumber"`
-	// Timestamp is the Unix timestamp of the event's execution block. Zero means it is unknown: the change
-	// predates the history (a record written by an earlier version) or is the owner's default.
-	Timestamp uint64 `json:"timestamp"`
+	FeeRecipient bellatrix.ExecutionAddress
+	BlockNumber  uint64
+	// Timestamp is the Unix timestamp of the event's execution block. Zero means it is unknown: the entry is
+	// the value that preceded the owner's first recorded change, or the event came without a timestamp.
+	Timestamp uint64
 }
 
-func (c *FeeRecipientChange) MarshalJSON() ([]byte, error) {
-	return json.Marshal(feeRecipientChangeJSON{
-		FeeRecipient: c.FeeRecipient,
-		BlockNumber:  c.BlockNumber,
-		Timestamp:    c.Timestamp,
-	})
+const feeRecipientChangeValueLen = bellatrix.ExecutionAddressLength + 8
+
+// encodeValue returns the stored value of the change: the fee recipient, then the big-endian timestamp.
+func (c FeeRecipientChange) encodeValue() []byte {
+	value := make([]byte, feeRecipientChangeValueLen)
+	copy(value, c.FeeRecipient[:])
+	binary.BigEndian.PutUint64(value[bellatrix.ExecutionAddressLength:], c.Timestamp)
+	return value
 }
 
-func (c *FeeRecipientChange) UnmarshalJSON(input []byte) error {
-	var data feeRecipientChangeJSON
-	if err := json.Unmarshal(input, &data); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
+// decodeFeeRecipientChange decodes a history entry from its key without the history prefix (the owner, then
+// the big-endian block number) and its value.
+func decodeFeeRecipientChange(key, value []byte) (common.Address, FeeRecipientChange, error) {
+	if len(key) != common.AddressLength+8 {
+		return common.Address{}, FeeRecipientChange{}, fmt.Errorf("invalid fee recipient history key length: %d", len(key))
 	}
-	c.FeeRecipient = data.FeeRecipient
-	c.BlockNumber = data.BlockNumber
-	c.Timestamp = data.Timestamp
-	return nil
-}
-
-type feeRecipientChangeJSON struct {
-	FeeRecipient [20]byte `json:"feeRecipientAddress"`
-	BlockNumber  uint64   `json:"blockNumber"`
-	Timestamp    uint64   `json:"timestamp"`
+	if len(value) != feeRecipientChangeValueLen {
+		return common.Address{}, FeeRecipientChange{}, fmt.Errorf("invalid fee recipient history value length: %d", len(value))
+	}
+	change := FeeRecipientChange{
+		BlockNumber: binary.BigEndian.Uint64(key[common.AddressLength:]),
+		Timestamp:   binary.BigEndian.Uint64(value[bellatrix.ExecutionAddressLength:]),
+	}
+	copy(change.FeeRecipient[:], value)
+	return common.BytesToAddress(key[:common.AddressLength]), change, nil
 }
 
 // RecipientData the public data of a recipient
 type RecipientData struct {
 	Owner        common.Address             `json:"ownerAddress"`
 	FeeRecipient bellatrix.ExecutionAddress `json:"feeRecipientAddress"`
-
-	// History holds the owner's recent fee recipient changes, oldest first, so the fee recipient can be read
-	// as of a past block timestamp (see GetFeeRecipientAt). Its first entry is the value in effect before the
-	// retained changes. Empty for an owner whose fee recipient hasn't changed since the history was
-	// introduced: FeeRecipient then holds at every cutoff.
-	History []FeeRecipientChange `json:"feeRecipientHistory,omitempty"`
 
 	// Nonce: This field represents the 'ValidatorAdded Event' nonce.
 	// It serves a crucial role in protecting against replay attacks.
@@ -98,7 +101,6 @@ func (r *RecipientData) MarshalJSON() ([]byte, error) {
 	return json.Marshal(recipientDataJSON{
 		Owner:        r.Owner,
 		FeeRecipient: r.FeeRecipient,
-		History:      r.History,
 		Nonce:        r.Nonce,
 	})
 }
@@ -110,16 +112,14 @@ func (r *RecipientData) UnmarshalJSON(input []byte) error {
 	}
 	r.Owner = data.Owner
 	r.FeeRecipient = data.FeeRecipient
-	r.History = data.History
 	r.Nonce = data.Nonce
 	return nil
 }
 
 type recipientDataJSON struct {
-	Owner        common.Address       `json:"ownerAddress"`
-	FeeRecipient [20]byte             `json:"feeRecipientAddress"`
-	History      []FeeRecipientChange `json:"feeRecipientHistory,omitempty"`
-	Nonce        *Nonce               `json:"nonce"`
+	Owner        common.Address `json:"ownerAddress"`
+	FeeRecipient [20]byte       `json:"feeRecipientAddress"`
+	Nonce        *Nonce         `json:"nonce"`
 }
 
 // Recipients is the interface for managing recipients data
@@ -160,7 +160,10 @@ type recipientsStorage struct {
 	// In-memory map of all fee recipients for fast access
 	feeRecipients map[common.Address]bellatrix.ExecutionAddress
 
-	// In-memory copy of the owners' fee recipient histories; an owner without one isn't in the map.
+	// In-memory copy of the owners' fee recipient histories, oldest change first; an owner without one isn't
+	// in the map. A history's first entry is the value in effect before the changes that follow it. An owner
+	// whose fee recipient hasn't changed since the history was introduced has none: its current fee recipient
+	// then holds at every cutoff.
 	histories map[common.Address][]FeeRecipientChange
 
 	// eventCoverage is the timestamp of the latest execution block whose contract events are processed.
@@ -187,9 +190,9 @@ func NewRecipientsStorage(logger *zap.Logger, db basedb.Database, prefix []byte)
 	return rs, nil
 }
 
-// loadFromDB loads all recipients from database into memory map
+// loadFromDB loads all recipients and their fee recipient histories from database into memory
 func (s *recipientsStorage) loadFromDB() error {
-	return s.db.GetAll(RecipientsDBPrefix(s.prefix), func(i int, obj basedb.Obj) error {
+	err := s.db.GetAll(RecipientsDBPrefix(s.prefix), func(i int, obj basedb.Obj) error {
 		// Extract owner address from the key
 		// Key format after prefix: just the 20-byte owner address
 		if len(obj.Key) != bellatrix.ExecutionAddressLength {
@@ -203,9 +206,19 @@ func (s *recipientsStorage) loadFromDB() error {
 
 		// Use the owner from the decoded data for consistency
 		s.feeRecipients[recipientData.Owner] = recipientData.FeeRecipient
-		if len(recipientData.History) > 0 {
-			s.histories[recipientData.Owner] = recipientData.History
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// The keys are the owner, then the big-endian block number, so each owner's changes come oldest first.
+	return s.db.GetAll(recipientsHistoryDBPrefix(s.prefix), func(i int, obj basedb.Obj) error {
+		owner, change, err := decodeFeeRecipientChange(obj.Key, obj.Value)
+		if err != nil {
+			return err
 		}
+		s.histories[owner] = append(s.histories[owner], change)
 		return nil
 	})
 }
@@ -275,22 +288,44 @@ func (s *recipientsStorage) SetFeeRecipientEventCoverage(blockTimestamp uint64) 
 	}
 }
 
-// appendFeeRecipientChange returns history with the change appended. A history starts with the value in
-// effect before its first recorded change (previous, with an unknown timestamp), and loses the entries that
-// can no longer be the answer for a cutoff inside the retention window, which ends at the new change.
-func appendFeeRecipientChange(history []FeeRecipientChange, previous bellatrix.ExecutionAddress, change FeeRecipientChange) []FeeRecipientChange {
+// appendFeeRecipientChange records the change in the owner's history. It returns the new history, the
+// entries to store and the entries to delete from the store.
+//
+// A history starts with the value in effect before its first recorded change (previous, with an unknown
+// timestamp and block). A change in the same block as the history's last one replaces it. The history loses
+// the entries that can no longer be the answer for a cutoff inside the retention window, which ends at the new
+// change.
+func appendFeeRecipientChange(
+	history []FeeRecipientChange,
+	previous bellatrix.ExecutionAddress,
+	change FeeRecipientChange,
+) (updated, stored, removed []FeeRecipientChange) {
 	if len(history) == 0 {
 		history = []FeeRecipientChange{{FeeRecipient: previous}}
+		// A change in block 0 has the key of this entry and is stored in its place.
+		if change.BlockNumber != 0 {
+			stored = append(stored, history[0])
+		}
 	}
+	last := history[len(history)-1]
 	// Block timestamps only grow, but an unknown one is zero: don't let it sort before the entries it follows.
-	if last := history[len(history)-1]; change.Timestamp < last.Timestamp {
+	if change.Timestamp < last.Timestamp {
 		change.Timestamp = last.Timestamp
 	}
-	history = append(history, change)
+	if change.BlockNumber <= last.BlockNumber {
+		// Same block as the last change (events are saved in canonical order, so an earlier block isn't
+		// expected): the change takes its place and its key.
+		change.BlockNumber = last.BlockNumber
+		// Don't modify the slice in place: the caller's in-memory history must stay intact if storing fails.
+		history = append(history[:len(history)-1:len(history)-1], change)
+	} else {
+		history = append(history[:len(history):len(history)], change)
+	}
+	stored = append(stored, change)
 
 	retention := uint64(feeRecipientHistoryRetention / time.Second)
 	if change.Timestamp <= retention {
-		return history
+		return history, stored, nil
 	}
 	oldest := change.Timestamp - retention
 	// Keep the last entry at or before the window's start: it is the value in effect when the window opens.
@@ -301,7 +336,7 @@ func appendFeeRecipientChange(history []FeeRecipientChange, previous bellatrix.E
 		}
 		first = i
 	}
-	return history[first:]
+	return history[first:], stored, history[:first]
 }
 
 func (s *recipientsStorage) getRecipientData(r basedb.Reader, owner common.Address) (*RecipientData, bool, error) {
@@ -418,7 +453,7 @@ func (s *recipientsStorage) SaveRecipientData(rw basedb.ReadWriter, owner common
 		previous = existingData.FeeRecipient
 	}
 	recipientData.FeeRecipient = feeRecipient
-	recipientData.History = appendFeeRecipientChange(recipientData.History, previous, FeeRecipientChange{
+	history, stored, removed := appendFeeRecipientChange(s.histories[owner], previous, FeeRecipientChange{
 		FeeRecipient: feeRecipient,
 		BlockNumber:  block.Number,
 		Timestamp:    block.Timestamp,
@@ -434,9 +469,21 @@ func (s *recipientsStorage) SaveRecipientData(rw basedb.ReadWriter, owner common
 		return nil, fmt.Errorf("could not set recipient data: %w", err)
 	}
 
+	// The history is stored one entry per key, so a change costs a constant number of small writes.
+	for _, change := range removed {
+		if err = s.db.Using(rw).Delete(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber)); err != nil {
+			return nil, fmt.Errorf("could not delete fee recipient history entry: %w", err)
+		}
+	}
+	for _, change := range stored {
+		if err = s.db.Using(rw).Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
+			return nil, fmt.Errorf("could not set fee recipient history entry: %w", err)
+		}
+	}
+
 	// Update in-memory maps
 	s.feeRecipients[owner] = feeRecipient
-	s.histories[owner] = recipientData.History
+	s.histories[owner] = history
 
 	return recipientData, nil
 }
@@ -447,6 +494,11 @@ func (s *recipientsStorage) DeleteRecipientData(rw basedb.ReadWriter, owner comm
 
 	if err := s.db.Using(rw).Delete(s.prefix, buildRecipientKey(owner)); err != nil {
 		return fmt.Errorf("could not delete recipient data: %w", err)
+	}
+	for _, change := range s.histories[owner] {
+		if err := s.db.Using(rw).Delete(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber)); err != nil {
+			return fmt.Errorf("could not delete fee recipient history entry: %w", err)
+		}
 	}
 
 	// Remove from in-memory maps
@@ -462,6 +514,9 @@ func (s *recipientsStorage) DropRecipients() error {
 
 	if err := s.db.DropPrefix(RecipientsDBPrefix(s.prefix)); err != nil {
 		return fmt.Errorf("could not drop recipients prefix: %w", err)
+	}
+	if err := s.db.DropPrefix(recipientsHistoryDBPrefix(s.prefix)); err != nil {
+		return fmt.Errorf("could not drop fee recipient history prefix: %w", err)
 	}
 
 	// Clear in-memory maps. The coverage goes too: the events are about to be synced again from the start.
@@ -480,4 +535,19 @@ func RecipientsDBPrefix(storagePrefix []byte) []byte {
 // buildRecipientKey builds recipient key using recipientsPrefix & owner address, e.g. "recipients/0x00..01"
 func buildRecipientKey(owner common.Address) []byte {
 	return bytes.Join([][]byte{recipientsPrefix, owner.Bytes()}, []byte("/"))
+}
+
+// recipientsHistoryDBPrefix builds a DB prefix all fee recipient history keys are stored under.
+func recipientsHistoryDBPrefix(storagePrefix []byte) []byte {
+	return bytes.Join([][]byte{storagePrefix, recipientsHistoryPrefix, []byte("/")}, nil)
+}
+
+// buildRecipientHistoryKey builds the key of an owner's fee recipient change in a block: the history prefix,
+// the owner address and the big-endian block number, so an owner's changes are listed oldest first.
+func buildRecipientHistoryKey(owner common.Address, blockNumber uint64) []byte {
+	key := make([]byte, 0, len(recipientsHistoryPrefix)+1+common.AddressLength+8)
+	key = append(key, recipientsHistoryPrefix...)
+	key = append(key, '/')
+	key = append(key, owner.Bytes()...)
+	return binary.BigEndian.AppendUint64(key, blockNumber)
 }

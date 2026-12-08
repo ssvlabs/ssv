@@ -674,43 +674,115 @@ func TestStorage_GetFeeRecipientAt(t *testing.T) {
 
 		rd, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
 		require.NoError(t, err)
-		require.Len(t, rd.History, 2)
+		require.NotNil(t, rd)
 		rd, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 20, Timestamp: 200})
 		require.NoError(t, err)
 		require.Nil(t, rd)
 	})
 
 	t.Run("changes older than the retention fold into the entry before the window", func(t *testing.T) {
-		s, done := newRecipientStorageForTest(logger)
-		defer done()
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		defer db.Close()
+		s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
 
 		const day = 24 * 60 * 60
 		start := uint64(1_700_000_000)
 		recipientC := bellatrix.ExecutionAddress{0xc}
-		_, err := s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: start})
+		_, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: start})
 		require.NoError(t, err)
 		_, err = s.SaveRecipientData(nil, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: start + 3600})
 		require.NoError(t, err)
-		rd, err := s.SaveRecipientData(nil, owner, recipientC, storage.EventBlock{Number: 30, Timestamp: start + 2*day})
+		// The owner's address (the value before the first change) and A are older than the retention.
+		requireHistoryKeys(t, db, 2)
+		_, err = s.SaveRecipientData(nil, owner, recipientC, storage.EventBlock{Number: 30, Timestamp: start + 2*day})
 		require.NoError(t, err)
 
 		// Only the value in effect when the window opens (B) and the changes inside it (C) are left.
-		require.Len(t, rd.History, 2)
-		require.Equal(t, recipientB, rd.History[0].FeeRecipient)
-		require.Equal(t, recipientC, rd.History[1].FeeRecipient)
+		requireHistoryKeys(t, db, 2)
 
-		s.SetFeeRecipientEventCoverage(start + 3*day)
-		got, err := s.GetFeeRecipientAt(owner, start+2*day-1)
-		require.NoError(t, err)
-		require.Equal(t, recipientB, got)
-		got, err = s.GetFeeRecipientAt(owner, start+2*day)
-		require.NoError(t, err)
-		require.Equal(t, recipientC, got)
+		check := func(s storage.Recipients) {
+			s.SetFeeRecipientEventCoverage(start + 3*day)
+			got, err := s.GetFeeRecipientAt(owner, start+2*day-1)
+			require.NoError(t, err)
+			require.Equal(t, recipientB, got)
+			got, err = s.GetFeeRecipientAt(owner, start+2*day)
+			require.NoError(t, err)
+			require.Equal(t, recipientC, got)
 
-		// A cutoff before the retained history can't be answered.
-		_, err = s.GetFeeRecipientAt(owner, start)
-		require.Error(t, err)
-		require.NotErrorIs(t, err, storage.ErrFeeRecipientEventsNotCovered)
+			// A cutoff before the retained history can't be answered.
+			_, err = s.GetFeeRecipientAt(owner, start)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, storage.ErrFeeRecipientEventsNotCovered)
+		}
+		check(s)
+
+		// The history is read back the same from the database.
+		reloaded, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+		check(reloaded)
+	})
+
+	t.Run("changes in one block share an entry and the last one wins", func(t *testing.T) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		defer db.Close()
+		s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+
+		_, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+		// One transaction for the block, as the event handler does.
+		txn := db.Begin()
+		for i := range 300 {
+			recipient := bellatrix.ExecutionAddress{0xc, byte(i >> 8), byte(i)}
+			_, err = s.SaveRecipientData(txn, owner, recipient, storage.EventBlock{Number: 20, Timestamp: 200})
+			require.NoError(t, err)
+		}
+		_, err = s.SaveRecipientData(txn, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: 200})
+		require.NoError(t, err)
+		require.NoError(t, txn.Commit())
+
+		// The value before the first change, block 10 and block 20.
+		requireHistoryKeys(t, db, 3)
+
+		check := func(s storage.Recipients) {
+			s.SetFeeRecipientEventCoverage(1_000)
+			for cutoff, want := range map[uint64]bellatrix.ExecutionAddress{
+				99: ownerDefault, 100: recipientA, 199: recipientA, 200: recipientB, 500: recipientB,
+			} {
+				got, err := s.GetFeeRecipientAt(owner, cutoff)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "cutoff %d", cutoff)
+			}
+		}
+		check(s)
+		reloaded, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+		check(reloaded)
+	})
+
+	t.Run("deleting a recipient deletes its history", func(t *testing.T) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		defer db.Close()
+		s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+		require.NoError(t, err)
+
+		_, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 10, Timestamp: 100})
+		require.NoError(t, err)
+		_, err = s.SaveRecipientData(nil, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: 200})
+		require.NoError(t, err)
+		requireHistoryKeys(t, db, 3)
+
+		require.NoError(t, s.DeleteRecipientData(nil, owner))
+		requireHistoryKeys(t, db, 0)
+
+		_, err = s.SaveRecipientData(nil, owner, recipientA, storage.EventBlock{Number: 30, Timestamp: 300})
+		require.NoError(t, err)
+		require.NoError(t, s.DropRecipients())
+		requireHistoryKeys(t, db, 0)
 	})
 
 	t.Run("dropping the recipients resets the coverage", func(t *testing.T) {
@@ -727,4 +799,12 @@ func TestStorage_GetFeeRecipientAt(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ownerDefault, got)
 	})
+}
+
+// requireHistoryKeys checks how many fee recipient history entries the database holds under the "test" prefix.
+func requireHistoryKeys(t *testing.T, db basedb.Database, want int64) {
+	t.Helper()
+	count, err := db.CountPrefix([]byte("testrecipients-history/"))
+	require.NoError(t, err)
+	require.Equal(t, want, count)
 }

@@ -199,6 +199,14 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 			}
 
+			if err := fillFeeRecipientTimestamps(ctx, results, ec.headerByHash); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				errCh <- err
+				return
+			}
+
 			ec.logger.Info("fetched registry events",
 				fields.FromBlock(fromBlock),
 				fields.ToBlock(toBlock),
@@ -389,6 +397,17 @@ func (ec *ExecutionClient) HeaderByNumber(ctx context.Context, blockNumber *big.
 	recordRequest(ctx, ec.logger, "HeaderByNumber", ec, time.Since(start), err)
 	if err != nil {
 		return nil, ec.errSingleClient(fmt.Errorf("get header by block number %s: %w", blockNumber, err), "eth_getBlockByNumber")
+	}
+	return h, nil
+}
+
+// headerByHash retrieves a block header by the block's hash.
+func (ec *ExecutionClient) headerByHash(ctx context.Context, hash ethcommon.Hash) (*ethtypes.Header, error) {
+	start := time.Now()
+	h, err := ec.client.HeaderByHash(ctx, hash)
+	recordRequest(ctx, ec.logger, "HeaderByHash", ec, time.Since(start), err)
+	if err != nil {
+		return nil, ec.errSingleClient(fmt.Errorf("get header by block hash %s: %w", hash.Hex(), err), "eth_getBlockByHash")
 	}
 	return h, nil
 }

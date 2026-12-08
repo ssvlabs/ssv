@@ -1411,6 +1411,18 @@ func setupEventHandler(
 	})
 	require.NoError(t, err)
 
+	return setupEventHandlerWithDB(t, ctx, logger, network, operator, useMockCtrl, db)
+}
+
+func setupEventHandlerWithDB(
+	t *testing.T,
+	ctx context.Context,
+	logger *zap.Logger,
+	network *networkconfig.Network,
+	operator *testOperator,
+	useMockCtrl bool,
+	db basedb.Database,
+) (*EventHandler, *mocks.MockTaskExecutor, error) {
 	storageMap := ibftstorage.NewStores()
 	nodeStorage, operatorData := setupOperatorStorage(logger, db, operator)
 
@@ -1755,8 +1767,8 @@ func requireShareRemovedButSlashingDataKept(t *testing.T, eh *EventHandler, expe
 }
 
 // Processing a block moves the fee recipient event coverage to the block's timestamp, and a
-// FeeRecipientAddressUpdated event is recorded at it. When neither the block nor the log carries a timestamp,
-// the handler looks it up; a failed lookup fails the block rather than recording the change without one.
+// FeeRecipientAddressUpdated event is recorded at it. The handler looks no timestamp up: the execution client
+// delivers the logs with it.
 func TestFeeRecipientEventTimestamps(t *testing.T) {
 	logger, err := zap.NewDevelopment()
 	require.NoError(t, err)
@@ -1805,17 +1817,14 @@ func TestFeeRecipientEventTimestamps(t *testing.T) {
 	}))
 	require.Equal(t, uint64(1_100), eh.nodeStorage.FeeRecipientEventCoverage())
 
-	// No timestamp on the block or the log: it is looked up, for the event's block.
-	var lookedUp []uint64
-	eh.blockTimestamp = func(_ context.Context, blockNumber uint64) (uint64, error) {
-		lookedUp = append(lookedUp, blockNumber)
-		return 1_200, nil
-	}
+	// A log that carries its own timestamp keeps it.
+	logB := feeRecipientLog(12, recipientB)
+	logB.BlockTimestamp = 1_200
 	require.NoError(t, process(executionclient.BlockLogs{
 		BlockNumber: 12,
-		Logs:        []ethtypes.Log{feeRecipientLog(12, recipientB)},
+		Timestamp:   1_200,
+		Logs:        []ethtypes.Log{logB},
 	}))
-	require.Equal(t, []uint64{12}, lookedUp)
 
 	eh.nodeStorage.SetFeeRecipientEventCoverage(2_000)
 	for cutoff, want := range map[uint64]ethcommon.Address{
@@ -1829,15 +1838,14 @@ func TestFeeRecipientEventTimestamps(t *testing.T) {
 		require.Equal(t, want.Bytes(), got[:], "cutoff %d", cutoff)
 	}
 
-	// A failed lookup fails the block: it is not marked processed, so it is retried.
-	eh.blockTimestamp = func(context.Context, uint64) (uint64, error) { return 0, errors.New("no header") }
-	err = process(executionclient.BlockLogs{
+	// No timestamp on the block or the log (the execution client fills it in, so this is a local event): the
+	// change is recorded without one, and counts as made at the owner's last known change.
+	require.NoError(t, process(executionclient.BlockLogs{
 		BlockNumber: 13,
 		Logs:        []ethtypes.Log{feeRecipientLog(13, recipientA)},
-	})
-	require.ErrorContains(t, err, "no header")
-	lastProcessed, found, err := eh.nodeStorage.GetLastProcessedBlock(nil)
+	}))
+	got, err := eh.nodeStorage.GetFeeRecipientAt(owner, 1_200)
 	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, uint64(12), lastProcessed.Uint64())
+	require.Equal(t, recipientA.Bytes(), got[:])
+	require.Equal(t, uint64(2_000), eh.nodeStorage.FeeRecipientEventCoverage())
 }
