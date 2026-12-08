@@ -29,15 +29,15 @@ const GloasForkEpoch = phase0.Epoch(1_000_000)
 // gloasForkVersion is mainnet's GLOAS_FORK_VERSION, which Web3Signer's mainnet network carries.
 var gloasForkVersion = phase0.Version{0x07, 0x00, 0x00, 0x00}
 
-// withGloasFork returns a copy of cfg with Gloas scheduled at GloasForkEpoch. Each environment gets its own
-// copy, since SetTestCurrentEpoch moves its clock.
-func withGloasFork(cfg *common.BeaconConfig) *common.BeaconConfig {
+// WithGloasFork returns a copy of cfg with Gloas scheduled at epoch with the given fork version. Each
+// environment gets its own copy, since SetTestCurrentEpoch moves its clock.
+func WithGloasFork(cfg *common.BeaconConfig, epoch phase0.Epoch, version phase0.Version) *common.BeaconConfig {
 	withGloas := *cfg
 	withGloas.Forks = maps.Clone(cfg.Forks)
 	withGloas.Forks[spec.DataVersionGloas] = phase0.Fork{
-		Epoch:           GloasForkEpoch,
+		Epoch:           epoch,
 		PreviousVersion: cfg.Forks[spec.DataVersionFulu].CurrentVersion,
-		CurrentVersion:  gloasForkVersion,
+		CurrentVersion:  version,
 	}
 	return &withGloas
 }
@@ -83,15 +83,33 @@ type TestEnvironment struct {
 	// Operator key for validator encryption
 	operatorKey keys.OperatorPrivateKey
 
+	// Web3Signer image and the eth2 network flags it starts with
+	web3SignerImage        string
+	web3SignerNetworkFlags []string
+
 	// Context for container lifecycle
 	ctx context.Context
 }
 
-// NewTestEnvironment creates a new test environment
+// NewTestEnvironment creates a new test environment: the Web3Signer release the suites target, on mainnet
+// with Gloas scheduled at GloasForkEpoch.
 func NewTestEnvironment(ctx context.Context) (*TestEnvironment, error) {
+	return NewTestEnvironmentFor(ctx,
+		"consensys/web3signer:26.12.0",
+		[]string{"--network=mainnet", fmt.Sprintf("--Xnetwork-gloas-fork-epoch=%d", GloasForkEpoch)},
+		WithGloasFork(common.MainnetBeaconConfig, GloasForkEpoch, gloasForkVersion),
+	)
+}
+
+// NewTestEnvironmentFor creates a test environment with the given Web3Signer image, eth2 network flags and
+// beacon config. The beacon config is what the key managers use, so it must describe the same network.
+func NewTestEnvironmentFor(ctx context.Context, web3SignerImage string, web3SignerNetworkFlags []string, beaconConfig *common.BeaconConfig) (*TestEnvironment, error) {
 	env := &TestEnvironment{
-		ctx:            ctx,
-		migrationsPath: "../testdata/migrations",
+		ctx:                    ctx,
+		migrationsPath:         "../testdata/migrations",
+		web3SignerImage:        web3SignerImage,
+		web3SignerNetworkFlags: web3SignerNetworkFlags,
+		beaconConfig:           beaconConfig,
 	}
 
 	operatorKey, err := common.GenerateOperatorKey()
@@ -115,8 +133,6 @@ func NewTestEnvironment(ctx context.Context) (*TestEnvironment, error) {
 	if err := env.setupTLSCertificates(); err != nil {
 		return nil, fmt.Errorf("failed to setup TLS certificates: %w", err)
 	}
-
-	env.beaconConfig = withGloasFork(common.MainnetBeaconConfig)
 
 	return env, nil
 }

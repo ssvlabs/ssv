@@ -139,7 +139,7 @@ func (env *TestEnvironment) startWeb3Signer() error {
 
 	web3SignerReq := testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "consensys/web3signer:26.12.0",
+			Image:        env.web3SignerImage,
 			ExposedPorts: []string{"9000/tcp"},
 			Networks:     []string{env.networkName},
 			NetworkAliases: map[string][]string{
@@ -153,21 +153,20 @@ func (env *TestEnvironment) startWeb3Signer() error {
 					Target: "/certs",
 				})
 			},
-			Cmd: []string{
+			Cmd: append(append([]string{
 				"--http-listen-host=0.0.0.0",
 				"--http-host-allowlist=*",
 				"--tls-keystore-file=/certs/web3signer.p12",
 				"--tls-keystore-password-file=/certs/web3signer_password.txt",
 				"--tls-known-clients-file=/certs/web3signer_known_clients.txt",
 				"eth2",
-				"--network=mainnet",
-				fmt.Sprintf("--Xnetwork-gloas-fork-epoch=%d", GloasForkEpoch),
+			}, env.web3SignerNetworkFlags...),
 				"--slashing-protection-enabled=true",
 				fmt.Sprintf("--slashing-protection-db-url=jdbc:postgresql://postgres:5432/%s", postgresDB),
 				fmt.Sprintf("--slashing-protection-db-username=%s", postgresUser),
 				fmt.Sprintf("--slashing-protection-db-password=%s", postgresPassword),
 				"--key-manager-api-enabled=true",
-			},
+			),
 			WaitingFor: waitStrategy,
 		},
 		Started: true,
