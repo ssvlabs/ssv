@@ -234,8 +234,8 @@ func (c *ResolvedBuilderConfig) Configured() bool { return c.configured }
 // ResolveBuilderConfig validates cfg and decodes it into its runtime form in one pass: it applies every
 // builder-set check (entry cap, http(s) URLs, decodable within-limit auth data, no duplicate (URL, auth
 // data) identity, at most MaxBuilderPubKeys 48-byte builder pubkeys) and, per entry, decodes AuthData,
-// resolves the effective knobs, and computes the Identity. Decoding once here is why the §4/§5 read paths carry no parse-error branches.
-// ValidateBuilderConfig is this, discarding the result.
+// resolves the effective knobs, and computes the Identity. Decoding once here is why the §4/§5 read paths
+// carry no parse-error branches. ValidateBuilderConfig is this, discarding the result.
 func ResolveBuilderConfig(cfg BuilderConfig) (ResolvedBuilderConfig, error) {
 	if len(cfg.Entries) > MaxBuilderEntries {
 		return ResolvedBuilderConfig{}, fmt.Errorf("%d builder entries exceed the %d limit", len(cfg.Entries), MaxBuilderEntries)

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -47,13 +49,14 @@ func TestRedactBeaconAddr(t *testing.T) {
 }
 
 // A malformed address fails client construction with an error that quotes it raw; neither the returned error nor
-// the log may carry its credentials.
+// the log may carry its credentials. The error quotes the address with the user name's backslash escaped, so
+// masking the raw address would miss it.
 func TestNew_MalformedAddressOmitsCredentials(t *testing.T) {
 	const password, apiKey = "s3cret-password", "s3cret-api-key"
 
 	core, logs := observer.New(zap.DebugLevel)
 	_, err := New(t.Context(), zap.New(core), Options{
-		BeaconNodeAddr: "http://user:" + password + "@host:port/" + apiKey,
+		BeaconNodeAddr: `http://us\er:` + password + "@host:port/" + apiKey,
 		CommonTimeout:  time.Second,
 		LongTimeout:    time.Second,
 	})
@@ -84,15 +87,18 @@ func TestNew_NormalizesBeaconAddr(t *testing.T) {
 }
 
 // A transport error quotes the request URL, which holds any credential in the beacon address's path, so neither
-// a route's error nor its request log may carry it unmasked.
+// a call's error nor any log may carry it unmasked.
 func TestRequestErrorOmitsAddressPath(t *testing.T) {
 	const apiKey = "s3cret-api-key"
 	beaconNode := mocks.NewServer(nil)
 	t.Cleanup(beaconNode.Close)
-	// The beacon node sits behind the key's path and hangs up on the produce and the preferences submit, a
-	// transport error.
+	// The beacon node sits behind the key's path and hangs up on the calls below, a transport error.
+	hangUp := func(path string) bool {
+		return path == produceRoute || path == proposerPreferencesRoute ||
+			path == "/eth/v1/validator/prepare_beacon_proposer" || strings.HasPrefix(path, "/eth/v1/beacon/headers/")
+	}
 	front := httptest.NewServer(http.StripPrefix("/"+apiKey, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == produceRoute || r.URL.Path == proposerPreferencesRoute {
+		if hangUp(r.URL.Path) {
 			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 				_ = conn.Close()
 			}
@@ -113,6 +119,17 @@ func TestRequestErrorOmitsAddressPath(t *testing.T) {
 	err = client.SubmitProposerPreferences(t.Context(), testProposerPreferences()) // and wrapped as a multi-client error
 	require.ErrorContains(t, err, "EOF")
 	require.NotContains(t, err.Error(), apiKey)
+
+	_, err = client.blockRootToSlot(t.Context(), client.clients[0], phase0.Root{1}, 7, client.log) // a direct call
+	require.ErrorContains(t, err, "EOF")
+	require.NotContains(t, err.Error(), apiKey)
+
+	client.SetProposalPreparationsProvider(func() ([]*eth2apiv1.ProposalPreparation, error) {
+		return []*eth2apiv1.ProposalPreparation{{ValidatorIndex: 1}}, nil
+	})
+	client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log) // only logs its error
+	require.Equal(t, 1, logs.FilterMessage("failed to submit proposal preparations on reconnect").Len())
+
 	for _, entry := range logs.All() {
 		require.NotContains(t, fmt.Sprint(entry.Message, entry.ContextMap()), apiKey)
 	}

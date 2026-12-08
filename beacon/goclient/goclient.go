@@ -414,9 +414,10 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 	return zero, errs
 }
 
-// normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, as
-// go-eth2-client's parseAddress does, so RedactBeaconAddr can parse it as a URL. Basic-auth credentials and
-// any path prefix are preserved.
+// normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
+// any basic-auth credentials and path prefix, so RedactBeaconAddr can parse it as a URL. go-eth2-client's
+// parseAddress does the same but adds no scheme to an address starting with "http", such as a host named
+// "http-bn", so addSingleClient normalizes before handing the address over.
 func normalizeBeaconAddr(addr string) string {
 	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 		addr = "http://" + addr

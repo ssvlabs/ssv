@@ -25,10 +25,10 @@ func errMultiClient(err error, routeName string) error {
 	return fmt.Errorf("multi-client request -> %s: %w", routeName, maskRequestURL(err))
 }
 
-// maskRequestURL masks the request URL that a *url.Error in err's chain quotes, as format.RedactURL does.
-// net/http quotes the whole URL in a transport error, masking only its password, so any credential in the
-// beacon address's path or query would show. Only the text changes: the error still wraps err, so a
-// cancellation joined beside the transport error still matches errors.Is.
+// maskRequestURL masks the request URL that a *url.Error in err's chain quotes, as format.RedactURL does; any
+// other err, nil included, comes back as it is. net/http quotes the whole URL in a transport error, masking
+// only its password, so any credential in the beacon address's path or query would show. The masked error
+// still wraps err, so a cancellation joined beside the transport error still matches errors.Is.
 func maskRequestURL(err error) error {
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) {

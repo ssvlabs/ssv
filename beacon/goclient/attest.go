@@ -532,7 +532,7 @@ func (gc *GoClient) blockRootToSlot(ctx context.Context, client Client, root pha
 	recordRequest(ctx, logger, "BeaconBlockHeader", client, http.MethodGet, false, time.Since(start), err)
 
 	if err != nil {
-		return 0, fmt.Errorf("failed to fetch block header from the client: %w", err)
+		return 0, fmt.Errorf("failed to fetch block header from the client: %w", maskRequestURL(err))
 	}
 
 	if !isBlockHeaderResponseValid(blockResponse) {

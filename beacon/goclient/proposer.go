@@ -586,7 +586,7 @@ func (gc *GoClient) handleProposalPreparationsOnReconnect(ctx context.Context, c
 		start := time.Now()
 		err := client.SubmitProposalPreparations(ctx, batch)
 		recordRequest(ctx, logger, "SubmitProposalPreparations", client, http.MethodPost, false, time.Since(start), err)
-		return err
+		return maskRequestURL(err)
 	})
 	if err != nil {
 		logger.Warn("failed to submit proposal preparations on reconnect", zap.Error(err))
