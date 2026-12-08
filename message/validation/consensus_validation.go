@@ -146,6 +146,17 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 			return ErrPrepareOrCommitWithFullData
 		}
 
+		// Rule: Full data must not exceed the role's largest value at the slot's fork (maxFullDataSizeAt). Checked
+		// before hashing, so an oversized value is never hashed; this turns the rejects below into ignores for such
+		// a message, which gains a sender nothing, as none of them needs a key to pass. Ignored rather than rejected
+		// while older nodes still relay such messages; flip to reject once all nodes enforce this rule.
+		if maxSize := mv.maxFullDataSizeAt(role, slot); len(signedSSVMessage.FullData) > maxSize {
+			e := ErrFullDataTooBig
+			e.got = len(signedSSVMessage.FullData)
+			e.want = maxSize
+			return e
+		}
+
 		hashedFullData, err := specqbft.HashDataRoot(signedSSVMessage.FullData)
 		if err != nil {
 			e := ErrFullDataHash
@@ -495,6 +506,29 @@ func (mv *messageValidator) maxRound(role spectypes.RunnerRole) (specqbft.Round,
 		return 0, fmt.Errorf("unknown role")
 	}
 	return maxRound, nil
+}
+
+// maxFullDataSizeAt returns the largest FullData a role's consensus message may carry at slot: FullData's cap before
+// Gloas, and the role's largest value from Gloas on (see the consensus-value constants).
+func (mv *messageValidator) maxFullDataSizeAt(role spectypes.RunnerRole, slot phase0.Slot) int {
+	if !mv.netCfg.IsGloasAtSlot(slot) {
+		return maxFullDataSize
+	}
+	switch role {
+	case spectypes.RoleCommittee:
+		return gloasCommitteeValueSize
+	case spectypes.RoleProposer:
+		return maxGloasProposerValueSize
+	case spectypes.RoleAggregatorCommittee:
+		return maxGloasAggregatorCommitteeValueSize
+	case ssvtypes.RoleAggregator:
+		return maxGloasAggregatorValueSize
+	case ssvtypes.RoleSyncCommitteeContribution:
+		return maxSyncCommitteeContributionValueSize
+	default:
+		// A role without consensus: its consensus messages are rejected (ErrUnexpectedConsensusMessage).
+		return maxFullDataSize
+	}
 }
 
 func (mv *messageValidator) estimatedRoundAt(role spectypes.RunnerRole, slot phase0.Slot, timeIntoSlot time.Duration) (specqbft.Round, error) {
