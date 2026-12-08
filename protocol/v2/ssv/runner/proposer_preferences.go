@@ -656,8 +656,8 @@ const (
 // proposerPreferencesGasLimit is the target gas limit of the proposer preference for a proposal in epoch, in SIP-94
 // §5's order: the operator's configured gas limit (ExperimentalGasLimit) when set; otherwise the SSV network config's
 // gas-limit schedule entry for the proposal's epoch (not the current one: preferences are emitted ahead, possibly
-// across an entry); otherwise DefaultGasLimit. A configured value above the schedule is warned about once,
-// node-wide, at startup (validator.NewController), not here per duty.
+// across an entry); otherwise DefaultGasLimit. A configured value that differs from the schedule is warned about
+// once, node-wide, at startup (validator.NewController), not here per duty.
 //
 // A cluster's operators threshold-sign the preference without a consensus round, so they must all arrive at the same
 // value. The schedule therefore comes only from the SSV network config, never from the beacon node: beacon clients

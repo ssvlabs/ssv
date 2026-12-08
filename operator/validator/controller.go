@@ -192,7 +192,7 @@ type Controller struct {
 func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 	logger.Debug("setting up validator controller")
 	if !options.ExporterMode && options.NetworkConfig != nil {
-		warnGasLimitAboveSchedule(logger, options.NetworkConfig, options.GasLimit)
+		warnGasLimitDiffersFromSchedule(logger, options.NetworkConfig, options.GasLimit)
 	}
 
 	// lookup in a map that holds all relevant operators

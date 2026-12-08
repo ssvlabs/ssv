@@ -590,7 +590,9 @@ func TestProposerPreferencesSlotRunner_buildFallsBackToLastDependentRoot(t *test
 }
 
 // The target gas limit (EIP-8261): the operator's configured value always wins, even above the schedule; otherwise
-// the SSV config's schedule value for the proposal slot's epoch — not the current one; otherwise DefaultGasLimit.
+// the SSV config's schedule value for the proposal slot's epoch — not the current one; otherwise 36M. The default
+// cases name the literal, not DefaultGasLimit: with no schedule entry active every client in a cluster has to sign
+// the same value, so a change to the constant (which is also the validator-registration default) must fail here.
 func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 	keySet := spectestingutils.Testing4SharesSet()
 	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
@@ -626,9 +628,9 @@ func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 		proposalSlot phase0.Slot
 		want         uint64
 	}{
-		"no schedule, not configured: default":                {cfg: cloneTestNetworkConfig(), proposalSlot: firstScheduledSlot, want: DefaultGasLimit},
+		"no schedule, not configured: default":                {cfg: cloneTestNetworkConfig(), proposalSlot: firstScheduledSlot, want: 36_000_000},
 		"no schedule, configured: configured":                 {cfg: cloneTestNetworkConfig(), configured: 45_000_000, proposalSlot: firstScheduledSlot, want: 45_000_000},
-		"proposal epoch before the entry: default":            {cfg: withSchedule, proposalSlot: firstScheduledSlot - 1, want: DefaultGasLimit},
+		"proposal epoch before the entry: default":            {cfg: withSchedule, proposalSlot: firstScheduledSlot - 1, want: 36_000_000},
 		"proposal epoch at the entry: scheduled":              {cfg: withSchedule, proposalSlot: firstScheduledSlot, want: scheduled},
 		"proposal epoch after the entry: scheduled":           {cfg: withSchedule, proposalSlot: firstScheduledSlot + 100, want: scheduled},
 		"configured below the schedule: configured":           {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot, want: 60_000_000},

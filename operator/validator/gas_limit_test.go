@@ -16,7 +16,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner/keys"
 )
 
-func TestWarnGasLimitAboveSchedule(t *testing.T) {
+func TestWarnGasLimitDiffersFromSchedule(t *testing.T) {
 	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
 	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Network {
 		ssvCfg := *networkconfig.TestNetwork.SSV
@@ -26,50 +26,75 @@ func TestWarnGasLimitAboveSchedule(t *testing.T) {
 	past := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 60_000_000}
 	upcoming := networkconfig.GasLimitScheduleEntry{Epoch: now + 10, GasLimit: 100_000_000}
 	superseded := networkconfig.GasLimitScheduleEntry{Epoch: now - 20, GasLimit: 30_000_000}
+	fromUpcoming := "from epoch " + itoa(uint64(upcoming.Epoch)) + ": 100000000"
 
 	tests := map[string]struct {
 		cfg        *networkconfig.Network
 		configured uint64
+		differing  []string
 		exceeded   []string
 	}{
 		"not configured":                   {cfg: withSchedule(past), configured: 0},
 		"no schedule":                      {cfg: withSchedule(), configured: 300_000_000},
 		"no network config":                {configured: 300_000_000},
-		"at or below every value":          {cfg: withSchedule(past, upcoming), configured: 60_000_000},
-		"a superseded entry doesn't count": {cfg: withSchedule(superseded, past), configured: 45_000_000},
+		"equal to the only value":          {cfg: withSchedule(past), configured: 60_000_000},
+		"a superseded entry doesn't count": {cfg: withSchedule(superseded, past), configured: 60_000_000},
+		"equal to the current value, below an upcoming one": {
+			cfg: withSchedule(past, upcoming), configured: 60_000_000,
+			differing: []string{fromUpcoming},
+		},
+		// The pre-schedule default, set explicitly: operators who leave the gas limit unset sign the scheduled value.
+		"below the current value": {
+			cfg: withSchedule(past), configured: 36_000_000,
+			differing: []string{"current: 60000000"},
+		},
+		"before the first entry, differs from it": {
+			cfg: withSchedule(upcoming), configured: 36_000_000,
+			differing: []string{fromUpcoming},
+		},
 		"above the current value": {
 			cfg: withSchedule(past, upcoming), configured: 80_000_000,
-			exceeded: []string{"current: 60000000"},
+			differing: []string{"current: 60000000", fromUpcoming},
+			exceeded:  []string{"current: 60000000"},
 		},
 		"above an upcoming value only": {
 			cfg: withSchedule(networkconfig.GasLimitScheduleEntry{Epoch: past.Epoch, GasLimit: 200_000_000}, upcoming), configured: 150_000_000,
-			exceeded: []string{"from epoch " + itoa(uint64(upcoming.Epoch)) + ": 100000000"},
+			differing: []string{"current: 200000000", fromUpcoming},
+			exceeded:  []string{fromUpcoming},
 		},
 		"above both": {
 			cfg: withSchedule(past, upcoming), configured: 300_000_000,
-			exceeded: []string{"current: 60000000", "from epoch " + itoa(uint64(upcoming.Epoch)) + ": 100000000"},
+			differing: []string{"current: 60000000", fromUpcoming},
+			exceeded:  []string{"current: 60000000", fromUpcoming},
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
-			warnGasLimitAboveSchedule(zap.New(core), tt.cfg, tt.configured)
-			if tt.exceeded == nil {
+			warnGasLimitDiffersFromSchedule(zap.New(core), tt.cfg, tt.configured)
+			if tt.differing == nil {
 				require.Zero(t, logs.Len())
 				return
 			}
 			require.Equal(t, 1, logs.Len())
 			entry := logs.All()[0]
 			require.Equal(t, zapcore.WarnLevel, entry.Level)
-			require.Contains(t, entry.Message, "exceeds the network's scheduled gas limit")
+			require.Contains(t, entry.Message, "has to configure the same value")
 			require.EqualValues(t, tt.configured, entry.ContextMap()["configured_gas_limit"])
+			require.Equal(t, toAny(tt.differing), entry.ContextMap()["differing_schedule_entries"])
+			if tt.exceeded == nil {
+				require.Contains(t, entry.Message, "differs from the network's scheduled gas limit")
+				require.NotContains(t, entry.ContextMap(), "exceeded_schedule_entries")
+				return
+			}
+			require.Contains(t, entry.Message, "exceeds the network's scheduled gas limit")
 			require.Equal(t, toAny(tt.exceeded), entry.ContextMap()["exceeded_schedule_entries"])
 		})
 	}
 }
 
 // The warning is node-wide: NewController emits it once, with the node's logger.
-func TestNewController_WarnsAboutGasLimitAboveSchedule(t *testing.T) {
+func TestNewController_WarnsAboutGasLimitDifferingFromSchedule(t *testing.T) {
 	operatorDataStore := operatordatastore.New(buildOperatorData(1, "67Ce5c69260bd819B4e0AD13f4b873074D479811"))
 	operatorSigner, err := keys.GeneratePrivateKey()
 	require.NoError(t, err)
