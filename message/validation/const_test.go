@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	bitfield "github.com/OffchainLabs/go-bitfield"
+	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
 	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
@@ -32,21 +33,25 @@ func TestSizeCapsCoverSpecWorstCase(t *testing.T) {
 	require.GreaterOrEqual(t, MaxEncodedMsgSize, maxmsgsize.MaxSizeSignedSSVMessageFromQBFTWith2Justification)
 }
 
-// TestConsensusValueSizes pins const.go's consensus-value sizes by building each role's largest value at a Gloas
-// slot, and decodes the capped roles' values as their value checks do. If this fails after a spec or go-eth2-client
-// bump, re-derive the corresponding const.go values.
+// TestConsensusValueSizes pins const.go's consensus-value sizes by building each role's largest value at any fork,
+// and decodes the capped roles' values as their value checks do. If this fails after a spec or go-eth2-client bump,
+// re-derive the corresponding const.go values.
 func TestConsensusValueSizes(t *testing.T) {
 	t.Run("ssv-spec sizes", func(t *testing.T) {
 		require.Equal(t, maxmsgsize.MaxSizeFullConsensusData, maxFullDataSize)
 		require.Equal(t, maxmsgsize.MaxSizeFullConsensusData-maxmsgsize.MaxSizeDataSSZ, proposerConsensusDataOverhead)
 		require.Equal(t, maxmsgsize.MaxSizeAggregatedAttestation, maxAggregatedAttestationSize)
-		require.Equal(t, maxmsgsize.MaxSizeBeaconVote, gloasCommitteeValueSize)
+		require.Equal(t, maxmsgsize.MaxSizeBeaconVote, maxCommitteeValueSize)
 	})
 
 	t.Run("committee", func(t *testing.T) {
-		encoded, err := (&gloas.GloasBeaconVote{Source: &phase0.Checkpoint{}, Target: &phase0.Checkpoint{}}).Encode()
+		gloasVote, err := (&gloas.GloasBeaconVote{Source: &phase0.Checkpoint{}, Target: &phase0.Checkpoint{}}).Encode()
 		require.NoError(t, err)
-		require.Len(t, encoded, gloasCommitteeValueSize)
+		require.Len(t, gloasVote, maxCommitteeValueSize)
+
+		preGloasVote, err := (&ssvtypes.PreGloasBeaconVote{Source: &phase0.Checkpoint{}, Target: &phase0.Checkpoint{}}).Encode()
+		require.NoError(t, err)
+		require.Len(t, preGloasVote, 112)
 	})
 
 	t.Run("proposer", func(t *testing.T) {
@@ -62,34 +67,50 @@ func TestConsensusValueSizes(t *testing.T) {
 
 		// The deposit requests the cap leaves room for: the ~30,900 const.go cites. One more puts the value past
 		// the cap.
-		const room = (maxGloasProposerValueSize - proposerConsensusDataOverhead - maxGloasProposalDataSizeWithoutDepositRequests) / gloasDepositRequestSize
+		const room = (maxProposerValueSize - proposerConsensusDataOverhead - maxGloasProposalDataSizeWithoutDepositRequests) / gloasDepositRequestSize
 		require.Equal(t, 30907, room)
-		require.LessOrEqual(t, len(largestProposerConsensusData(t, spectypes.BNRoleProposer, proposal(room))), maxGloasProposerValueSize)
-		require.Greater(t, proposerConsensusDataOverhead+len(proposal(room+1)), maxGloasProposerValueSize)
+		value := largestProposerConsensusData(t, spectypes.BNRoleProposer, networkconfig.DataVersionGloas, proposal(room))
+		require.LessOrEqual(t, len(value), maxProposerValueSize)
+		require.Greater(t, proposerConsensusDataOverhead+len(proposal(room+1)), maxProposerValueSize)
 	})
 
 	t.Run("aggregator committee", func(t *testing.T) {
 		// FullData's cap is the value's bound: its own ssz-max is above it.
-		require.Greater(t, maxmsgsize.MaxSizeAggregatorCommitteeConsensusData, maxGloasAggregatorCommitteeValueSize)
+		require.Greater(t, maxmsgsize.MaxSizeAggregatorCommitteeConsensusData, maxAggregatorCommitteeValueSize)
 	})
 
 	t.Run("legacy aggregator", func(t *testing.T) {
-		// An aggregate at ssv-spec's bound: its aggregation bits take all but the attestation's 236 fixed bytes.
+		value := func(version spec.DataVersion, aggregateAndProof interface{ MarshalSSZ() ([]byte, error) }) []byte {
+			dataSSZ, err := aggregateAndProof.MarshalSSZ()
+			require.NoError(t, err)
+			encoded := largestProposerConsensusData(t, spectypes.BNRoleAggregator, version, dataSSZ)
+			cd := &spectypes.ProposerConsensusData{}
+			require.NoError(t, cd.Decode(encoded))
+			_, _, err = ssvtypes.GetAggregateAndProof(cd)
+			require.NoError(t, err)
+			return encoded
+		}
+
+		// Before Gloas, the aggregate's type holds it to the beacon chain's largest, well under the cap.
+		electraAggregateAndProof := func(bits uint64) *electra.AggregateAndProof {
+			return &electra.AggregateAndProof{Aggregate: &electra.Attestation{
+				AggregationBits: bitfield.NewBitlist(bits),
+				Data:            emptyAttestationData(),
+				CommitteeBits:   bitfield.NewBitvector64(),
+			}}
+		}
+		require.Less(t, len(value(spec.DataVersionFulu, electraAggregateAndProof(maxBeaconChainAttesters))), maxAggregatorValueSize)
+		_, err := electraAggregateAndProof(maxBeaconChainAttesters + 1).MarshalSSZ()
+		require.Error(t, err)
+
+		// From Gloas on, only the cap holds it: an aggregate at ssv-spec's bound, its aggregation bits taking all but
+		// the attestation's 236 fixed bytes, makes the largest value.
 		aggregate := largestGloasAggregate()
 		aggregate.AggregationBits = bitfield.NewBitlist(8*(maxAggregatedAttestationSize-236) - 1)
 		encodedAggregate, err := aggregate.MarshalSSZ()
 		require.NoError(t, err)
 		require.Len(t, encodedAggregate, maxAggregatedAttestationSize)
-
-		aggregateAndProof, err := (&eth2gloas.AggregateAndProof{Aggregate: aggregate}).MarshalSSZ()
-		require.NoError(t, err)
-		value := largestProposerConsensusData(t, spectypes.BNRoleAggregator, aggregateAndProof)
-		require.Len(t, value, maxGloasAggregatorValueSize)
-
-		cd := &spectypes.ProposerConsensusData{}
-		require.NoError(t, cd.Decode(value))
-		_, _, err = ssvtypes.GetAggregateAndProof(cd)
-		require.NoError(t, err)
+		require.Len(t, value(networkconfig.DataVersionGloas, &eth2gloas.AggregateAndProof{Aggregate: aggregate}), maxAggregatorValueSize)
 	})
 
 	t.Run("legacy sync committee contribution", func(t *testing.T) {
@@ -99,9 +120,9 @@ func TestConsensusValueSizes(t *testing.T) {
 			}))
 			return &c
 		}
-		dataSSZ, err := contributions(13).MarshalSSZ()
+		dataSSZ, err := contributions(maxSyncCommitteeContributions).MarshalSSZ()
 		require.NoError(t, err)
-		value := largestProposerConsensusData(t, spectypes.BNRoleSyncCommitteeContribution, dataSSZ)
+		value := largestProposerConsensusData(t, spectypes.BNRoleSyncCommitteeContribution, spec.DataVersionFulu, dataSSZ)
 		require.Len(t, value, maxSyncCommitteeContributionValueSize)
 
 		cd := &spectypes.ProposerConsensusData{}
@@ -109,8 +130,8 @@ func TestConsensusValueSizes(t *testing.T) {
 		_, err = ssvtypes.GetSyncCommitteeContributions(cd)
 		require.NoError(t, err)
 
-		// 13 is the most the type holds.
-		_, err = contributions(14).MarshalSSZ()
+		// The type holds no more.
+		_, err = contributions(maxSyncCommitteeContributions + 1).MarshalSSZ()
 		require.Error(t, err)
 	})
 }
@@ -196,12 +217,12 @@ func largestGloasProposal(depositRequests int) *gloas.GloasProposalData {
 	return &gloas.GloasProposalData{Block: &gloas.BeaconBlock{Body: body}}
 }
 
-// largestProposerConsensusData encodes a Gloas ProposerConsensusData of the given duty role around dataSSZ, with
-// its duty at the largest (13 sync committee indices).
-func largestProposerConsensusData(t *testing.T, role spectypes.BeaconRole, dataSSZ []byte) []byte {
+// largestProposerConsensusData encodes a ProposerConsensusData of the given duty role and version around dataSSZ,
+// with its duty at the largest (13 sync committee indices).
+func largestProposerConsensusData(t *testing.T, role spectypes.BeaconRole, version spec.DataVersion, dataSSZ []byte) []byte {
 	cd := &spectypes.ProposerConsensusData{
 		Duty:    spectypes.ValidatorDuty{Type: role, ValidatorSyncCommitteeIndices: make([]uint64, 13)},
-		Version: networkconfig.DataVersionGloas,
+		Version: version,
 		DataSSZ: dataSSZ,
 	}
 	encoded, err := cd.Encode()

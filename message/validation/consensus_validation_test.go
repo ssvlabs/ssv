@@ -244,14 +244,14 @@ func TestMessageValidator_roundBelongsToAllowedSpread(t *testing.T) {
 	}
 }
 
-// At Gloas slots, a consensus message's full data is held to its role's largest value: checked before hashing, and
-// ignored rather than rejected. Before Gloas, FullData's cap is the only bound.
+// A consensus message's full data is held to its role's largest value at any fork: checked before hashing, and
+// ignored rather than rejected.
 func TestValidateConsensusMessageSemantics_FullDataSize(t *testing.T) {
 	const gloasEpoch = 100
 	gloasCfg := networkconfig.TestNetworkWithGloas(gloasEpoch)
 	validatorWithBoole := func(boole phase0.Epoch) *messageValidator {
 		ssvCfg := *gloasCfg.SSV
-		ssvCfg.Forks = networkconfig.SSVForks{Boole: boole}
+		ssvCfg.Forks.Boole = boole
 		return &messageValidator{netCfg: &networkconfig.Network{Beacon: gloasCfg.Beacon, SSV: &ssvCfg}}
 	}
 	// The legacy aggregator roles run only before the Boole fork, the aggregator committee only after it.
@@ -287,12 +287,11 @@ func TestValidateConsensusMessageSemantics_FullDataSize(t *testing.T) {
 		size      int
 		wantLimit int // 0 if the message passes
 	}{
-		{"committee at its largest value", preBoole, spectypes.RoleCommittee, gloasSlot, gloasCommitteeValueSize, 0},
-		{"committee over its largest value", preBoole, spectypes.RoleCommittee, gloasSlot, gloasCommitteeValueSize + 1, gloasCommitteeValueSize},
-		{"committee before gloas", preBoole, spectypes.RoleCommittee, preGloasSlot, gloasCommitteeValueSize + 1, 0},
-		{"legacy aggregator at its largest value", preBoole, ssvtypes.RoleAggregator, gloasSlot, maxGloasAggregatorValueSize, 0},
-		{"legacy aggregator over its largest value", preBoole, ssvtypes.RoleAggregator, gloasSlot, maxGloasAggregatorValueSize + 1, maxGloasAggregatorValueSize},
-		{"legacy aggregator before gloas", preBoole, ssvtypes.RoleAggregator, preGloasSlot, maxGloasAggregatorValueSize + 1, 0},
+		{"committee at its largest value", preBoole, spectypes.RoleCommittee, gloasSlot, maxCommitteeValueSize, 0},
+		{"committee over its largest value", preBoole, spectypes.RoleCommittee, gloasSlot, maxCommitteeValueSize + 1, maxCommitteeValueSize},
+		{"committee over its largest value before gloas", preBoole, spectypes.RoleCommittee, preGloasSlot, maxCommitteeValueSize + 1, maxCommitteeValueSize},
+		{"legacy aggregator at its largest value", preBoole, ssvtypes.RoleAggregator, gloasSlot, maxAggregatorValueSize, 0},
+		{"legacy aggregator over its largest value", preBoole, ssvtypes.RoleAggregator, gloasSlot, maxAggregatorValueSize + 1, maxAggregatorValueSize},
 		{"legacy sync committee contribution at its largest value", preBoole, ssvtypes.RoleSyncCommitteeContribution, gloasSlot, maxSyncCommitteeContributionValueSize, 0},
 		{"legacy sync committee contribution over its largest value", preBoole, ssvtypes.RoleSyncCommitteeContribution, gloasSlot, maxSyncCommitteeContributionValueSize + 1, maxSyncCommitteeContributionValueSize},
 		{"proposer at full data's cap", preBoole, spectypes.RoleProposer, gloasSlot, maxFullDataSize, 0},
@@ -314,19 +313,27 @@ func TestValidateConsensusMessageSemantics_FullDataSize(t *testing.T) {
 	}
 
 	t.Run("decided message over its largest value", func(t *testing.T) {
-		signed, msg := proposal(spectypes.RoleCommittee, gloasSlot, make([]byte, gloasCommitteeValueSize+1))
+		signed, msg := proposal(spectypes.RoleCommittee, gloasSlot, make([]byte, maxCommitteeValueSize+1))
 		signed.OperatorIDs = []spectypes.OperatorID{1, 2, 3}
 		msg.MsgType = specqbft.CommitMsgType
 		require.ErrorIs(t, preBoole.validateConsensusMessageSemantics(signed, msg, committee), ErrFullDataTooBig)
 	})
 
+	// A root that is not the full data's hash, which hashing the full data would reject (ErrInvalidHash).
+	wrongRoot := [32]byte{1}
+
 	t.Run("oversized full data is not hashed", func(t *testing.T) {
-		// A root that is not the full data's hash would be rejected (ErrInvalidHash) if the full data were hashed.
-		signed, msg := proposal(spectypes.RoleCommittee, gloasSlot, make([]byte, gloasCommitteeValueSize+1))
-		msg.Root = [32]byte{1}
+		signed, msg := proposal(spectypes.RoleCommittee, gloasSlot, make([]byte, maxCommitteeValueSize+1))
+		msg.Root = wrongRoot
 		require.ErrorIs(t, preBoole.validateConsensusMessageSemantics(signed, msg, committee), ErrFullDataTooBig)
 
-		signed.FullData = signed.FullData[:gloasCommitteeValueSize]
+		signed.FullData = signed.FullData[:maxCommitteeValueSize]
 		require.ErrorIs(t, preBoole.validateConsensusMessageSemantics(signed, msg, committee), ErrInvalidHash)
+	})
+
+	t.Run("full data of a role without consensus is not hashed", func(t *testing.T) {
+		signed, msg := proposal(spectypes.RoleVoluntaryExit, gloasSlot, make([]byte, maxFullDataSize))
+		msg.Root = wrongRoot
+		require.ErrorIs(t, preBoole.validateConsensusMessageSemantics(signed, msg, committee), ErrUnexpectedConsensusMessage)
 	})
 }

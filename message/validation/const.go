@@ -98,10 +98,10 @@ const (
 	maxEncodedPartialSignatureSize = maxPartialSignatureMsgsSize + maxPartialSignatureMsgsSize/encodingOverheadDivisor + 4
 )
 
-// Consensus values (SignedSSVMessage.FullData). Before Gloas, FullData's ssz-max is their only bound: message
-// validation does not decode them. From Gloas on, a block's lists and an attestation's aggregation bits are
-// progressive (EIP-7916, EIP-7688), so decoding would not bound them either, and each role's FullData is held to the
-// role's largest value (maxFullDataSizeAt). const_test.go builds each largest value and pins these sizes.
+// Consensus values (SignedSSVMessage.FullData). Message validation does not decode them, and from Gloas on decoding
+// would not bound a block or an aggregate anyway: their lists and aggregation bits are progressive (EIP-7916,
+// EIP-7688). So validation holds each role's FullData to the role's largest value at any fork (maxFullDataSizeFor),
+// within FullData's own ssz-max. const_test.go builds the largest values and pins these sizes.
 const (
 	// maxFullDataSize is SignedSSVMessage.FullData's ssz-max.
 	maxFullDataSize = 8388836
@@ -110,34 +110,39 @@ const (
 	// (13 sync committee indices).
 	proposerConsensusDataOverhead = 228
 
-	// gloasCommitteeValueSize is the committee's Gloas value: a fixed-size BeaconVote.
-	gloasCommitteeValueSize = 120
+	// maxCommitteeValueSize is the committee's value: a BeaconVote, 120 bytes from Gloas on and 112 before.
+	maxCommitteeValueSize = 120
 
-	// maxGloasProposerValueSize keeps FullData's cap. The largest Gloas proposal (every list of the block at its
-	// limit, every attestation and attester slashing at the beacon chain's largest) encodes in
+	// maxProposerValueSize keeps FullData's cap, which ssv-spec sized for a pre-Gloas block and its execution
+	// payload. A Gloas block carries a bid instead: the largest Gloas proposal (every list of the block at its limit,
+	// every attestation and attester slashing at the beacon chain's largest) encodes in
 	// maxGloasProposalDataSizeWithoutDepositRequests bytes, plus gloasDepositRequestSize per deposit request of the
-	// parent payload: Gloas sets no limit on those (gas does), and the proposer does not choose them. The cap fits
-	// ~30,900 of them; a tighter one would let anyone who floods a payload with deposits make the next proposer's
-	// cluster miss its slot.
-	maxGloasProposerValueSize                      = maxFullDataSize
+	// parent payload. Gloas sets no limit on those (gas does) and the proposer does not choose them: the cap fits
+	// ~30,900 of them, and a tighter one would let anyone who floods a payload with deposits make the next
+	// proposer's cluster miss its slot.
+	maxProposerValueSize                           = maxFullDataSize
 	maxGloasProposalDataSizeWithoutDepositRequests = 2454408
 	gloasDepositRequestSize                        = 192
 
-	// maxGloasAggregatorCommitteeValueSize keeps FullData's cap, which is below the value's own ssz-max.
-	maxGloasAggregatorCommitteeValueSize = maxFullDataSize
+	// maxAggregatorCommitteeValueSize keeps FullData's cap, which is below the value's own ssz-max.
+	maxAggregatorCommitteeValueSize = maxFullDataSize
 
 	// maxAggregatedAttestationSize is ssv-spec's bound on an aggregate (AggregatedAttestations' ssz-max): well above
 	// the beacon chain's largest (16621 bytes), as a Gloas aggregate's aggregation bits are a progressive bitlist.
 	maxAggregatedAttestationSize = 131308
 
-	// maxGloasAggregatorValueSize is the legacy aggregator's Gloas value: a ProposerConsensusData holding a Gloas
-	// AggregateAndProof (aggregator index, aggregate offset and selection proof, then the aggregate). Neither the
-	// aggregate's type nor the value check bounds the aggregate, so it gets ssv-spec's bound.
-	maxGloasAggregatorValueSize = proposerConsensusDataOverhead + 8 + 4 + 96 + maxAggregatedAttestationSize
+	// maxAggregatorValueSize is the legacy aggregator's value: a ProposerConsensusData holding an AggregateAndProof
+	// (aggregator index, aggregate offset and selection proof, then the aggregate). Before Gloas the aggregate's type
+	// bounds it far lower; from Gloas on neither its type nor the value check does, so it gets ssv-spec's bound.
+	maxAggregatorValueSize = proposerConsensusDataOverhead + validatorIndexSize + 4 + 96 + maxAggregatedAttestationSize
+
+	// maxSyncCommitteeContributions is the most contributions the legacy sync committee contribution's value holds.
+	maxSyncCommitteeContributions = 13
 
 	// maxSyncCommitteeContributionValueSize is the legacy sync committee contribution's value: a
-	// ProposerConsensusData holding up to 13 contributions (offset, selection proof, SyncCommitteeContribution).
-	maxSyncCommitteeContributionValueSize = proposerConsensusDataOverhead + 13*(4+96+160)
+	// ProposerConsensusData holding its contributions, each an offset, a selection proof and a
+	// SyncCommitteeContribution.
+	maxSyncCommitteeContributionValueSize = proposerConsensusDataOverhead + maxSyncCommitteeContributions*(4+96+160)
 )
 
 const (

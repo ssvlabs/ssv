@@ -27,13 +27,13 @@ func (e Error) Error() string {
 	sb.WriteString(e.text)
 
 	if e.got != nil {
-		sb.WriteString(fmt.Sprintf(", got %v", e.got))
+		fmt.Fprintf(&sb, ", got %v", e.got)
 	}
 	if e.want != nil {
-		sb.WriteString(fmt.Sprintf(", want %v", e.want))
+		fmt.Fprintf(&sb, ", want %v", e.want)
 	}
 	if e.innerErr != nil {
-		sb.WriteString(fmt.Sprintf(": %s", e.innerErr.Error()))
+		fmt.Fprintf(&sb, ": %s", e.innerErr.Error())
 	}
 
 	return sb.String()

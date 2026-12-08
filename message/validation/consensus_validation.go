@@ -123,6 +123,16 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		return e
 	}
 
+	// Rule: Duty role has consensus (true except for ValidatorRegistration, VoluntaryExit, PTC
+	// attestation, and proposer preferences). Checked before the full data rules, so such a message's
+	// full data is never hashed.
+	if role == ssvtypes.RoleValidatorRegistration || role == spectypes.RoleVoluntaryExit ||
+		role == spectypes.RolePTCAttester || role == spectypes.RoleProposerPreferences {
+		e := ErrUnexpectedConsensusMessage
+		e.got = ssvtypes.RunnerRoleToString(role)
+		return e
+	}
+
 	if len(signers) > 1 {
 		// Rule: Decided msg with different type than Commit
 		if msgType != specqbft.CommitMsgType {
@@ -146,11 +156,12 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 			return ErrPrepareOrCommitWithFullData
 		}
 
-		// Rule: Full data must not exceed the role's largest value at the slot's fork (maxFullDataSizeAt). Checked
-		// before hashing, so an oversized value is never hashed; this turns the rejects below into ignores for such
-		// a message, which gains a sender nothing, as none of them needs a key to pass. Ignored rather than rejected
-		// while older nodes still relay such messages; flip to reject once all nodes enforce this rule.
-		if maxSize := mv.maxFullDataSizeAt(role, slot); len(signedSSVMessage.FullData) > maxSize {
+		// Rule: Full data must not exceed its role's largest value at any fork (maxFullDataSizeFor). Checked before
+		// its SHA-256, and ignored rather than rejected while older nodes still relay such messages (flip to reject
+		// once all nodes enforce this rule). For an oversized message this makes every later reject, the leader,
+		// duplicate and signature ones included, an ignore, which gains a sender nothing: one without a key can have
+		// any message ignored anyway (e.g. with a wrong domain).
+		if maxSize := maxFullDataSizeFor(role); len(signedSSVMessage.FullData) > maxSize {
 			e := ErrFullDataTooBig
 			e.got = len(signedSSVMessage.FullData)
 			e.want = maxSize
@@ -179,15 +190,6 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 	if consensusMessage.Round == specqbft.NoRound {
 		e := ErrZeroRound
 		e.got = specqbft.NoRound
-		return e
-	}
-
-	// Rule: Duty role has consensus (true except for ValidatorRegistration, VoluntaryExit, PTC
-	// attestation, and proposer preferences)
-	if role == ssvtypes.RoleValidatorRegistration || role == spectypes.RoleVoluntaryExit ||
-		role == spectypes.RolePTCAttester || role == spectypes.RoleProposerPreferences {
-		e := ErrUnexpectedConsensusMessage
-		e.got = ssvtypes.RunnerRoleToString(role)
 		return e
 	}
 
@@ -228,7 +230,8 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 	// Rule: A round change that reports no prepared round must not have full data.
 	// An unprepared round change proposes nothing, so nothing reads its full data, and nodes do not
 	// attach any. This runs after every rejecting semantic rule above, so they all still apply to
-	// this shape (including H(FullData) == Root). It runs before signature verification and the
+	// this shape (including H(FullData) == Root) unless its full data is over its role's limit,
+	// which ErrFullDataTooBig ignores ahead of them. It runs before signature verification and the
 	// duplicate and different-proposal-data checks, so those rejects become ignores for this shape.
 	// It is ignored rather than rejected until all nodes enforce this rule, since older nodes still
 	// relay such messages. Flip to reject once all nodes enforce this rule.
@@ -508,25 +511,22 @@ func (mv *messageValidator) maxRound(role spectypes.RunnerRole) (specqbft.Round,
 	return maxRound, nil
 }
 
-// maxFullDataSizeAt returns the largest FullData a role's consensus message may carry at slot: FullData's cap before
-// Gloas, and the role's largest value from Gloas on (see the consensus-value constants).
-func (mv *messageValidator) maxFullDataSizeAt(role spectypes.RunnerRole, slot phase0.Slot) int {
-	if !mv.netCfg.IsGloasAtSlot(slot) {
-		return maxFullDataSize
-	}
+// maxFullDataSizeFor returns the largest FullData a role's consensus message may carry: the role's largest value at
+// any fork (see the consensus-value constants).
+func maxFullDataSizeFor(role spectypes.RunnerRole) int {
 	switch role {
 	case spectypes.RoleCommittee:
-		return gloasCommitteeValueSize
+		return maxCommitteeValueSize
 	case spectypes.RoleProposer:
-		return maxGloasProposerValueSize
+		return maxProposerValueSize
 	case spectypes.RoleAggregatorCommittee:
-		return maxGloasAggregatorCommitteeValueSize
+		return maxAggregatorCommitteeValueSize
 	case ssvtypes.RoleAggregator:
-		return maxGloasAggregatorValueSize
+		return maxAggregatorValueSize
 	case ssvtypes.RoleSyncCommitteeContribution:
 		return maxSyncCommitteeContributionValueSize
 	default:
-		// A role without consensus: its consensus messages are rejected (ErrUnexpectedConsensusMessage).
+		// Roles without consensus are rejected before this check (ErrUnexpectedConsensusMessage).
 		return maxFullDataSize
 	}
 }
