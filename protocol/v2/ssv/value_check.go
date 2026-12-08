@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -249,6 +250,15 @@ func validateNoDuplicateAggregatorCommittee(cd *spectypes.AggregatorCommitteeCon
 	})
 }
 
+// CutoffFeeRecipientProvider gives one validator's fee recipient as it stood at a cutoff, a Unix timestamp:
+// FeeRecipientAddressUpdated events in later execution blocks don't count (SIP #94 §5). The proposer preferences
+// sign it, and the proposer value check requires external bids to pay it. GetFeeRecipientAt fails with
+// registrystorage.ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and
+// with registrystorage.ErrFeeRecipientUnknown for a cutoff before a backfilled history's first change.
+type CutoffFeeRecipientProvider interface {
+	GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error)
+}
+
 type proposerChecker struct {
 	signer          ekm.BeaconSigner
 	beaconConfig    *networkconfig.Beacon
@@ -256,13 +266,15 @@ type proposerChecker struct {
 	validatorIndex  phase0.ValidatorIndex
 	sharePublicKey  phase0.BLSPubKey
 	runningDutySlot func() phase0.Slot
+	feeRecipients   CutoffFeeRecipientProvider
 }
 
 // NewProposerChecker validates the proposer's consensus value. runningDutySlot reports the slot of the duty
 // the runner is running, so a value for any other slot is rejected before consensus can commit it (SIP #94
 // §4). The runner re-runs this check on the decided value, its only guard on that value's slot, so its
 // checker must get a runningDutySlot. The slot check is skipped when runningDutySlot is nil (isolated value
-// checks, with no runner behind them) or reports 0 (no duty started yet).
+// checks, with no runner behind them) or reports 0 (no duty started yet). feeRecipients supplies the fee
+// recipient a Gloas external bid must pay (see checkBidFeeRecipient); nil skips that check.
 func NewProposerChecker(
 	signer ekm.BeaconSigner,
 	beaconConfig *networkconfig.Beacon,
@@ -270,6 +282,7 @@ func NewProposerChecker(
 	validatorIndex phase0.ValidatorIndex,
 	sharePublicKey phase0.BLSPubKey,
 	runningDutySlot func() phase0.Slot,
+	feeRecipients CutoffFeeRecipientProvider,
 ) ValueChecker {
 	return &proposerChecker{
 		signer:          signer,
@@ -278,6 +291,7 @@ func NewProposerChecker(
 		validatorIndex:  validatorIndex,
 		sharePublicKey:  sharePublicKey,
 		runningDutySlot: runningDutySlot,
+		feeRecipients:   feeRecipients,
 	}
 }
 
@@ -289,6 +303,9 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 
 	var slot phase0.Slot
 	if gloasProposal != nil {
+		if err := v.checkBidFeeRecipient(gloasProposal); err != nil {
+			return err
+		}
 		// Gloas blocks have no spectypes block version; checkValidatorConsensusData already decoded the
 		// node-side value and verified block.Slot == duty slot, so reuse it rather than decode again.
 		slot = gloasProposal.Block.Slot
@@ -303,6 +320,27 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 		}
 	}
 	return v.signer.IsBeaconBlockSlashable(v.sharePublicKey, slot)
+}
+
+// checkBidFeeRecipient requires an external bid to pay the fee recipient the slot's proposer preferences carry
+// (SIP #94 §4): the builder pays bid.value to bid.fee_recipient, which builders take from the preferences. Like the
+// preferences, it reads the owner's fee recipient as of the proposal epoch's cutoff, so every operator expects the
+// same address and a change after the cutoff doesn't turn away bids made for the slot. A failed lookup rejects the
+// bid. A self-build bid pays nothing (its value must be 0), so it isn't checked.
+func (v *proposerChecker) checkBidFeeRecipient(proposal *gloas.GloasProposalData) error {
+	if v.feeRecipients == nil || proposal.SelfBuild() {
+		return nil
+	}
+	cutoff := v.beaconConfig.ProposerPreferencesFeeRecipientCutoff(v.beaconConfig.EstimatedEpochAtSlot(proposal.Block.Slot))
+	want, err := v.feeRecipients.GetFeeRecipientAt(cutoff)
+	if err != nil {
+		return fmt.Errorf("could not get the proposer preferences fee recipient: %w", err)
+	}
+	if proposal.Block.Body.SignedExecutionPayloadBid.Message.FeeRecipient != want {
+		// TODO(#3086): use ProposerBidFeeRecipientMismatchErrorCode once the pinned ssv-spec has it (ssv-spec#633).
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas bid fee recipient does not match the proposer preferences")
+	}
+	return nil
 }
 
 type aggregatorChecker struct {

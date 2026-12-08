@@ -982,8 +982,9 @@ func TestProposerRunnerProcessConsensusRejectsDecidedValueForAnotherSlot(t *test
 	ctx, logger := context.Background(), zap.NewNop()
 	runner, keySet, network := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
 	share := runner.GetShare()
+	// Wired as the validator controller wires it.
 	runner.ValCheck = ssv.NewProposerChecker(runner.signer, runner.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
-		phase0.BLSPubKey(share.SharePubKey), runner.RunningDutySlot) // wired as the validator controller wires it
+		phase0.BLSPubKey(share.SharePubKey), runner.RunningDutySlot, fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient})
 	require.NoError(t, runner.StartNewDuty(ctx, logger, gloasProposerDuty(slot), keySet.Threshold))
 	concluded := observeDutyConclusion(runner.BaseRunner)
 
@@ -1386,6 +1387,7 @@ func newProposerRunnerForTest(
 		spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
 		spectestingutils.TestingValidatorIndex,
 		phase0.BLSPubKey(share.SharePubKey),
+		nil,
 		nil,
 	)
 

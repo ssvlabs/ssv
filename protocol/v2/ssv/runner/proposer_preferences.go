@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"go.uber.org/zap"
 
@@ -69,7 +68,7 @@ const maxPendingRootsPerSigner = gloas.MaxProposerPreferencesDistinctRoots + glo
 type ProposerPreferencesRunnerOptions struct {
 	BaseRunnerOptions
 
-	FeeRecipientProvider cutoffFeeRecipientProvider
+	FeeRecipientProvider ssv.CutoffFeeRecipientProvider
 	GasLimit             uint64
 
 	// Builders is the cluster's direct-builder config (validated at startup): for each entry the slot
@@ -367,7 +366,7 @@ type proposerPreferencesSlotRunner struct {
 	network              protocolp2p.Network
 	signer               ekm.BeaconSigner
 	operatorSigner       ssvtypes.OperatorSigner
-	feeRecipientProvider cutoffFeeRecipientProvider
+	feeRecipientProvider ssv.CutoffFeeRecipientProvider
 	gasLimit             uint64
 
 	// proposerPreferences is the operator's frozen observation for this proposal slot: the preference
@@ -629,7 +628,7 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		return nil, fmt.Errorf("no fee recipient provider")
 	}
 	cutoff := r.NetworkConfig.ProposerPreferencesFeeRecipientCutoff(epoch)
-	feeRecipient, err := r.feeRecipientProvider.GetFeeRecipientAt(validatorPubKey, cutoff)
+	feeRecipient, err := r.feeRecipientProvider.GetFeeRecipientAt(cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("could not get fee recipient for validator %x as of %d: %w", validatorPubKey, cutoff, err)
 	}
@@ -670,13 +669,6 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		FeeRecipient:   feeRecipient,
 		TargetGasLimit: gasLimit,
 	}, nil
-}
-
-// cutoffFeeRecipientProvider gives a validator's fee recipient as of a cutoff (a Unix timestamp): the one its
-// owner had set by the last FeeRecipientAddressUpdated event at or before it. It fails, with
-// registrystorage.ErrFeeRecipientEventsNotCovered, while the contract events aren't processed past the cutoff.
-type cutoffFeeRecipientProvider interface {
-	GetFeeRecipientAt(validatorPK spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error)
 }
 
 func (r *proposerPreferencesSlotRunner) GetNetwork() protocolp2p.Network { return r.network }
