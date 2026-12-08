@@ -306,26 +306,69 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 }
 
 type aggregatorChecker struct {
-	beaconConfig   *networkconfig.Beacon
-	validatorPK    spectypes.ValidatorPK
-	validatorIndex phase0.ValidatorIndex
+	beaconConfig    *networkconfig.Beacon
+	validatorPK     spectypes.ValidatorPK
+	validatorIndex  phase0.ValidatorIndex
+	runningDutySlot func() phase0.Slot
 }
 
+// NewAggregatorChecker validates the legacy (per-validator) aggregator's consensus value. runningDutySlot reports the
+// slot of the duty the runner is running, which the value's duty must be for. The pin is skipped when runningDutySlot
+// is nil (isolated value checks) or reports 0 (no duty started yet).
 func NewAggregatorChecker(
 	beaconConfig *networkconfig.Beacon,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
+	runningDutySlot func() phase0.Slot,
 ) ValueChecker {
 	return &aggregatorChecker{
-		beaconConfig:   beaconConfig,
-		validatorPK:    validatorPK,
-		validatorIndex: validatorIndex,
+		beaconConfig:    beaconConfig,
+		validatorPK:     validatorPK,
+		validatorIndex:  validatorIndex,
+		runningDutySlot: runningDutySlot,
 	}
 }
 
 func (v *aggregatorChecker) CheckValue(value []byte) error {
-	_, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
-	return err
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
+	if err != nil {
+		return err
+	}
+
+	// The leader writes the value's duty, and the Gloas checks below go by its slot, so it must be the duty this
+	// runner is running, as an honest leader's is. A runner that has moved on rejects values for its earlier duty,
+	// whose decision it no longer acts on.
+	if v.runningDutySlot != nil {
+		if want := v.runningDutySlot(); want != 0 && cd.Duty.Slot != want {
+			return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "consensus data duty slot does not match running duty slot")
+		}
+	}
+	if !v.beaconConfig.IsGloasAtSlot(cd.Duty.Slot) {
+		return nil
+	}
+
+	// At Gloas slots the aggregate must decode as the Gloas type (SIP #94 §2): its bytes match Electra's but its root
+	// doesn't, so under any other label the operators would sign a root the chain rejects. An honest leader's beacon
+	// node labels these slots Gloas. Earlier slots aren't checked, since there a Gloas label isn't certain to fail.
+	if cd.Version != networkconfig.DataVersionGloas {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
+	}
+
+	// The aggregate-and-proof must name the duty's validator as aggregator (SIP #94 §2): it's signed with that
+	// validator's key, so the beacon node rejects one naming another index, losing the aggregate. The value fails
+	// consensus instead; an honest leader always names the duty's validator.
+	aggregateAndProof, _, err := ssvtypes.GetAggregateAndProof(cd)
+	if err != nil {
+		return err
+	}
+	aggregatorIndex, err := aggregateAndProof.AggregatorIndex()
+	if err != nil {
+		return spectypes.WrapError(spectypes.QBFTValueInvalidErrorCode, err)
+	}
+	if aggregatorIndex != cd.Duty.ValidatorIndex {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas aggregator index does not match duty validator index")
+	}
+	return nil
 }
 
 type syncCommitteeContributionChecker struct {

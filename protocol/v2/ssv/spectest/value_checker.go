@@ -156,6 +156,8 @@ func (test *ValCheckSpecTest) valCheckF(signer ekm.BeaconSigner) func([]byte) er
 			beaconConfig,
 			pubKeyBytes,
 			spectestingutils.TestingValidatorIndex,
+			// The vector's running duty slot; 0 (unset) skips the running-slot check.
+			func() phase0.Slot { return test.DutySlot },
 		)
 		return checker.CheckValue
 	case ssvtypes.RoleSyncCommitteeContribution:
@@ -242,6 +244,7 @@ func createValueChecker(r runner.Runner, signerSource ...runner.Runner) ssv.Valu
 			beaconConfig,
 			share.ValidatorPubKey,
 			share.ValidatorIndex,
+			typedRunner.RunningDutySlot,
 		)
 
 	case *runner.SyncCommitteeAggregatorRunner:
