@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/deneb"
+	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/herumi/bls-eth-go-binary/bls"
 	specqbft "github.com/ssvlabs/ssv-spec/qbft"
@@ -690,6 +691,42 @@ func TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced(t *testing.T)
 		}
 		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
 	})
+}
+
+// The decided operator's beacon node returned an envelope that keeps its block's payload but disagrees with
+// the block on another field. The decided envelope is derived from the block, so the produced one doesn't
+// blind to it, and nobody publishes: the whole envelope must match, not only the block and payload roots.
+func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testing.T) {
+	for name, edit := range map[string]func(*gloas.ExecutionPayloadEnvelope){
+		"builder index":            func(e *gloas.ExecutionPayloadEnvelope) { e.BuilderIndex = 7 },
+		"parent beacon block root": func(e *gloas.ExecutionPayloadEnvelope) { e.ParentBeaconBlockRoot = phase0.Root{0xff} },
+		"beacon block root":        func(e *gloas.ExecutionPayloadEnvelope) { e.BeaconBlockRoot = phase0.Root{0xee} },
+		"execution requests": func(e *gloas.ExecutionPayloadEnvelope) {
+			e.ExecutionRequests = &gloas.ExecutionRequests{Consolidations: []*electra.ConsolidationRequest{{}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				const builder = spectypes.OperatorID(2)
+				beacons := ownBeacons(t)
+				edit(beacons[builder-1].envelope.Envelope)
+				cluster := newProposerCluster(t, beacons)
+				cluster.startAndProduce(t)
+				value := cluster.decide(t, builder)
+				cluster.requireSignsDecidedRoots(t, value)
+				cluster.deliverAll(t)
+
+				require.Zero(t, cluster.totalEnvelopes())
+				for _, o := range cluster.operators {
+					o.requireNoPostErrors(t)
+					require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
+					require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
+					require.Equal(t, 1, o.logs.FilterMessage(clusterNotBuilderLog).Len(), "operator %d", o.id)
+				}
+				cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+			})
+		})
+	}
 }
 
 // Mixed topology: operators 1 and 2 share a beacon node, 3 and 4 have their own. When the shared node's
