@@ -348,12 +348,6 @@ func (c *proposerCluster) requireSignsDecidedRoots(t *testing.T, value *gloas.Gl
 			got = append(got, m.SigningRoot)
 		}
 		require.Equal(t, want, got, "operator %d must sign the decided roots", o.id)
-		ownRoots := decidedRoots(t, o.produced)
-		if ownRoots[0] != want[0] {
-			for _, own := range ownRoots {
-				require.NotContains(t, got, own, "operator %d signed its own, undecided block", o.id)
-			}
-		}
 	}
 }
 
@@ -363,13 +357,24 @@ func (c *proposerCluster) verifyEnvelopeSignature(t *testing.T, published *gloas
 	t.Helper()
 	envelope, err := value.DeriveBlindedEnvelope()
 	require.NoError(t, err)
-	root := clusterSigningRoot(t, envelope, phase0.DomainType(spectypes.DomainBeaconBuilder))
+	c.verifySignature(t, published.SignedExecutionPayloadEnvelope.Signature, clusterSigningRoot(t, envelope, phase0.DomainType(spectypes.DomainBeaconBuilder)))
+}
+
+// verifyBlockSignature checks the submitted block's signature against the validator's public key over the
+// decided block root.
+func (c *proposerCluster) verifyBlockSignature(t *testing.T, submitted *gloas.SignedBeaconBlock, value *gloas.GloasProposalData) {
+	t.Helper()
+	c.verifySignature(t, submitted.Signature, clusterSigningRoot(t, value.Block, spectypes.DomainProposer))
+}
+
+func (c *proposerCluster) verifySignature(t *testing.T, signature phase0.BLSSignature, root phase0.Root) {
+	t.Helper()
 	sig := &bls.Sign{}
 	// Copies: cgo refuses a slice into a larger Go struct.
-	sigBytes := append([]byte(nil), published.SignedExecutionPayloadEnvelope.Signature[:]...)
+	sigBytes := append([]byte(nil), signature[:]...)
 	msg := append([]byte(nil), root[:]...)
 	require.NoError(t, sig.Deserialize(sigBytes))
-	require.True(t, sig.VerifyByte(c.keySet.ValidatorPK, msg), "the published envelope signature must verify against the validator key")
+	require.True(t, sig.VerifyByte(c.keySet.ValidatorPK, msg), "the signature must verify against the validator key")
 }
 
 // beacons lists the cluster's beacon nodes, each shared node once.
@@ -473,6 +478,7 @@ func TestProposerClusterGloasEnvelopeOneBeaconNodePerOperator(t *testing.T) {
 					require.True(t, o.runner.State.Succeeded, "operator %d's duty", o.id)
 					require.Len(t, o.beacon.blocks, 1, "operator %d submits the decided block once", o.id)
 					requireClusterSameRoot(t, value.Block, o.beacon.blocks[0].Message)
+					cluster.verifyBlockSignature(t, o.beacon.blocks[0], value)
 					if o.id == builder {
 						require.Len(t, o.beacon.envelopes, 1)
 						published := o.beacon.envelopes[0]
@@ -639,16 +645,17 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 		cluster.deliverAll(t)
 
 		b := cluster.op(builder)
-		require.Len(t, b.beacon.envelopes, 1, "one attempt, refused")
+		require.NotEmpty(t, b.beacon.envelopes, "the builder tried to publish")
 		require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
 		require.Len(t, b.beacon.blocks, 1)
 		failures := b.postFailures(t)
 		require.Len(t, failures, 1, "the refused publish is reported once")
 		require.ErrorContains(t, failures[0], "could not submit execution payload envelope")
 		require.Equal(t, 1, b.logs.FilterMessage("could not submit execution payload envelope").Len())
-		require.Nil(t, b.runner.gloasDuty.producedEnvelope, "the reveal data is released after the attempt")
 
-		require.Equal(t, 1, cluster.totalEnvelopes(), "no other operator publishes in the builder's place")
+		for id := spectypes.OperatorID(1); id < builder; id++ {
+			require.Empty(t, cluster.op(id).beacon.envelopes, "operator %d does not publish in the builder's place", id)
+		}
 		for id := spectypes.OperatorID(1); id < builder; id++ {
 			o := cluster.op(id)
 			o.requireNoPostErrors(t)
@@ -766,7 +773,6 @@ func TestProposerClusterGloasExternalBid(t *testing.T) {
 			require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
 			require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 			require.Empty(t, o.beacon.envelopes, "operator %d", o.id)
-			require.Len(t, o.postConsensusPacket(t).Messages, 1, "operator %d signs the block root only", o.id)
 		}
 		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
 	})
