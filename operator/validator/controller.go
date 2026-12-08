@@ -1338,13 +1338,21 @@ func SetupRunners(
 			// and only affects already-decided pre-fork aggregator stragglers — no correctness impact.
 			// These legacy runners retire wholesale together with the Alan topics.
 			if !options.NetworkConfig.BooleFork() {
-				aggregatorValueChecker := ssv.NewAggregatorChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex)
-				runners[role], err = runner.NewAggregatorRunner(runner.AggregatorRunnerOptions{
+				// The checker reads the running duty's slot from the runner, which is built with the checker.
+				var aggregatorRunner *runner.AggregatorRunner
+				aggregatorValueChecker := ssv.NewAggregatorChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
+					func() phase0.Slot { return aggregatorRunner.RunningDutySlot() })
+				var aggregatorRunnerI runner.Runner
+				aggregatorRunnerI, err = runner.NewAggregatorRunner(runner.AggregatorRunnerOptions{
 					BaseRunnerOptions:  baseOpts,
 					QBFTController:     buildController(ssvtypes.RoleAggregator),
 					ValCheck:           aggregatorValueChecker,
 					HighestDecidedSlot: 0,
 				})
+				if err == nil {
+					aggregatorRunner, _ = aggregatorRunnerI.(*runner.AggregatorRunner)
+					runners[role] = aggregatorRunnerI
+				}
 			}
 		case ssvtypes.RoleSyncCommitteeContribution:
 			// Post-Boole, sync committee contribution duties route through the merged

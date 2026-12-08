@@ -498,7 +498,7 @@ func aggregatorConsensusData(t *testing.T, slot phase0.Slot, version spec.DataVe
 // rejects.
 func TestAggregatorChecker_GloasAggregatorIndex(t *testing.T) {
 	cfg := networkconfig.TestNetworkWithGloas(0)
-	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex)
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex, nil)
 
 	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, networkconfig.DataVersionGloas, gloasProposerIndex)))
 
@@ -513,7 +513,64 @@ func TestAggregatorChecker_GloasAggregatorIndex(t *testing.T) {
 func TestAggregatorChecker_PreGloasAggregatorIndexUnchecked(t *testing.T) {
 	// The fork is far in the future, so the slot is pre-Gloas.
 	cfg := networkconfig.TestNetworkWithGloas(1_000_000_000)
-	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex)
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex, nil)
 
 	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, spec.DataVersionFulu, gloasProposerIndex+1)))
+}
+
+// The leader stamps the value's duty slot, and that slot picks the fork's rules. The value is therefore tied
+// to the slot of the duty the runner is running, on both sides of the fork boundary: a Gloas duty's value
+// can't name a pre-Gloas slot to skip the aggregator index check, and a pre-Gloas duty's value can't name a
+// Gloas slot.
+func TestAggregatorChecker_DutySlotPinnedToRunningDuty(t *testing.T) {
+	const forkEpoch = 1
+	cfg := networkconfig.TestNetworkWithGloas(forkEpoch)
+	firstGloasSlot := cfg.FirstSlotAtEpoch(forkEpoch)
+	lastPreGloasSlot := firstGloasSlot - 1
+	require.False(t, cfg.IsGloasAtSlot(lastPreGloasSlot))
+	require.True(t, cfg.IsGloasAtSlot(firstGloasSlot))
+
+	var running phase0.Slot
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex,
+		func() phase0.Slot { return running })
+	requireSlotMismatch := func(t *testing.T, err error) {
+		t.Helper()
+		require.ErrorContains(t, err, "duty slot does not match running duty slot")
+		var specErr *spectypes.Error
+		require.ErrorAs(t, err, &specErr)
+		require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code)
+	}
+
+	// A Gloas duty: a value that names a pre-Gloas slot, with another validator as the aggregator.
+	running = firstGloasSlot
+	requireSlotMismatch(t, checker.CheckValue(aggregatorConsensusData(t, lastPreGloasSlot, spec.DataVersionFulu, gloasProposerIndex+1)))
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, firstGloasSlot, networkconfig.DataVersionGloas, gloasProposerIndex)))
+	require.ErrorContains(t,
+		checker.CheckValue(aggregatorConsensusData(t, firstGloasSlot, networkconfig.DataVersionGloas, gloasProposerIndex+1)),
+		"aggregator index does not match duty validator index")
+
+	// A pre-Gloas duty: a value that names the first Gloas slot.
+	running = lastPreGloasSlot
+	requireSlotMismatch(t, checker.CheckValue(aggregatorConsensusData(t, firstGloasSlot, networkconfig.DataVersionGloas, gloasProposerIndex)))
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, lastPreGloasSlot, spec.DataVersionFulu, gloasProposerIndex+1)))
+
+	// No duty started yet: the slot check is skipped, as for the proposer.
+	running = 0
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, lastPreGloasSlot, spec.DataVersionFulu, gloasProposerIndex+1)))
+}
+
+// At a Gloas slot the value's Version must be Gloas (SIP #94 §2): the aggregate decodes by Version, so under
+// Electra or Fulu the cluster would sign a root the beacon node rejects at Gloas, even with the right index.
+func TestAggregatorChecker_GloasVersionPinned(t *testing.T) {
+	cfg := networkconfig.TestNetworkWithGloas(0)
+	checker := NewAggregatorChecker(cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex, nil)
+
+	for _, version := range []spec.DataVersion{spec.DataVersionElectra, spec.DataVersionFulu} {
+		err := checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, version, gloasProposerIndex))
+		require.ErrorContains(t, err, "value version does not match slot fork", "version %d", version)
+		var specErr *spectypes.Error
+		require.ErrorAs(t, err, &specErr)
+		require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code)
+	}
+	require.NoError(t, checker.CheckValue(aggregatorConsensusData(t, gloasProposerSlot, networkconfig.DataVersionGloas, gloasProposerIndex)))
 }

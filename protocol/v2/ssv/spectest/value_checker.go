@@ -156,6 +156,7 @@ func (test *ValCheckSpecTest) valCheckF(signer ekm.BeaconSigner) func([]byte) er
 			beaconConfig,
 			pubKeyBytes,
 			spectestingutils.TestingValidatorIndex,
+			nil,
 		)
 		return checker.CheckValue
 	case ssvtypes.RoleSyncCommitteeContribution:
@@ -242,6 +243,7 @@ func createValueChecker(r runner.Runner, signerSource ...runner.Runner) ssv.Valu
 			beaconConfig,
 			share.ValidatorPubKey,
 			share.ValidatorIndex,
+			typedRunner.RunningDutySlot,
 		)
 
 	case *runner.SyncCommitteeAggregatorRunner:

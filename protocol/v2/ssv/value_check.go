@@ -306,36 +306,52 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 }
 
 type aggregatorChecker struct {
-	beaconConfig   *networkconfig.Beacon
-	validatorPK    spectypes.ValidatorPK
-	validatorIndex phase0.ValidatorIndex
+	beaconConfig    *networkconfig.Beacon
+	validatorPK     spectypes.ValidatorPK
+	validatorIndex  phase0.ValidatorIndex
+	runningDutySlot func() phase0.Slot
 }
 
+// NewAggregatorChecker validates the aggregator's consensus value. runningDutySlot reports the slot of the
+// duty the runner is running, which the value's duty slot must equal: the Gloas rules below are picked by
+// that slot, and the leader stamps it. The check is skipped when runningDutySlot is nil (isolated value
+// checks) or reports 0 (no duty started yet).
 func NewAggregatorChecker(
 	beaconConfig *networkconfig.Beacon,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
+	runningDutySlot func() phase0.Slot,
 ) ValueChecker {
 	return &aggregatorChecker{
-		beaconConfig:   beaconConfig,
-		validatorPK:    validatorPK,
-		validatorIndex: validatorIndex,
+		beaconConfig:    beaconConfig,
+		validatorPK:     validatorPK,
+		validatorIndex:  validatorIndex,
+		runningDutySlot: runningDutySlot,
 	}
 }
 
 func (v *aggregatorChecker) CheckValue(value []byte) error {
-	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
+	// The value's duty slot is tied to the running duty first: the leader stamps it, and it picks the fork
+	// rules below, so a Gloas duty's value naming a pre-Gloas slot would skip them (and the other way round).
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, v.runningDutySlot)
 	if err != nil {
 		return err
 	}
 
-	// At Gloas slots the aggregate must name the duty's validator as its aggregator (SIP #94 §2): every
-	// operator signs the AggregateAndProof with that validator's key, so the beacon node would reject one
-	// that names another index, and the duty would be lost after consensus instead of changing round. The
-	// leader picks the value, so nothing else ties the two. Pre-Gloas slots keep their rules unchanged.
+	// Pre-Gloas slots keep their rules unchanged.
 	if !v.beaconConfig.IsGloasAtSlot(cd.Duty.Slot) {
 		return nil
 	}
+	// The leader stamps Version too, and it picks how the aggregate decodes and which root the operators
+	// sign. A Gloas slot's aggregate is the Gloas type (SIP #94 §2): under another Version the cluster
+	// would sign a root the beacon node rejects. Honest leaders stamp the slot's fork.
+	if cd.Version != networkconfig.DataVersionGloas {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
+	}
+	// At Gloas slots the aggregate must name the duty's validator as its aggregator (SIP #94 §2): every
+	// operator signs the AggregateAndProof with that validator's key, so the beacon node would reject one
+	// that names another index, and the duty would be lost after consensus instead of changing round. The
+	// leader picks the value, so nothing else ties the two.
 	aggregateAndProof, _, err := ssvtypes.GetAggregateAndProof(cd)
 	if err != nil {
 		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
@@ -392,10 +408,15 @@ func checkValidatorConsensusData(
 
 	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance
 	// finish on it: the running duty could then never complete, and operators would sign a block for a slot
-	// they aren't running (SIP #94 §4). Checked first, as ssv-spec's ProposerValueCheckF does.
+	// they aren't running (SIP #94 §4). Checked first, as ssv-spec's ProposerValueCheckF does. The error
+	// code is the one ssv-spec defines for the proposer; the aggregator's check has none of its own.
 	if runningDutySlot != nil {
 		if want := runningDutySlot(); want != 0 && cd.Duty.Slot != want {
-			return cd, nil, spectypes.NewError(spectypes.ProposerDutySlotMismatchErrorCode, "consensus data duty slot does not match running duty slot")
+			code := spectypes.QBFTValueInvalidErrorCode
+			if expectedType == spectypes.BNRoleProposer {
+				code = spectypes.ProposerDutySlotMismatchErrorCode
+			}
+			return cd, nil, spectypes.NewError(code, "consensus data duty slot does not match running duty slot")
 		}
 	}
 

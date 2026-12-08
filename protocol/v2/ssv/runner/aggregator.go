@@ -29,6 +29,19 @@ import (
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
+// RunningDutySlot is the slot of the duty this runner last started, finished or not, or 0 before its first
+// duty (or on a nil runner). It feeds the value check's running-slot check, which skips on 0.
+func (r *AggregatorRunner) RunningDutySlot() phase0.Slot {
+	if r == nil || r.BaseRunner == nil {
+		return 0
+	}
+	slot, err := r.currentDutySlot()
+	if err != nil {
+		return 0
+	}
+	return slot
+}
+
 type AggregatorRunner struct {
 	*BaseRunner
 
