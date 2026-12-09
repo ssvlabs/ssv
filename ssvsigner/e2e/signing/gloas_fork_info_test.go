@@ -123,18 +123,37 @@ func (s *GloasForkInfoTestSuite) TestGloasForkInfo() {
 		{"sync committee selection proof", &altair.SyncAggregatorSelectionData{Slot: slot, SubcommitteeIndex: 1}, spectypes.DomainSyncCommitteeSelectionProof, slot},
 		{"sync committee contribution and proof", common.NewTestContributionAndProof(slot, 1, 0), spectypes.DomainContributionAndProof, slot},
 	}
+	// Web3Signer picks the aggregate's container from its own schedule and accepts the Gloas-only types only
+	// once Gloas is in it. Aggregates on both sides of the fork epoch catch a schedule whose Gloas epoch is
+	// earlier or later than the node's.
+	schedule := []struct {
+		name       string
+		obj        spectypes.HashRoot
+		domainType phase0.DomainType
+		slot       phase0.Slot
+	}{
+		{"Gloas aggregate and proof", common.NewTestGloasAggregateAndProof(common.NewTestAttestationData(testCurrentEpoch, testCurrentEpoch+1, slot), 0), spectypes.DomainAggregateAndProof, slot},
+		{"first Gloas slot aggregate and proof", common.NewTestGloasAggregateAndProof(common.NewTestAttestationData(d.gloasEpoch-1, d.gloasEpoch, firstGloasSlot), 0), spectypes.DomainAggregateAndProof, firstGloasSlot},
+		{"payload attestation", &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0x01}, Slot: slot, PayloadPresent: true}, spectypes.DomainPTCAttester, slot},
+	}
 	if d.scheduled {
-		// Web3Signer picks the aggregate's container and accepts the Gloas-only types from its own schedule,
-		// so these fail on a setup whose network config disagrees with the node's.
-		tests = append(tests, []struct {
+		tests = append(tests, schedule...)
+		tests = append(tests, struct {
 			name       string
 			obj        spectypes.HashRoot
 			domainType phase0.DomainType
 			slot       phase0.Slot
-		}{
-			{"Gloas aggregate and proof", common.NewTestGloasAggregateAndProof(common.NewTestAttestationData(testCurrentEpoch, testCurrentEpoch+1, slot), 0), spectypes.DomainAggregateAndProof, slot},
-			{"payload attestation", &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0x01}, Slot: slot, PayloadPresent: true}, spectypes.DomainPTCAttester, slot},
-		}...)
+		}{"last Fulu slot aggregate and proof", common.NewTestElectraAggregateAndProof(common.NewTestAttestationData(d.gloasEpoch-2, d.gloasEpoch-1, firstGloasSlot-1), 0), spectypes.DomainAggregateAndProof, firstGloasSlot - 1})
+	} else {
+		// Without Gloas in its schedule, Web3Signer refuses these: an error, never a signature.
+		for _, tt := range schedule {
+			s.Run(tt.name+" is refused", func() {
+				domain, err := s.CalculateDomain(tt.domainType, s.GetEnv().GetBeaconConfig().EstimatedEpochAtSlot(tt.slot))
+				s.Require().NoError(err)
+				_, _, err = s.GetEnv().GetRemoteKeyManager().SignBeaconObject(ctx, tt.obj, domain, pubKey, tt.slot, tt.domainType)
+				s.Require().Error(err)
+			})
+		}
 	}
 
 	for _, tt := range tests {

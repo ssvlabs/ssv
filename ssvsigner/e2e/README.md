@@ -70,7 +70,7 @@ e2e/
 
 ### Gloas Through Deployed Setups (`TestGloasForkInfo`)
 - Runs once per deployed Web3Signer setup, both with `--network=hoodi` and the node's config at Hoodi's Gloas epoch 143616: 25.11.0, whose own Hoodi schedule has no Gloas, and 26.12.0, whose schedule has it
-- Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls; on 26.12.0 also the Gloas aggregate and a payload attestation, whose roots depend on Web3Signer's own schedule
+- Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls; on 26.12.0 also aggregates at the last Fulu and first Gloas slots and at a later Gloas slot (Web3Signer picks their container from its own schedule) and a payload attestation (accepted only with Gloas in that schedule); on 25.11.0 the Gloas aggregates and the payload attestation must be refused
 - Both sides of the fork epoch: randao and sync committee message at the last Fulu and first Gloas slots, the aggregation slot and an attestation at the first Gloas slot
 
 ## Running Tests
