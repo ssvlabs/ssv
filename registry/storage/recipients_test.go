@@ -3,6 +3,7 @@ package storage_test
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
@@ -742,6 +743,7 @@ func TestStorage_GetFeeRecipientAt(t *testing.T) {
 		}
 		_, err = s.SaveRecipientData(txn, owner, recipientB, storage.EventBlock{Number: 20, Timestamp: 200})
 		require.NoError(t, err)
+		require.NoError(t, s.FlushRecipientData(txn))
 		require.NoError(t, txn.Commit())
 
 		// The value before the first change, block 10 and block 20.
@@ -801,10 +803,10 @@ func TestStorage_GetFeeRecipientAt(t *testing.T) {
 	})
 }
 
-// A database that an earlier version synced has each owner's current fee recipient only. The backfill records
-// the changes of the last blocks that version processed, and what an owner had before the first of them is
-// unknown: a cutoff there gets no answer, rather than the current value.
-func TestStorage_BackfillFeeRecipientHistory(t *testing.T) {
+// A history that isn't kept through the last processed block is rebuilt from the changes of the last blocks
+// processed: what an owner had before the first of them is unknown, so a cutoff there gets no answer, rather
+// than the current value.
+func TestStorage_RebuildFeeRecipientHistory(t *testing.T) {
 	logger := log.TestLogger(t)
 	changed := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	unchanged := common.HexToAddress("0x2222222222222222222222222222222222222222")
@@ -816,38 +818,45 @@ func TestStorage_BackfillFeeRecipientHistory(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
-	// What the earlier version stored: the current values.
+	// What an earlier version stored: the current values.
 	for owner, current := range map[common.Address]bellatrix.ExecutionAddress{changed: recipientC, unchanged: recipientA} {
-		legacy, err := json.Marshal(map[string]any{"ownerAddress": owner, "feeRecipientAddress": [20]byte(current), "nonce": 3})
-		require.NoError(t, err)
-		require.NoError(t, db.Set([]byte("test"), append([]byte("recipients/"), owner.Bytes()...), legacy))
+		setLegacyRecord(t, db, owner, current)
 	}
 
 	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
 	require.NoError(t, err)
 	s.SetFeeRecipientEventCoverage(1_000)
-	backfilled, err := s.FeeRecipientHistoryBackfilled(nil)
+	_, found, err := s.FeeRecipientHistoryThrough(nil)
 	require.NoError(t, err)
-	require.False(t, backfilled)
+	require.False(t, found)
 
-	// Without the backfill the current value is read at every cutoff, also before the change that set it.
+	// Without the rebuild the current value is read at every cutoff, also before the change that set it.
 	got, err := s.GetFeeRecipientAt(changed, 100)
 	require.NoError(t, err)
 	require.Equal(t, recipientC, got)
 
-	require.NoError(t, s.BackfillFeeRecipientHistory(nil, []storage.FeeRecipientUpdate{
+	counting := &countingDB{Database: db}
+	rebuilt, err := storage.NewRecipientsStorage(logger, counting, []byte("test"))
+	require.NoError(t, err)
+	rebuilt.SetFeeRecipientEventCoverage(1_000)
+	counting.reset()
+	require.NoError(t, rebuilt.RebuildFeeRecipientHistory([]storage.FeeRecipientUpdate{
 		// Too old to have a timestamp, and so for any cutoff still in use: not recorded.
 		{Owner: changed, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 10}},
 		{Owner: changed, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 20, Timestamp: 200}},
+		// Setting the same value again changes nothing.
+		{Owner: changed, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 25, Timestamp: 250}},
 		// Two changes in one block: the last one is the block's.
 		{Owner: changed, FeeRecipient: recipientB, Block: storage.EventBlock{Number: 30, Timestamp: 300}},
 		{Owner: changed, FeeRecipient: recipientC, Block: storage.EventBlock{Number: 30, Timestamp: 300}},
-	}))
-	backfilled, err = s.FeeRecipientHistoryBackfilled(nil)
+	}, 40))
+	through, found, err := rebuilt.FeeRecipientHistoryThrough(nil)
 	require.NoError(t, err)
-	require.True(t, backfilled)
-	// The unknown value and the changes of blocks 20 and 30.
+	require.True(t, found)
+	require.EqualValues(t, 40, through)
+	// The unknown value and the changes of blocks 20 and 30, then the mark.
 	requireHistoryKeys(t, db, 3)
+	require.Equal(t, 4, counting.writes, "one write per entry and the mark")
 
 	check := func(t *testing.T, s storage.Recipients) {
 		t.Helper()
@@ -863,35 +872,469 @@ func TestStorage_BackfillFeeRecipientHistory(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, recipientA, ofUnchanged)
 	}
-	check(t, s)
+	check(t, rebuilt)
 
 	// It survives a restart.
 	reopened, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
 	require.NoError(t, err)
 	reopened.SetFeeRecipientEventCoverage(1_000)
 	check(t, reopened)
-	backfilled, err = reopened.FeeRecipientHistoryBackfilled(nil)
-	require.NoError(t, err)
-	require.True(t, backfilled)
 
-	// Later changes are recorded after the backfilled ones.
-	_, err = reopened.SaveRecipientData(nil, changed, recipientB, storage.EventBlock{Number: 40, Timestamp: 400})
+	// Later changes are recorded after the rebuilt ones.
+	_, err = reopened.SaveRecipientData(nil, changed, recipientB, storage.EventBlock{Number: 50, Timestamp: 500})
 	require.NoError(t, err)
-	check(t, s)
-	got, err = reopened.GetFeeRecipientAt(changed, 400)
+	got, err = reopened.GetFeeRecipientAt(changed, 500)
 	require.NoError(t, err)
 	require.Equal(t, recipientB, got)
 	_, err = reopened.GetFeeRecipientAt(changed, 199)
 	require.ErrorIs(t, err, storage.ErrFeeRecipientUnknown)
 
-	t.Run("a database without processed events is marked with no updates", func(t *testing.T) {
-		s, done := newRecipientStorageForTest(logger)
-		defer done()
-		require.NoError(t, s.BackfillFeeRecipientHistory(nil, nil))
-		backfilled, err := s.FeeRecipientHistoryBackfilled(nil)
+	t.Run("writes in bounded transactions, the mark last", func(t *testing.T) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
 		require.NoError(t, err)
-		require.True(t, backfilled)
+		defer db.Close()
+		counting := &countingDB{Database: db}
+		s, err := storage.NewRecipientsStorage(logger, counting, []byte("test"))
+		require.NoError(t, err)
+
+		// 2,500 owners with a change each: 5,000 entries.
+		var updates []storage.FeeRecipientUpdate
+		for i := range 2_500 {
+			owner := common.BigToAddress(new(big.Int).SetInt64(int64(i + 1)))
+			updates = append(updates, storage.FeeRecipientUpdate{Owner: owner, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 10, Timestamp: 100}})
+		}
+		counting.reset()
+		require.NoError(t, s.RebuildFeeRecipientHistory(updates, 10))
+		requireHistoryKeys(t, db, 5_000)
+		require.Equal(t, 5_001, counting.writes)
+		require.Equal(t, []int{1_000, 1_000, 1_000, 1_000, 1_000}, counting.commits, "entries per transaction")
+		require.Equal(t, "testrecipients-history-through", counting.lastWrite, "the mark is written last")
 	})
+}
+
+// A version that keeps no history may process blocks after this one did: a rollback, then an upgrade again. It
+// rewrites the owners' records but not their history, and leaves the history's mark behind. The rebuild drops
+// that history, so a cutoff after the change it missed doesn't read the stale value.
+func TestStorage_RebuildFeeRecipientHistory_afterAnOlderVersion(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	v2 := bellatrix.ExecutionAddress{0x2}
+	v3 := bellatrix.ExecutionAddress{0x3}
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+	_, err = s.SaveRecipientData(nil, owner, v2, storage.EventBlock{Number: 100, Timestamp: 1_000})
+	require.NoError(t, err)
+	require.NoError(t, s.SetFeeRecipientHistoryThrough(nil, 100))
+
+	// The older version processes block 120, which sets V3, and writes only the record.
+	setLegacyRecord(t, db, owner, v3)
+
+	reopened, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+	reopened.SetFeeRecipientEventCoverage(10_000)
+	through, found, err := reopened.FeeRecipientHistoryThrough(nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 100, through, "behind the last processed block, 120")
+	got, err := reopened.GetFeeRecipientAt(owner, 5_000)
+	require.NoError(t, err)
+	require.Equal(t, v2, got, "the stale history")
+
+	t.Run("the change is in the rebuilt blocks", func(t *testing.T) {
+		require.NoError(t, reopened.RebuildFeeRecipientHistory([]storage.FeeRecipientUpdate{
+			{Owner: owner, FeeRecipient: v3, Block: storage.EventBlock{Number: 120, Timestamp: 1_240}},
+		}, 120))
+		got, err := reopened.GetFeeRecipientAt(owner, 5_000)
+		require.NoError(t, err)
+		require.Equal(t, v3, got)
+		_, err = reopened.GetFeeRecipientAt(owner, 1_239)
+		require.ErrorIs(t, err, storage.ErrFeeRecipientUnknown)
+	})
+
+	t.Run("no change in the rebuilt blocks", func(t *testing.T) {
+		require.NoError(t, reopened.RebuildFeeRecipientHistory(nil, 120))
+		requireHistoryKeys(t, db, 0)
+		for _, s := range []storage.Recipients{reopened, mustOpenRecipients(t, db)} {
+			s.SetFeeRecipientEventCoverage(10_000)
+			got, err := s.GetFeeRecipientAt(owner, 5_000)
+			require.NoError(t, err)
+			require.Equal(t, v3, got)
+		}
+	})
+}
+
+// The storage operations of a block's fee recipient changes depend on the number of owners that changed, not
+// on the number of events or on the length of the owners' histories.
+func TestStorage_FeeRecipientWritesPerBlock(t *testing.T) {
+	logger := log.TestLogger(t)
+	owners := []common.Address{
+		common.HexToAddress("0x1111111111111111111111111111111111111111"),
+		common.HexToAddress("0x2222222222222222222222222222222222222222"),
+		common.HexToAddress("0x3333333333333333333333333333333333333333"),
+	}
+	recipient := func(i int) bellatrix.ExecutionAddress {
+		return bellatrix.ExecutionAddress{0xfe, byte(i >> 16), byte(i >> 8), byte(i)}
+	}
+
+	// block saves events changes for each owner in one block, as the event handler does, and returns the
+	// storage operations it took.
+	block := func(t *testing.T, s storage.Recipients, db *countingDB, number, timestamp uint64, events int) int {
+		t.Helper()
+		db.reset()
+		txn := db.Begin()
+		defer txn.Discard()
+		for i := range events {
+			for _, owner := range owners {
+				_, err := s.SaveRecipientData(txn, owner, recipient(int(number)*100_000+i), storage.EventBlock{Number: number, Timestamp: timestamp})
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, s.FlushRecipientData(txn))
+		require.NoError(t, txn.Commit())
+		return db.ops
+	}
+
+	newStorage := func(t *testing.T) (storage.Recipients, *countingDB) {
+		db, err := kv.NewInMemory(logger, basedb.Options{})
+		require.NoError(t, err)
+		t.Cleanup(func() { db.Close() })
+		counting := &countingDB{Database: db}
+		s, err := storage.NewRecipientsStorage(logger, counting, []byte("test"))
+		require.NoError(t, err)
+		return s, counting
+	}
+
+	t.Run("one event or thousands", func(t *testing.T) {
+		s, db := newStorage(t)
+		one := block(t, s, db, 10, 1_000, 1)
+		// Per owner: the record read, then at the flush the record read and written and two history entries
+		// (the value before the first change, and the change).
+		require.Equal(t, 5*len(owners), one)
+		many := block(t, s, db, 11, 1_012, 2_000)
+		require.LessOrEqual(t, many, one, "2,000 events per owner")
+		requireHistoryKeys(t, db.Database, int64(3*len(owners)))
+	})
+
+	t.Run("a long history", func(t *testing.T) {
+		s, db := newStorage(t)
+		// A change every block for two hours: most of it leaves the retention window on the way.
+		for n := range uint64(600) {
+			ops := block(t, s, db, 10+n, 1_000+12*n, 3)
+			require.LessOrEqual(t, ops, 7*len(owners), "block %d", 10+n)
+		}
+		// Then a change long after: everything before it is out of the window, but at most two entries go per
+		// block.
+		ops := block(t, s, db, 10_000, 1_000_000, 1)
+		require.LessOrEqual(t, ops, 7*len(owners))
+		require.Equal(t, 2*len(owners), db.deletes)
+	})
+}
+
+// A change without a timestamp counts as made at the owner's last recorded change, so it takes that entry's
+// place: the history of an owner synced from an execution client that omits the block timestamps doesn't grow.
+func TestStorage_ChangesWithTheSameTimestampShareAnEntry(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+
+	for n := range 5 {
+		_, err := s.SaveRecipientData(nil, owner, bellatrix.ExecutionAddress{0xa, byte(n)}, storage.EventBlock{Number: uint64(10 + n)})
+		require.NoError(t, err)
+	}
+	requireHistoryKeys(t, db, 1)
+
+	_, err = s.SaveRecipientData(nil, owner, bellatrix.ExecutionAddress{0xb}, storage.EventBlock{Number: 20, Timestamp: 200})
+	require.NoError(t, err)
+	_, err = s.SaveRecipientData(nil, owner, bellatrix.ExecutionAddress{0xc}, storage.EventBlock{Number: 21})
+	require.NoError(t, err)
+	requireHistoryKeys(t, db, 2)
+
+	for _, s := range []storage.Recipients{s, mustOpenRecipients(t, db)} {
+		s.SetFeeRecipientEventCoverage(1_000)
+		got, err := s.GetFeeRecipientAt(owner, 199)
+		require.NoError(t, err)
+		require.Equal(t, bellatrix.ExecutionAddress{0xa, 4}, got)
+		got, err = s.GetFeeRecipientAt(owner, 200)
+		require.NoError(t, err)
+		require.Equal(t, bellatrix.ExecutionAddress{0xc}, got)
+	}
+}
+
+// Two changes in one block share an entry. A change past the retention later prunes the entries before the
+// window, and the block's last change is still read back after a restart.
+func TestStorage_SameBlockChangesSurvivePruning(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	recipientA := bellatrix.ExecutionAddress{0xa}
+	recipientB := bellatrix.ExecutionAddress{0xb}
+	recipientC := bellatrix.ExecutionAddress{0xc}
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+
+	const start = 1_700_000_000
+	txn := db.Begin()
+	for _, recipient := range []bellatrix.ExecutionAddress{recipientA, recipientB} {
+		_, err := s.SaveRecipientData(txn, owner, recipient, storage.EventBlock{Number: 10, Timestamp: start})
+		require.NoError(t, err)
+	}
+	require.NoError(t, s.FlushRecipientData(txn))
+	require.NoError(t, txn.Commit())
+
+	_, err = s.SaveRecipientData(nil, owner, recipientC, storage.EventBlock{Number: 200, Timestamp: start + 1_900})
+	require.NoError(t, err)
+
+	for _, s := range []storage.Recipients{s, mustOpenRecipients(t, db)} {
+		s.SetFeeRecipientEventCoverage(start + 10_000)
+		got, err := s.GetFeeRecipientAt(owner, start+50)
+		require.NoError(t, err)
+		require.Equal(t, recipientB, got)
+		got, err = s.GetFeeRecipientAt(owner, start+1_900)
+		require.NoError(t, err)
+		require.Equal(t, recipientC, got)
+	}
+}
+
+// The oldest cutoff still in use is two epochs less the follow distance behind the newest change: the history
+// keeps the value in effect then.
+func TestStorage_RetentionCoversTheOldestCutoffInUse(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	recipientA := bellatrix.ExecutionAddress{0xa}
+	recipientB := bellatrix.ExecutionAddress{0xb}
+	recipientC := bellatrix.ExecutionAddress{0xc}
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+
+	const (
+		start         = 1_700_000_000
+		newest        = start + 800
+		oldestInUse   = newest - (2*32-8)*12 // 672 s
+		changedBefore = oldestInUse - 28
+		changedAfter  = oldestInUse + 22
+	)
+	for _, change := range []struct {
+		recipient bellatrix.ExecutionAddress
+		number    uint64
+		timestamp uint64
+	}{{recipientA, 10, changedBefore}, {recipientB, 20, changedAfter}, {recipientC, 30, newest}} {
+		_, err := s.SaveRecipientData(nil, owner, change.recipient, storage.EventBlock{Number: change.number, Timestamp: change.timestamp})
+		require.NoError(t, err)
+	}
+
+	for _, s := range []storage.Recipients{s, mustOpenRecipients(t, db)} {
+		s.SetFeeRecipientEventCoverage(newest + 1)
+		got, err := s.GetFeeRecipientAt(owner, oldestInUse)
+		require.NoError(t, err)
+		require.Equal(t, recipientA, got)
+	}
+}
+
+// Within the block's transaction, a fee recipient saved before or after a validator registration ends up in the
+// same record as the nonce, and is read at once.
+func TestStorage_SaveRecipientDataWithNonceInOneTransaction(t *testing.T) {
+	logger := log.TestLogger(t)
+	recipient := bellatrix.ExecutionAddress{0xa}
+
+	for name, saveFirst := range map[string]bool{"fee recipient first": true, "nonce first": false} {
+		t.Run(name, func(t *testing.T) {
+			owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+			db, err := kv.NewInMemory(logger, basedb.Options{})
+			require.NoError(t, err)
+			defer db.Close()
+			s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+			require.NoError(t, err)
+
+			txn := db.Begin()
+			save := func() {
+				_, err := s.SaveRecipientData(txn, owner, recipient, storage.EventBlock{Number: 10, Timestamp: 100})
+				require.NoError(t, err)
+				got, err := s.GetFeeRecipient(owner)
+				require.NoError(t, err)
+				require.Equal(t, recipient, got)
+			}
+			if saveFirst {
+				save()
+			}
+			require.NoError(t, s.BumpNonce(txn, owner))
+			if !saveFirst {
+				save()
+			}
+			require.NoError(t, s.FlushRecipientData(txn))
+			require.NoError(t, txn.Commit())
+
+			for _, s := range []storage.Recipients{s, mustOpenRecipients(t, db)} {
+				got, err := s.GetFeeRecipient(owner)
+				require.NoError(t, err)
+				require.Equal(t, recipient, got)
+				nonce, err := s.GetNextNonce(nil, owner)
+				require.NoError(t, err)
+				require.Equal(t, storage.Nonce(1), nonce)
+			}
+		})
+	}
+}
+
+// Changes saved in a transaction that was discarded aren't written with the next one.
+func TestStorage_DiscardedChangesAreNotFlushed(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	other := common.HexToAddress("0x2222222222222222222222222222222222222222")
+
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	s, err := storage.NewRecipientsStorage(logger, db, []byte("test"))
+	require.NoError(t, err)
+
+	discarded := db.Begin()
+	_, err = s.SaveRecipientData(discarded, owner, bellatrix.ExecutionAddress{0xa}, storage.EventBlock{Number: 10, Timestamp: 100})
+	require.NoError(t, err)
+	discarded.Discard()
+
+	txn := db.Begin()
+	_, err = s.SaveRecipientData(txn, other, bellatrix.ExecutionAddress{0xb}, storage.EventBlock{Number: 10, Timestamp: 100})
+	require.NoError(t, err)
+	require.NoError(t, s.FlushRecipientData(txn))
+	require.NoError(t, txn.Commit())
+
+	_, found, err := db.Get([]byte("test"), append([]byte("recipients/"), owner.Bytes()...))
+	require.NoError(t, err)
+	require.False(t, found)
+	requireHistoryKeys(t, db, 2)
+}
+
+func setLegacyRecord(t *testing.T, db basedb.Database, owner common.Address, feeRecipient bellatrix.ExecutionAddress) {
+	t.Helper()
+	legacy, err := json.Marshal(map[string]any{"ownerAddress": owner, "feeRecipientAddress": [20]byte(feeRecipient), "nonce": 3})
+	require.NoError(t, err)
+	require.NoError(t, db.Set([]byte("test"), append([]byte("recipients/"), owner.Bytes()...), legacy))
+}
+
+func mustOpenRecipients(t *testing.T, db basedb.Database) storage.Recipients {
+	t.Helper()
+	s, err := storage.NewRecipientsStorage(log.TestLogger(t), db, []byte("test"))
+	require.NoError(t, err)
+	return s
+}
+
+// countingDB counts the storage operations made through it and its transactions.
+type countingDB struct {
+	basedb.Database
+	ops, writes, deletes int
+	commits              []int // writes per committed transaction
+	lastWrite            string
+}
+
+func (d *countingDB) reset() {
+	d.ops, d.writes, d.deletes, d.commits, d.lastWrite = 0, 0, 0, nil, ""
+}
+
+func (d *countingDB) Begin() basedb.Txn {
+	return &countingTxn{Txn: d.Database.Begin(), db: d}
+}
+
+func (d *countingDB) Using(rw basedb.ReadWriter) basedb.ReadWriter {
+	if rw == nil {
+		return &countingRW{ReadWriter: d.Database, db: d}
+	}
+	return rw
+}
+
+func (d *countingDB) UsingReader(r basedb.Reader) basedb.Reader {
+	if r == nil {
+		return &countingRW{ReadWriter: d.Database, db: d}
+	}
+	return r
+}
+
+func (d *countingDB) Get(prefix, key []byte) (basedb.Obj, bool, error) {
+	d.ops++
+	return d.Database.Get(prefix, key)
+}
+
+func (d *countingDB) Set(prefix, key, value []byte) error {
+	d.ops++
+	d.writes++
+	d.lastWrite = string(prefix) + string(key)
+	return d.Database.Set(prefix, key, value)
+}
+
+func (d *countingDB) Delete(prefix, key []byte) error {
+	d.ops++
+	d.deletes++
+	return d.Database.Delete(prefix, key)
+}
+
+type countingRW struct {
+	basedb.ReadWriter
+	db *countingDB
+}
+
+func (rw *countingRW) Get(prefix, key []byte) (basedb.Obj, bool, error) {
+	rw.db.ops++
+	return rw.ReadWriter.Get(prefix, key)
+}
+
+func (rw *countingRW) Set(prefix, key, value []byte) error {
+	rw.db.ops++
+	rw.db.writes++
+	rw.db.lastWrite = string(prefix) + string(key)
+	return rw.ReadWriter.Set(prefix, key, value)
+}
+
+func (rw *countingRW) Delete(prefix, key []byte) error {
+	rw.db.ops++
+	rw.db.deletes++
+	return rw.ReadWriter.Delete(prefix, key)
+}
+
+type countingTxn struct {
+	basedb.Txn
+	db     *countingDB
+	writes int
+}
+
+func (txn *countingTxn) Get(prefix, key []byte) (basedb.Obj, bool, error) {
+	txn.db.ops++
+	return txn.Txn.Get(prefix, key)
+}
+
+func (txn *countingTxn) Set(prefix, key, value []byte) error {
+	txn.db.ops++
+	txn.db.writes++
+	txn.writes++
+	txn.db.lastWrite = string(prefix) + string(key)
+	return txn.Txn.Set(prefix, key, value)
+}
+
+func (txn *countingTxn) Delete(prefix, key []byte) error {
+	txn.db.ops++
+	txn.db.deletes++
+	txn.writes++
+	return txn.Txn.Delete(prefix, key)
+}
+
+func (txn *countingTxn) Commit() error {
+	txn.db.commits = append(txn.db.commits, txn.writes)
+	return txn.Txn.Commit()
 }
 
 // requireHistoryKeys checks how many fee recipient history entries the database holds under the "test" prefix.

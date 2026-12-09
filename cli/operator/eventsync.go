@@ -85,6 +85,11 @@ func syncContractEvents(
 		return eventSyncer, nil, nil
 	}
 
+	// A fee recipient history that misses some of the processed blocks is rebuilt before the sync goes on.
+	if err := eventHandler.BackfillFeeRecipientHistory(ctx, executionClient.FetchHistoricalLogs); err != nil {
+		return nil, nil, fmt.Errorf("could not backfill the fee recipient history: %w", err)
+	}
+
 	// Determine the block to resume contract sync from.
 	fromBlock, found, err := nodeStorage.GetLastProcessedBlock(nil)
 	if err != nil {
@@ -92,17 +97,9 @@ func syncContractEvents(
 	}
 	if !found {
 		fromBlock = networkConfig.RegistrySyncOffset
-		// No events are processed yet, so the fee recipient history starts complete.
-		if err := nodeStorage.BackfillFeeRecipientHistory(nil, nil); err != nil {
-			return nil, nil, fmt.Errorf("could not mark the fee recipient history complete: %w", err)
-		}
 	} else if fromBlock == nil {
 		return nil, nil, fmt.Errorf("syncing registry contract events failed, last processed block is nil")
 	} else {
-		// A database synced by a version that kept no fee recipient history gets it completed, once.
-		if err := eventHandler.BackfillFeeRecipientHistory(ctx, fromBlock.Uint64(), executionClient.FetchHistoricalLogs); err != nil {
-			return nil, nil, fmt.Errorf("could not backfill the fee recipient history: %w", err)
-		}
 		// Start syncing from the next block.
 		fromBlock = new(big.Int).SetUint64(fromBlock.Uint64() + 1)
 	}

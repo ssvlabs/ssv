@@ -152,12 +152,16 @@ func (s *storage) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellat
 	return s.recipientStore.GetFeeRecipientAt(owner, cutoff)
 }
 
-func (s *storage) FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error) {
-	return s.recipientStore.FeeRecipientHistoryBackfilled(r)
+func (s *storage) FeeRecipientHistoryThrough(r basedb.Reader) (uint64, bool, error) {
+	return s.recipientStore.FeeRecipientHistoryThrough(r)
 }
 
-func (s *storage) BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []registrystorage.FeeRecipientUpdate) error {
-	return s.recipientStore.BackfillFeeRecipientHistory(rw, updates)
+func (s *storage) SetFeeRecipientHistoryThrough(rw basedb.ReadWriter, block uint64) error {
+	return s.recipientStore.SetFeeRecipientHistoryThrough(rw, block)
+}
+
+func (s *storage) RebuildFeeRecipientHistory(updates []registrystorage.FeeRecipientUpdate, throughBlock uint64) error {
+	return s.recipientStore.RebuildFeeRecipientHistory(updates, throughBlock)
 }
 
 func (s *storage) FeeRecipientEventCoverage() uint64 {
@@ -170,6 +174,10 @@ func (s *storage) SetFeeRecipientEventCoverage(blockTimestamp uint64) {
 
 func (s *storage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress, block registrystorage.EventBlock) (*registrystorage.RecipientData, error) {
 	return s.recipientStore.SaveRecipientData(rw, owner, feeRecipient, block)
+}
+
+func (s *storage) FlushRecipientData(rw basedb.ReadWriter) error {
+	return s.recipientStore.FlushRecipientData(rw)
 }
 
 func (s *storage) DeleteRecipientData(rw basedb.ReadWriter, owner common.Address) error {
@@ -206,8 +214,13 @@ func (s *storage) DropRegistryData() error {
 
 // TODO: review what's not needed anymore and delete
 
+// SaveLastProcessedBlock also records that the fee recipient history is kept through the block: the events
+// are processed by this version, which keeps it.
 func (s *storage) SaveLastProcessedBlock(rw basedb.ReadWriter, offset *big.Int) error {
-	return s.db.Using(rw).Set(OperatorStoragePrefix, lastProcessedBlockKey, offset.Bytes())
+	if err := s.db.Using(rw).Set(OperatorStoragePrefix, lastProcessedBlockKey, offset.Bytes()); err != nil {
+		return err
+	}
+	return s.recipientStore.SetFeeRecipientHistoryThrough(rw, offset.Uint64())
 }
 
 func (s *storage) dropLastProcessedBlock() error {
