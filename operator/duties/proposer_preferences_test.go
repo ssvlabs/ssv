@@ -244,6 +244,7 @@ func TestProposerPreferencesHandler_evictOutdated(t *testing.T) {
 	h := NewProposerPreferencesHandler(nil)
 	for _, e := range []phase0.Epoch{4, 5, 6} {
 		h.emitted[e] = phase0.Root{}
+		h.awaitingFeeRecipientEvents[e] = struct{}{}
 	}
 
 	h.evictOutdated(5)
@@ -251,6 +252,10 @@ func TestProposerPreferencesHandler_evictOutdated(t *testing.T) {
 	require.NotContains(t, h.emitted, phase0.Epoch(4))
 	require.Contains(t, h.emitted, phase0.Epoch(5))
 	require.Contains(t, h.emitted, phase0.Epoch(6))
+	// An epoch still waiting for the fee recipient events is dropped the same way.
+	require.NotContains(t, h.awaitingFeeRecipientEvents, phase0.Epoch(4))
+	require.Contains(t, h.awaitingFeeRecipientEvents, phase0.Epoch(5))
+	require.Contains(t, h.awaitingFeeRecipientEvents, phase0.Epoch(6))
 }
 
 // emitForTick emits the first Gloas epoch's preferences both in steady state (a slot in that epoch)
@@ -492,9 +497,6 @@ func TestProposerPreferencesHandler_emitForEpoch_reEmitsOnceFeeRecipientEventsAr
 	h.emitForEpoch(context.Background(), epoch, currentSlot, false)
 	h.emitForEpoch(context.Background(), epoch, currentSlot, true)
 	require.Len(t, executed, 2)
-
-	h.evictOutdated(epoch + 1)
-	require.Empty(t, h.awaitingFeeRecipientEvents)
 }
 
 // An epoch that is first emitted with the contract events already past its cutoff is emitted once.

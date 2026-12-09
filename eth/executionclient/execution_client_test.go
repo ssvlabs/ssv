@@ -1428,3 +1428,73 @@ func TestFetchLogsInBatches_LogsWithoutBlockTimestamp(t *testing.T) {
 		})
 	}
 }
+
+// A header that can't be fetched for a block's timestamp fails the batch before any of its logs is sent, so the
+// caller retries the fetch rather than process the batch's blocks without their timestamps.
+func TestFetchLogsInBatches_BlockTimestampHeaderFails(t *testing.T) {
+	env := setupTestEnv(t)
+	contract, err := env.deployCallableContract()
+	require.NoError(t, err)
+
+	// A block with a log in the first batch, before the fill window, and two in the last batch, inside it.
+	require.NoError(t, env.createBlocksWithLogs(contract, 1, 0))
+	for range BlockTimestampFillWindow {
+		env.sim.Commit()
+	}
+	require.NoError(t, env.createBlocksWithLogs(contract, 2, 0))
+
+	rpcSrv, err := env.sim.Node().RPCHandler()
+	require.NoError(t, err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		var req map[string]any
+		_ = json.Unmarshal(raw, &req)
+
+		switch req["method"] {
+		case "eth_getBlockByHash":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"error":   map[string]any{"code": -32000, "message": "header unavailable"},
+			})
+			return
+		case ethGetLogsMethod:
+			rec := httptest.NewRecorder()
+			rpcSrv.ServeHTTP(rec, r)
+			var resp map[string]any
+			if !assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp)) {
+				return
+			}
+			logs, _ := resp["result"].([]any)
+			for _, log := range logs {
+				delete(log.(map[string]any), "blockTimestamp")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		rpcSrv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := New(env.ctx, srv.URL, env.contractAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	currentBlock, err := client.client.BlockNumber(env.ctx)
+	require.NoError(t, err)
+	fillFrom := currentBlock - BlockTimestampFillWindow + 1
+	logsCh, errCh := client.fetchLogsInBatches(env.ctx, 0, currentBlock, false)
+
+	var withLogs []BlockLogs
+	for block := range logsCh {
+		if len(block.Logs) > 0 {
+			require.Less(t, block.BlockNumber, fillFrom, "a block whose timestamp couldn't be fetched is sent")
+			withLogs = append(withLogs, block)
+		}
+	}
+	require.ErrorContains(t, <-errCh, "header unavailable")
+	require.Len(t, withLogs, 1, "the block before the fill window, in an earlier batch, is sent")
+}
