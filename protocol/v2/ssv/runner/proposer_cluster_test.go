@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -56,6 +57,7 @@ type clusterBeacon struct {
 	mu          sync.Mutex
 	blocks      []*gloas.SignedBeaconBlock
 	envelopes   []*gloas.SignedExecutionPayloadEnvelopeContents
+	blockErr    error
 	envelopeErr error
 }
 
@@ -67,7 +69,7 @@ func (b *clusterBeacon) SubmitGloasBeaconBlock(_ context.Context, block *gloas.S
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.blocks = append(b.blocks, block)
-	return nil
+	return b.blockErr
 }
 
 func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
@@ -110,6 +112,17 @@ func newClusterExternalBidBeacon(seed byte) *clusterBeacon {
 	return &clusterBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), block: block}
 }
 
+// clusterRemoteSigner signs as an operator on a remote signer does: it refuses the envelope, as
+// RemoteKeyManager does, and signs everything else.
+type clusterRemoteSigner struct{ ekm.BeaconSigner }
+
+func (s clusterRemoteSigner) SignBeaconObject(ctx context.Context, obj spectypes.HashRoot, domain phase0.Domain, pk phase0.BLSPubKey, slot phase0.Slot, domainType phase0.DomainType) (spectypes.Signature, phase0.Root, error) {
+	if domainType == phase0.DomainType(spectypes.DomainBeaconBuilder) {
+		return nil, phase0.Root{}, ekm.ErrEnvelopeSigningUnsupported
+	}
+	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pk, slot, domainType)
+}
+
 // clusterOperator is one operator: its runner, its own network (to read what it broadcast) and its logs.
 type clusterOperator struct {
 	id      spectypes.OperatorID
@@ -118,6 +131,7 @@ type clusterOperator struct {
 	beacon  *clusterBeacon
 	logs    *observer.ObservedLogs
 	logger  *zap.Logger
+	remote  bool // signs on a remote signer, which refuses the envelope
 
 	// produced is the value this operator's own produce returned, before consensus.
 	produced *gloas.GloasProposalData
@@ -133,13 +147,15 @@ type clusterDelivery struct {
 }
 
 type proposerCluster struct {
+	cfg       *networkconfig.Network
 	keySet    *spectestingutils.TestKeySet
 	operators []*clusterOperator // index i is operator i+1
 }
 
 // clusterGloasConfig schedules Gloas from genesis and puts the clock inside clusterSlot, so the duty runs on
 // the Gloas path with its awaiting-envelope window open. Every test runs in a synctest bubble, whose clock
-// moves only when every goroutine in it is blocked, so the window cannot close while packets are delivered.
+// moves only when every goroutine in it is blocked, so the window cannot close while packets are delivered;
+// requireLogsAfterSlot then moves it past the slot's end.
 func clusterGloasConfig() *networkconfig.Network {
 	cfg := networkconfig.TestNetworkWithGloas(0)
 	cfg.GenesisTime = time.Now().Add(-time.Duration(clusterSlot)*cfg.SlotDuration - time.Second)
@@ -147,14 +163,15 @@ func clusterGloasConfig() *networkconfig.Network {
 }
 
 // newProposerCluster builds one proposer runner per operator of the 4-operator test committee, operator i
-// using beacons[i-1]. Each runner signs with its own share and its own operator key.
-func newProposerCluster(t *testing.T, beacons []*clusterBeacon) *proposerCluster {
+// using beacons[i-1]. Each runner signs with its own share and its own operator key; the remote operators
+// sign on a remote signer.
+func newProposerCluster(t *testing.T, beacons []*clusterBeacon, remote ...spectypes.OperatorID) *proposerCluster {
 	t.Helper()
 	keySet := spectestingutils.Testing4SharesSet()
 	require.Len(t, beacons, len(keySet.Shares))
 	cfg := clusterGloasConfig()
 
-	cluster := &proposerCluster{keySet: keySet}
+	cluster := &proposerCluster{cfg: cfg, keySet: keySet}
 	for i, bn := range beacons {
 		opID := spectypes.OperatorID(i + 1)
 		core, logs := observer.New(zapcore.DebugLevel)
@@ -173,6 +190,11 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon) *proposerCluster
 		km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 		controller := protocoltesting.NewTestingQBFTController(keySet, identifier[:], member, qbftConfig, false)
 		controller.OperatorSigner = spectestingutils.NewOperatorSigner(keySet, opID) // the helper signs as operator 1
+		isRemote := slices.Contains(remote, opID)
+		var signer ekm.BeaconSigner = km
+		if isRemote {
+			signer = clusterRemoteSigner{km}
+		}
 
 		runnerIface, err := NewProposerRunner(ProposerRunnerOptions{
 			BaseRunnerOptions: BaseRunnerOptions{
@@ -180,7 +202,7 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon) *proposerCluster
 				Share:          map[phase0.ValidatorIndex]*spectypes.Share{share.ValidatorIndex: share},
 				Beacon:         bn,
 				Network:        network,
-				Signer:         km,
+				Signer:         signer,
 				OperatorSigner: spectestingutils.NewOperatorSigner(keySet, opID),
 			},
 			QBFTController:      controller,
@@ -194,7 +216,7 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon) *proposerCluster
 		r.SetQBFTRoundTimerF(func(context.Context, *zap.Logger, phase0.Slot) ssv.QBFTRoundTimer {
 			return roundtimer.NewTestingTimer()
 		})
-		cluster.operators = append(cluster.operators, &clusterOperator{id: opID, runner: r, network: network, beacon: bn, logs: logs, logger: logger})
+		cluster.operators = append(cluster.operators, &clusterOperator{id: opID, runner: r, network: network, beacon: bn, logs: logs, logger: logger, remote: isRemote})
 	}
 	return cluster
 }
@@ -227,7 +249,9 @@ func (c *proposerCluster) decide(t *testing.T, builder spectypes.OperatorID) *gl
 // decideValue has every operator decide value. Each operator starts its QBFT instance with its own produced
 // value, through its runner's value check, as it does in production; the same deciding messages then
 // decide value on every operator. Which round and leader decide it is injected, not run: the proposal comes
-// from operator 1 in round 1. Each runner then signs its post-consensus packet and broadcasts it.
+// from operator 1 in round 1. Each runner then signs its post-consensus packet and broadcasts it. A remote
+// operator can't sign the envelope of a self-built block: it broadcasts the block entry alone and reports the
+// refusal, which is the only error allowed here.
 func (c *proposerCluster) decideValue(t *testing.T, value *gloas.GloasProposalData) {
 	t.Helper()
 	decided := clusterConsensusData(t, value)
@@ -236,9 +260,18 @@ func (c *proposerCluster) decideValue(t *testing.T, value *gloas.GloasProposalDa
 		own := clusterConsensusData(t, o.produced)
 		require.NoError(t, o.runner.decide(t.Context(), o.logger, clusterSlot, own, o.runner.ValCheck))
 		msgs := spectestingutils.SSVDecidingMsgsForHeight(decided, o.runner.QBFTController.GetIdentifier(), specqbft.Height(clusterSlot), c.keySet)
+		var errs []error
 		for _, msg := range msgs {
-			require.NoError(t, o.runner.ProcessConsensus(t.Context(), o.logger, msg))
+			if err := o.runner.ProcessConsensus(t.Context(), o.logger, msg); err != nil {
+				errs = append(errs, err)
+			}
 		}
+		if !o.remote || !value.SelfBuild() {
+			require.Empty(t, errs, "operator %d", o.id)
+			continue
+		}
+		require.Len(t, errs, 1, "operator %d", o.id)
+		require.ErrorIs(t, errs[0], ekm.ErrEnvelopeSigningUnsupported, "operator %d", o.id)
 	}
 }
 
@@ -403,17 +436,21 @@ func (c *proposerCluster) totalEnvelopes() int {
 	return n
 }
 
-// requireNoErrorOrWarnLogs checks that none of the given operators logged at Warn or above.
-func (c *proposerCluster) requireNoErrorOrWarnLogs(t *testing.T, ids ...spectypes.OperatorID) {
+// requireLogsAfterSlot moves the bubble's clock past the slot's end, so the time-driven paths fire (the
+// builder's reveal watch, each duty's outcome watcher), then checks what each given operator logged at Warn
+// or above: exactly the messages in want for it, each once, and nothing else. Call it after the assertions
+// that need the slot still running (awaitingEnvelope).
+func (c *proposerCluster) requireLogsAfterSlot(t *testing.T, want map[spectypes.OperatorID][]string, ids ...spectypes.OperatorID) {
 	t.Helper()
-	synctest.Wait() // let each duty's outcome watcher report
+	time.Sleep(time.Until(c.cfg.SlotStartTime(clusterSlot+1)) + time.Second)
+	synctest.Wait()
 	for _, id := range ids {
-		for _, entry := range c.op(id).logs.FilterLevelExact(zapcore.WarnLevel).All() {
-			t.Errorf("operator %d logged a warning: %s %v", id, entry.Message, entry.ContextMap())
+		entries := c.op(id).logs.Filter(func(e observer.LoggedEntry) bool { return e.Level >= zapcore.WarnLevel }).All()
+		got := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			got = append(got, entry.Message)
 		}
-		for _, entry := range c.op(id).logs.Filter(func(e observer.LoggedEntry) bool { return e.Level >= zapcore.ErrorLevel }).All() {
-			t.Errorf("operator %d logged an error: %s %v", id, entry.Message, entry.ContextMap())
-		}
+		require.ElementsMatch(t, want[id], got, "operator %d's logs at Warn or above", id)
 	}
 }
 
@@ -445,8 +482,13 @@ func (o *clusterOperator) postFailures(t *testing.T) []error {
 }
 
 const (
-	clusterPublishedLog  = "✅ published execution payload envelope"
-	clusterNotBuilderLog = "envelope signature reconstructed; this operator did not build the envelope, not publishing"
+	clusterPublishedLog   = "✅ published execution payload envelope"
+	clusterNotBuilderLog  = "envelope signature reconstructed; this operator did not build the envelope, not publishing"
+	clusterRevealMissLog  = "self-built payload not revealed before the slot ended"
+	clusterDutyStuckLog   = "⚠️ duty did not complete before slot end (likely stuck)"
+	clusterPublishFailLog = "could not submit execution payload envelope"
+	clusterBlockFailLog   = "could not submit gloas beacon block"
+	clusterDutyFailedLog  = "⚠️ duty failed"
 )
 
 func ownBeacons(t *testing.T) []*clusterBeacon {
@@ -509,7 +551,7 @@ func TestProposerClusterGloasEnvelopeOneBeaconNodePerOperator(t *testing.T) {
 					require.Zero(t, o.logs.FilterMessage(clusterPublishedLog).Len(), "operator %d", o.id)
 					require.Nil(t, o.runner.gloasDuty.producedEnvelope, "operator %d releases its own payload", o.id)
 				}
-				cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+				cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 			})
 		})
 	}
@@ -541,17 +583,19 @@ func TestProposerClusterGloasEnvelopeQuorumSubsets(t *testing.T) {
 				b.requireNoPostErrors(t)
 				require.True(t, b.runner.State.Succeeded)
 				require.Len(t, b.beacon.blocks, 1)
+				cluster.verifyBlockSignature(t, b.beacon.blocks[0], value)
 				require.Len(t, b.beacon.envelopes, 1)
 				cluster.verifyEnvelopeSignature(t, b.beacon.envelopes[0], value)
 				require.Equal(t, 1, cluster.totalEnvelopes())
-				cluster.requireNoErrorOrWarnLogs(t, builder)
+				cluster.requireLogsAfterSlot(t, nil, builder)
 			})
 		})
 	}
 }
 
 // blockOnly is from's post-consensus packet without its envelope entry, as an operator sends it when it
-// signs the block alone. The signatures are still from's own.
+// signs the block alone (see TestProposerClusterGloasEnvelopeMixedSigners for the remote signer that does
+// so). The signatures are still from's own. Cutting the packet by hand lets one operator send both shapes.
 func (c *proposerCluster) blockOnly(t *testing.T, from spectypes.OperatorID) *spectypes.PartialSignatureMessages {
 	t.Helper()
 	packet := *c.op(from).postConsensusPacket(t)
@@ -576,6 +620,7 @@ func TestProposerClusterGloasEnvelopeQuorumAfterBlock(t *testing.T) {
 		require.True(t, b.runner.State.Succeeded)
 		require.True(t, b.runner.awaitingEnvelope())
 		require.Len(t, b.beacon.blocks, 1)
+		cluster.verifyBlockSignature(t, b.beacon.blocks[0], value)
 		require.Empty(t, b.beacon.envelopes, "no envelope quorum yet")
 
 		cluster.deliver(t, builder, 1, 2, 3)
@@ -583,12 +628,13 @@ func TestProposerClusterGloasEnvelopeQuorumAfterBlock(t *testing.T) {
 		require.Len(t, b.beacon.blocks, 1, "the block is not submitted twice")
 		require.Len(t, b.beacon.envelopes, 1)
 		cluster.verifyEnvelopeSignature(t, b.beacon.envelopes[0], value)
-		cluster.requireNoErrorOrWarnLogs(t, builder)
+		cluster.requireLogsAfterSlot(t, nil, builder)
 	})
 }
 
 // A builder that gets the block quorum but not the envelope quorum submits the block and finishes the duty,
-// and publishes nothing; no other operator publishes in its place.
+// and publishes nothing; no other operator publishes in its place. When the slot ends, the builder alone
+// warns that its payload went unrevealed.
 func TestProposerClusterGloasEnvelopeBuilderWithoutEnvelopeQuorum(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		const builder = spectypes.OperatorID(1)
@@ -612,12 +658,13 @@ func TestProposerClusterGloasEnvelopeBuilderWithoutEnvelopeQuorum(t *testing.T) 
 		}
 		require.True(t, b.runner.awaitingEnvelope(), "the builder still waits for the envelope quorum")
 		require.NotNil(t, b.runner.gloasDuty.producedEnvelope, "the builder keeps its payload while it may still publish")
-		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {clusterRevealMissLog}}, 1, 2, 3, 4)
 	})
 }
 
 // A builder that gets no quorum at all submits and publishes nothing, and no other operator publishes in
-// its place. Everyone else still submits the block and finishes the duty.
+// its place. Everyone else still submits the block and finishes the duty. When the slot ends, the builder
+// reports its duty as stuck; its reveal watch never started, since that starts at the block submit.
 func TestProposerClusterGloasEnvelopeBuilderWithoutQuorum(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		const builder = spectypes.OperatorID(1)
@@ -643,7 +690,7 @@ func TestProposerClusterGloasEnvelopeBuilderWithoutQuorum(t *testing.T) {
 			require.True(t, o.runner.State.Succeeded)
 			require.Len(t, o.beacon.blocks, 1)
 		}
-		cluster.requireNoErrorOrWarnLogs(t, 2, 3, 4)
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {clusterDutyStuckLog}}, 1, 2, 3, 4)
 	})
 }
 
@@ -661,15 +708,12 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 		cluster.deliverAll(t)
 
 		b := cluster.op(builder)
-		require.NotEmpty(t, b.beacon.envelopes, "the builder tried to publish")
+		require.Len(t, b.beacon.envelopes, 1, "the builder tried to publish, once")
 		require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
 		require.Len(t, b.beacon.blocks, 1)
 		failures := b.postFailures(t)
-		require.NotEmpty(t, failures, "the refused publish is reported")
-		for _, err := range failures {
-			require.ErrorContains(t, err, "could not submit execution payload envelope")
-		}
-		require.Positive(t, b.logs.FilterMessage("could not submit execution payload envelope").Len())
+		require.Len(t, failures, 1, "the refused publish is reported")
+		require.ErrorContains(t, failures[0], clusterPublishFailLog)
 
 		for id := spectypes.OperatorID(1); id < builder; id++ {
 			require.Empty(t, cluster.op(id).beacon.envelopes, "operator %d does not publish in the builder's place", id)
@@ -680,14 +724,16 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 			require.True(t, o.runner.State.Succeeded)
 			require.Len(t, o.beacon.blocks, 1)
 		}
-		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3)
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {clusterPublishFailLog}}, 1, 2, 3, 4)
 	})
 }
 
 // The decided value pairs operator 2's block with a payload root that is not the one operator 2 produced (a
 // value the value check accepts: it requires a payload root, not this operator's). No operator's produced
 // envelope blinds to the decided envelope root, so every operator signs the decided roots and submits the
-// block, and nobody publishes an envelope.
+// block, and nobody publishes an envelope. Operator 2, whose block was decided, stays as silent as the others
+// even after the slot ends: no reveal watch starts without a matched builder. That silence is today's
+// behavior, pinned here; a warning on operator 2 would be a runner change.
 func TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		cluster := newProposerCluster(t, ownBeacons(t))
@@ -706,13 +752,15 @@ func TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced(t *testing.T)
 			require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 			require.Equal(t, 1, o.logs.FilterMessage(clusterNotBuilderLog).Len(), "operator %d", o.id)
 		}
-		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+		cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 	})
 }
 
 // The decided operator's beacon node returned an envelope that keeps its block's payload but disagrees with
 // the block on another field. The decided envelope is derived from the block, so the produced one doesn't
 // blind to it, and nobody publishes: the whole envelope must match, not only the block and payload roots.
+// Operator 2 stays as silent as the others even after the slot ends, as in
+// TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced.
 func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testing.T) {
 	for name, edit := range map[string]func(*gloas.ExecutionPayloadEnvelope){
 		"builder index":            func(e *gloas.ExecutionPayloadEnvelope) { e.BuilderIndex = 7 },
@@ -740,7 +788,7 @@ func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testi
 					require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 					require.Equal(t, 1, o.logs.FilterMessage(clusterNotBuilderLog).Len(), "operator %d", o.id)
 				}
-				cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+				cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 			})
 		})
 	}
@@ -787,7 +835,7 @@ func TestProposerClusterGloasEnvelopeSharedBeaconNode(t *testing.T) {
 				o.requireNoPostErrors(t)
 				require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
 			}
-			cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+			cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 		})
 	})
 
@@ -805,7 +853,7 @@ func TestProposerClusterGloasEnvelopeSharedBeaconNode(t *testing.T) {
 				o.requireNoPostErrors(t)
 				require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
 			}
-			cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+			cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 		})
 	})
 }
@@ -827,9 +875,82 @@ func TestProposerClusterGloasExternalBid(t *testing.T) {
 			require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
 			require.False(t, o.runner.awaitingEnvelope(), "operator %d: no envelope to wait for on an external bid", o.id)
 			require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
+			cluster.verifyBlockSignature(t, o.beacon.blocks[0], value)
 			require.Empty(t, o.beacon.envelopes, "operator %d", o.id)
 		}
-		cluster.requireNoErrorOrWarnLogs(t, 1, 2, 3, 4)
+		cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
+	})
+}
+
+// Operators on a remote signer can't sign the envelope, so they send the block entry alone. With at most f
+// of them, the builder still reaches the envelope quorum from the others and publishes once. With more than
+// f, every operator still submits the block and finishes the duty, nobody publishes, and when the slot ends
+// the builder alone warns that its payload went unrevealed.
+func TestProposerClusterGloasEnvelopeMixedSigners(t *testing.T) {
+	t.Parallel()
+
+	const builder = spectypes.OperatorID(1)
+	tests := []struct {
+		name      string
+		remote    []spectypes.OperatorID
+		envelopes int
+		want      map[spectypes.OperatorID][]string
+	}{
+		{name: "one remote signer", remote: []spectypes.OperatorID{4}, envelopes: 1},
+		{name: "two remote signers", remote: []spectypes.OperatorID{3, 4}, envelopes: 0, want: map[spectypes.OperatorID][]string{builder: {clusterRevealMissLog}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				cluster := newProposerCluster(t, ownBeacons(t), tt.remote...)
+				cluster.startAndProduce(t)
+				value := cluster.decide(t, builder)
+				for _, id := range tt.remote {
+					require.Len(t, cluster.op(id).postConsensusPacket(t).Messages, 1, "operator %d sends the block entry alone", id)
+				}
+				cluster.deliverAll(t)
+
+				require.Equal(t, tt.envelopes, cluster.totalEnvelopes())
+				require.Len(t, cluster.op(builder).beacon.envelopes, tt.envelopes)
+				for _, o := range cluster.operators {
+					o.requireNoPostErrors(t)
+					require.True(t, o.runner.State.Succeeded, "operator %d", o.id)
+					require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
+					cluster.verifyBlockSignature(t, o.beacon.blocks[0], value)
+				}
+				cluster.requireLogsAfterSlot(t, tt.want, 1, 2, 3, 4)
+			})
+		})
+	}
+}
+
+// A non-builder whose beacon node refuses the decided block (one it didn't produce) reports the refusal and
+// fails its duty; the other three succeed and the builder publishes once. This pins today's behavior: on the
+// pre-Gloas path such a refusal ends as not published, logged at Info. How a real beacon node answers a block
+// it didn't build is for a devnet to show.
+func TestProposerClusterGloasNonBuilderBlockRefused(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		const builder, refusing = spectypes.OperatorID(1), spectypes.OperatorID(3)
+		beacons := ownBeacons(t)
+		beacons[refusing-1].blockErr = errors.New("beacon node refused the block")
+		cluster := newProposerCluster(t, beacons)
+		cluster.startAndProduce(t)
+		cluster.decide(t, builder)
+		cluster.deliverAll(t)
+
+		require.Equal(t, 1, cluster.totalEnvelopes())
+		require.Len(t, cluster.op(builder).beacon.envelopes, 1)
+		r := cluster.op(refusing)
+		require.False(t, r.runner.State.Succeeded, "the refused block fails the duty")
+		failures := r.postFailures(t)
+		require.Len(t, failures, 1)
+		require.ErrorContains(t, failures[0], clusterBlockFailLog)
+		for _, id := range []spectypes.OperatorID{1, 2, 4} {
+			o := cluster.op(id)
+			o.requireNoPostErrors(t)
+			require.True(t, o.runner.State.Succeeded, "operator %d", id)
+		}
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{refusing: {clusterBlockFailLog, clusterDutyFailedLog}}, 1, 2, 3, 4)
 	})
 }
 
