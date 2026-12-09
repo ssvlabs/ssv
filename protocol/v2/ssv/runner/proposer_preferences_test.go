@@ -670,7 +670,20 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Empty(t, network.BroadcastedMsgs)
 		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
 		// It isn't a failed duty: the slot is emitted again once the events are past the cutoff.
-		require.True(t, disp.bySlot[proposalSlot].hasDutyRunning())
+		requireDutyOpen(t, disp.bySlot[proposalSlot].BaseRunner)
+	})
+
+	t.Run("abstains when the fee recipient as of the cutoff is unknown", func(t *testing.T) {
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{err: registrystorage.ErrFeeRecipientUnknown}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Empty(t, network.BroadcastedMsgs)
+		sub := disp.bySlot[proposalSlot]
+		require.Nil(t, sub.proposerPreferences)
+		// Concluded as not required, not as failed: a failed duty isn't marked succeeded.
+		require.Nil(t, sub.dutyConcluded, "the duty is concluded")
+		require.True(t, sub.State.Succeeded)
 	})
 
 	// SIP #94 §5: neither round gates the other. The request-auth round has no fee recipient in it, so it
@@ -689,7 +702,7 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs))
 		waiting := disp.bySlot[proposalSlot]
 		require.Nil(t, waiting.proposerPreferences)
-		require.True(t, waiting.hasDutyRunning())
+		requireDutyOpen(t, waiting.BaseRunner)
 
 		// The events are processed past the cutoff and the scheduler emits the slot again.
 		feeRecipients.err = nil
@@ -706,4 +719,12 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(1))
 		require.Equal(t, uint64(cfg.EpochStartTime(1).Unix()), cfg.ProposerPreferencesFeeRecipientCutoff(2))
 	})
+}
+
+// requireDutyOpen checks that the duty is running and hasn't concluded: concluding it, as failed or otherwise,
+// hands the outcome to the watcher and clears dutyConcluded.
+func requireDutyOpen(t *testing.T, b *BaseRunner) {
+	t.Helper()
+	require.True(t, b.hasDutyRunning())
+	require.NotNil(t, b.dutyConcluded, "the duty has concluded")
 }

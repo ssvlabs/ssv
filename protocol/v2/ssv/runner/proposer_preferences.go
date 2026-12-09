@@ -558,6 +558,15 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 		logger.Info("proposer preferences not signed yet: contract events are not processed past the fee recipient cutoff",
 			fields.Slot(proposalSlot), zap.Error(err))
 		return nil
+	case errors.Is(err, registrystorage.ErrFeeRecipientUnknown):
+		// Not a failure either: the fee recipient history was rebuilt after a version that kept none processed
+		// blocks, and the owner's value as of this cutoff is unknown. This operator abstains rather than sign a
+		// value its peers may not. No later emission can change that, so the duty concludes; the request-auth
+		// round above is unaffected.
+		logger.Info("proposer preferences not signed: the fee recipient as of the cutoff is unknown after the history was rebuilt",
+			fields.Slot(proposalSlot), zap.Error(err))
+		r.markDutyNotRequired()
+		return nil
 	default:
 		// Building hits the beacon node (dependent-root fetch) and validator config (fee recipient);
 		// a failure there is operational, so record a failed duty to surface it in metrics.
@@ -619,8 +628,9 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 // around an update they would sign different preferences and miss quorum, and gossip keeps only the first
 // preference per (dependent_root, proposal_slot). The cutoff is a function of the proposal epoch, so every
 // operator, and every re-emission for the slot, reads the same value; an update after it applies from the
-// first epoch whose cutoff includes it. The read fails until the events are processed past the cutoff: an
-// operator that lags signs late rather than signing another value.
+// first epoch whose cutoff includes it. The read fails until the events are processed past the cutoff
+// (ErrFeeRecipientEventsNotCovered): the scheduler emits the epoch when it is due whether or not they are, and
+// once more when they are, so an operator that lags signs late rather than signing another value.
 func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Context, logger *zap.Logger, proposalSlot phase0.Slot) (*gloas.ProposerPreferences, error) {
 	validatorPubKey := r.GetShare().ValidatorPubKey
 	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
@@ -655,8 +665,8 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 	}
 
 	// The inputs are final when read here: the scheduler emits an epoch only once its dependent_root block has
-	// settled and the contract events are processed past the fee recipient cutoff, and target_gas_limit is
-	// config. A later reorg that changes dependent_root is handled — the scheduler re-emits only on a real
+	// settled, the fee recipient read above succeeds only once the contract events are processed past the
+	// cutoff, and target_gas_limit is config. A later reorg that changes dependent_root is handled — the scheduler re-emits only on a real
 	// change and message validation admits the new signing root — but a preference already published under
 	// the old root is not retracted (it is a different gossip key, so it doesn't block the new one).
 	//
