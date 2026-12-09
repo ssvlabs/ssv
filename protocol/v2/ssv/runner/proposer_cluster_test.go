@@ -456,6 +456,14 @@ func (c *proposerCluster) requireLogsAfterSlot(t *testing.T, want map[spectypes.
 	}
 }
 
+// requireOwnBlockWarning checks o's one own-block warning and whether it reports the payload root as matching.
+func (o *clusterOperator) requireOwnBlockWarning(t *testing.T, payloadRootMatches bool) {
+	t.Helper()
+	entries := o.logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage(clusterOwnBlockLog).All()
+	require.Len(t, entries, 1, "operator %d", o.id)
+	require.Equal(t, payloadRootMatches, entries[0].ContextMap()["payload_root_matches"], "operator %d", o.id)
+}
+
 func atWarn(msg string) string  { return zapcore.WarnLevel.String() + " " + msg }
 func atError(msg string) string { return zapcore.ErrorLevel.String() + " " + msg }
 
@@ -499,6 +507,7 @@ const (
 	clusterPublishFailLog = "could not submit execution payload envelope"
 	clusterBlockFailLog   = "could not submit gloas beacon block"
 	clusterDutyFailedLog  = "⚠️ duty failed"
+	clusterOwnBlockLog    = "own block decided but the produced envelope doesn't match the decided value, not publishing"
 )
 
 func ownBeacons(t *testing.T) []*clusterBeacon {
@@ -742,9 +751,8 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 // The decided value pairs operator 2's block with a payload root that is not the one operator 2 produced (a
 // value the value check accepts: it requires a payload root, not this operator's). No operator's produced
 // envelope blinds to the decided envelope root, so every operator signs the decided roots and submits the
-// block, and nobody publishes an envelope. Operator 2, whose block was decided, stays as silent as the others
-// even after the slot ends: no reveal watch starts without a matched builder. That silence is today's
-// behavior, pinned here; a warning on operator 2 would be a runner change.
+// block, and nobody publishes an envelope. Operator 2, whose block was decided, is the only one that can tell
+// the payload won't be revealed, so it alone warns; the others log at debug.
 func TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		cluster := newProposerCluster(t, ownBeacons(t))
@@ -763,15 +771,15 @@ func TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced(t *testing.T)
 			require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 			require.Equal(t, 1, o.notBuilderLogs(), "operator %d", o.id)
 		}
-		cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{2: {atWarn(clusterOwnBlockLog)}}, 1, 2, 3, 4)
+		cluster.op(2).requireOwnBlockWarning(t, false)
 	})
 }
 
 // The decided operator's beacon node returned an envelope that keeps its block's payload but disagrees with
 // the block on another field. The decided envelope is derived from the block, so the produced one doesn't
 // blind to it, and nobody publishes: the whole envelope must match, not only the block and payload roots.
-// Operator 2 stays as silent as the others even after the slot ends, as in
-// TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced.
+// Operator 2 alone warns, as in TestProposerClusterGloasEnvelopeDecidedPayloadRootNotProduced.
 func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testing.T) {
 	for name, edit := range map[string]func(*gloas.ExecutionPayloadEnvelope){
 		"builder index":            func(e *gloas.ExecutionPayloadEnvelope) { e.BuilderIndex = 7 },
@@ -799,7 +807,8 @@ func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testi
 					require.Len(t, o.beacon.blocks, 1, "operator %d", o.id)
 					require.Equal(t, 1, o.notBuilderLogs(), "operator %d", o.id)
 				}
-				cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
+				cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {atWarn(clusterOwnBlockLog)}}, 1, 2, 3, 4)
+				cluster.op(builder).requireOwnBlockWarning(t, true)
 			})
 		})
 	}
