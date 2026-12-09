@@ -23,7 +23,7 @@ import (
 )
 
 // fakeFetch serves the given blocks like executionclient's FetchHistoricalLogs: in order, then closes the
-// channels. If waitForStop is set, it waits up to two seconds for ctx to be cancelled after the last block,
+// channels. If waitForStop is set, it waits up to two seconds for ctx to be canceled after the last block,
 // before it closes, and reports whether it was.
 type fakeFetch struct {
 	calls       []func(ctx context.Context) ([]executionclient.BlockLogs, error) // one per call
@@ -224,7 +224,7 @@ func TestBackfillFeeRecipientHistory(t *testing.T) {
 		require.ErrorIs(t, err, registrystorage.ErrFeeRecipientUnknown)
 	})
 
-	t.Run("a context cancelled during the fetch leaves the history to rebuild", func(t *testing.T) {
+	t.Run("a context canceled during the fetch leaves the history to rebuild", func(t *testing.T) {
 		db := newDB(t)
 		eh := newHandler(t, db)
 		setLastProcessedBlock(t, db, lastProcessedBlock)

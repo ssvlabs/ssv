@@ -898,7 +898,7 @@ func TestStorage_RebuildFeeRecipientHistory(t *testing.T) {
 		require.NoError(t, err)
 
 		// 2,500 owners with a change each: 5,000 entries.
-		var updates []storage.FeeRecipientUpdate
+		updates := make([]storage.FeeRecipientUpdate, 0, 2_500)
 		for i := range 2_500 {
 			owner := common.BigToAddress(new(big.Int).SetInt64(int64(i + 1)))
 			updates = append(updates, storage.FeeRecipientUpdate{Owner: owner, FeeRecipient: recipientA, Block: storage.EventBlock{Number: 10, Timestamp: 100}})
