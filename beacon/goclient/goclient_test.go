@@ -122,27 +122,32 @@ func TestFastestClientResult_LosingAttemptsEnd(t *testing.T) {
 	})
 }
 
-// fastestClientResult logs which client the result came from, here not the first one configured.
+// fastestClientResult logs, at debug, the client the result came from and no other: here a winner that is
+// neither the first client configured nor the first to answer.
 func TestFastestClientResult_LogsTheWinner(t *testing.T) {
-	winner := clientAt("http://winner:5052")
-	core, logs := observer.New(zap.DebugLevel)
-	gc := &GoClient{
-		log:           zap.New(core),
-		commonTimeout: defaultCommonTimeout,
-		clients:       []Client{clientAt("http://failing:5052"), winner},
-	}
-
-	_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(_ context.Context, client Client) (int, error) {
-		if client != winner {
-			return 0, errors.New("down")
+	synctest.Test(t, func(t *testing.T) {
+		winner := clientAt("http://winner:5052")
+		core, logs := observer.New(zap.DebugLevel)
+		gc := &GoClient{
+			log:           zap.New(core),
+			commonTimeout: defaultCommonTimeout,
+			clients:       []Client{clientAt("http://failing:5052"), winner},
 		}
-		return 1, nil
-	})
-	require.NoError(t, err)
 
-	entries := logs.FilterMessage("fastest client result").All()
-	require.Len(t, entries, 1)
-	require.Equal(t, map[string]any{"route_name": "Route", "client_addr": winner.Address()}, entries[0].ContextMap())
+		_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(_ context.Context, client Client) (int, error) {
+			if client != winner {
+				return 0, errors.New("down")
+			}
+			time.Sleep(time.Millisecond) // so that the failure is read first
+			return 1, nil
+		})
+		require.NoError(t, err)
+
+		entries := logs.FilterMessage("fastest client result").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zap.DebugLevel, entries[0].Level)
+		require.Equal(t, map[string]any{"route_name": "Route", "client_addr": winner.Address()}, entries[0].ContextMap())
+	})
 }
 
 func TestHealthy(t *testing.T) {

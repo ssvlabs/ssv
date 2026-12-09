@@ -429,8 +429,8 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 // logged, since the configured order doesn't tell. When every client fails it returns their errors, joined in
 // the clients' configured order; with no clients it fails outright.
 //
-// The common timeout is the only bound on the wait, so ctx need not carry a deadline. A canceled attempt
-// may still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
+// Each attempt is bounded by the common timeout, so ctx need not carry a deadline. A canceled attempt may
+// still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
 func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
 	var zero T
 	if len(gc.clients) == 0 {

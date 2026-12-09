@@ -28,10 +28,10 @@ import (
 // go-eth2-client refuses it: a block that doesn't match the request (its slot or RANDAO reveal), one
 // inconsistent with itself (an envelope for another block, a self-build whose bid carries a value), or a
 // malformed response (a required header missing, a value header that isn't a decimal integer). Each beacon
-// client is asked directly rather than through the multi client, so that this doesn't penalize the beacon
-// node for the node's other calls. go-eth2-client's checks of a bid against the builder config are skipped:
-// the beacon node applies that config when it picks a bid, and the blocks aren't compared by value, so a
-// refused bid could only cost the proposal.
+// client is asked directly rather than through the multi client, so that a refusal doesn't penalize the
+// beacon node for the node's other calls. go-eth2-client's checks of a bid against the builder config are
+// skipped: the beacon node applies that config when it picks a bid, and the blocks aren't compared by value,
+// so a refused bid could only cost the proposal.
 func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
 	if builderConfig == nil {
 		builderConfig = gloas.NeutralProduceBuilderConfig()

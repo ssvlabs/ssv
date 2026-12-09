@@ -69,8 +69,8 @@ func NewOptions(base Options, proposerDelay time.Duration) (Options, error) {
 	}
 
 	// Note: Proposals have no hard timeout of their own, so that we never give up early on
-	// getting a block. Each beacon client's request is bounded by CommonTimeout; the duty
-	// runner's context isn't bounded by slot timing, so it is no deadline either.
+	// getting a block. Each beacon client's request is bounded by CommonTimeout; the proposer
+	// runner's context carries no deadline.
 
 	return options, nil
 }
