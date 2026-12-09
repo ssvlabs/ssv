@@ -24,4 +24,11 @@ var HoodiSSV = &SSV{
 	Forks: SSVForks{
 		Boole: math.MaxUint64,
 	},
+	GasLimitSchedule: HoodiGasLimitSchedule,
+}
+
+// HoodiGasLimitSchedule is Hoodi's GAS_LIMIT_SCHEDULE, copied from eth-clients/hoodi metadata/config.yaml:
+// 200M from the Gloas fork epoch.
+var HoodiGasLimitSchedule = []GasLimitScheduleEntry{
+	{Epoch: 143616, GasLimit: 200_000_000},
 }
