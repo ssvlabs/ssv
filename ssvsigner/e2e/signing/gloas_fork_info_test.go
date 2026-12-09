@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/altair"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/suite"
@@ -25,6 +26,9 @@ type deployedWeb3Signer struct {
 	beaconConfig *common.BeaconConfig
 	gloasEpoch   phase0.Epoch
 	gloasVersion phase0.Version
+	// scheduled: Web3Signer's own schedule for this network has Gloas at gloasEpoch, so the requests whose
+	// root depends on that schedule (the Gloas aggregate's container, the Gloas-only request types) are signed.
+	scheduled bool
 }
 
 // deployedWeb3Signers lists the setups to check. For the requests signed here, Web3Signer takes the fork
@@ -50,6 +54,7 @@ var deployedWeb3Signers = []deployedWeb3Signer{
 		beaconConfig: common.HoodiBeaconConfig,
 		gloasEpoch:   143616,
 		gloasVersion: phase0.Version{0x80, 0x00, 0x09, 0x10},
+		scheduled:    true,
 	},
 }
 
@@ -117,6 +122,19 @@ func (s *GloasForkInfoTestSuite) TestGloasForkInfo() {
 		{"sync committee message", spectypes.SSZBytes(syncCommitteeBlockRoot[:]), spectypes.DomainSyncCommittee, slot},
 		{"sync committee selection proof", &altair.SyncAggregatorSelectionData{Slot: slot, SubcommitteeIndex: 1}, spectypes.DomainSyncCommitteeSelectionProof, slot},
 		{"sync committee contribution and proof", common.NewTestContributionAndProof(slot, 1, 0), spectypes.DomainContributionAndProof, slot},
+	}
+	if d.scheduled {
+		// Web3Signer picks the aggregate's container and accepts the Gloas-only types from its own schedule,
+		// so these fail on a setup whose network config disagrees with the node's.
+		tests = append(tests, []struct {
+			name       string
+			obj        spectypes.HashRoot
+			domainType phase0.DomainType
+			slot       phase0.Slot
+		}{
+			{"Gloas aggregate and proof", common.NewTestGloasAggregateAndProof(common.NewTestAttestationData(testCurrentEpoch, testCurrentEpoch+1, slot), 0), spectypes.DomainAggregateAndProof, slot},
+			{"payload attestation", &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0x01}, Slot: slot, PayloadPresent: true}, spectypes.DomainPTCAttester, slot},
+		}...)
 	}
 
 	for _, tt := range tests {

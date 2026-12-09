@@ -69,8 +69,8 @@ e2e/
 - The remote signer refuses the self-built execution-payload envelope
 
 ### Gloas Through Deployed Setups (`TestGloasForkInfo`)
-- Runs once per deployed Web3Signer setup: 25.11.0 (pre-Gloas) and 26.12.0, both with `--network=hoodi` and Gloas at Hoodi's epoch 143616
-- Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls
+- Runs once per deployed Web3Signer setup, both with `--network=hoodi` and the node's config at Hoodi's Gloas epoch 143616: 25.11.0, whose own Hoodi schedule has no Gloas, and 26.12.0, whose schedule has it
+- Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls; on 26.12.0 also the Gloas aggregate and a payload attestation, whose roots depend on Web3Signer's own schedule
 - Both sides of the fork epoch: randao and sync committee message at the last Fulu and first Gloas slots, the aggregation slot and an attestation at the first Gloas slot
 
 ## Running Tests
