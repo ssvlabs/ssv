@@ -17,6 +17,7 @@ import (
 func TestAggregatorRunnerRunningDutySlot(t *testing.T) {
 	var nilRunner *AggregatorRunner
 	require.Zero(t, nilRunner.RunningDutySlot())
+	require.Zero(t, (&AggregatorRunner{}).RunningDutySlot(), "a nil BaseRunner")
 
 	env := newAggregatorRunnerEnv(t, protocoltesting.NewTestingBeaconNodeWrapped())
 	require.Zero(t, env.runner.RunningDutySlot())

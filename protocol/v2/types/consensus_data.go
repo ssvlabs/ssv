@@ -78,6 +78,19 @@ func GetAggregateAndProof(cd *spectypes.ProposerConsensusData) (*spec.VersionedA
 	}
 }
 
+// AggregateAndProofFork returns the fork that introduced the container GetAggregateAndProof decodes the version's
+// aggregate-and-proof as: Phase0 before Electra, Electra for Electra and Fulu, and Gloas for Gloas.
+func AggregateAndProofFork(version spec.DataVersion) spec.DataVersion {
+	switch {
+	case version >= spec.DataVersionGloas:
+		return spec.DataVersionGloas
+	case version >= spec.DataVersionElectra:
+		return spec.DataVersionElectra
+	default:
+		return spec.DataVersionPhase0
+	}
+}
+
 // GetAggregatorIndexAndData returns the aggregator index of an aggregator duty's aggregate-and-proof and the data of the
 // attestation it aggregates.
 func GetAggregatorIndexAndData(cd *spectypes.ProposerConsensusData) (phase0.ValidatorIndex, *phase0.AttestationData, error) {

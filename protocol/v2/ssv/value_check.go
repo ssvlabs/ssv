@@ -335,16 +335,18 @@ func (v *aggregatorChecker) CheckValue(value []byte) error {
 		return err
 	}
 
-	// At Gloas slots the aggregate must decode as the Gloas type (SIP #94 §2): its bytes match Electra's but its root
-	// doesn't, so under any other label the operators would sign a root the chain rejects. An honest leader's beacon
-	// node labels these slots Gloas. Earlier slots aren't checked, since there a Gloas label isn't certain to fail.
-	if v.beaconConfig.IsGloasAtSlot(cd.Duty.Slot) && cd.Version != networkconfig.DataVersionGloas {
+	// Version picks the container the aggregate-and-proof decodes as, and so the root the operators sign. The chain
+	// accepts only the container of the slot's fork (the Gloas one at Gloas slots, SIP #94 §2), so under any other the
+	// aggregate is lost. Versions that share it, such as Electra at Fulu slots, decode alike and pass. An honest leader
+	// takes Version from its beacon node, which names the slot's fork.
+	slotFork, _ := v.beaconConfig.ForkAtEpoch(v.beaconConfig.EstimatedEpochAtSlot(cd.Duty.Slot))
+	if ssvtypes.AggregateAndProofFork(cd.Version) != ssvtypes.AggregateAndProofFork(slotFork) {
 		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
 	}
 
 	// The aggregate-and-proof must be the duty's: its aggregator must be the duty's validator (SIP #94 §2), whose key
 	// signs it, and its attestation must be of the duty's slot, which the selection proof is for. The beacon node
-	// rejects any other, losing the aggregate, so the value fails consensus instead; an honest leader's is always the
+	// rejects any other, so the value fails consensus instead of losing the aggregate; an honest leader's is always the
 	// duty's. The selection proof and the aggregate's signature remain the leader's word.
 	aggregatorIndex, data, err := ssvtypes.GetAggregatorIndexAndData(cd)
 	if err != nil {
@@ -400,8 +402,8 @@ func checkValidatorConsensusData(
 	}
 
 	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance finish on
-	// it, and the operators would sign for a duty they aren't running (SIP #94 §4). Checked first, as ssv-spec's
-	// ProposerValueCheckF does; ssv-spec has an error code for it on the proposer only.
+	// it, and the operators would sign for a duty they aren't running. Checked first, as ssv-spec's ProposerValueCheckF
+	// does (SIP #94 §4); ssv-spec has an error code for it on the proposer only.
 	if runningDutySlot != nil {
 		if want := runningDutySlot(); want != 0 && cd.Duty.Slot != want {
 			code := spectypes.QBFTValueInvalidErrorCode
