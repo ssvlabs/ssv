@@ -157,10 +157,13 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		}
 
 		// Rule: Full data must not exceed its role's largest value at any fork (maxFullDataSizeFor). Checked before
-		// its SHA-256, and ignored rather than rejected while older nodes still relay such messages (flip to reject
-		// once all nodes enforce this rule). For an oversized message this makes every later reject, the leader,
-		// duplicate and signature ones included, an ignore, which gains a sender nothing: one without a key can have
-		// any message ignored anyway (e.g. with a wrong domain).
+		// its SHA-256, and ignored rather than rejected while honest nodes still relay such messages: older nodes,
+		// and other implementations until the limits are a network rule (ssv-spec#683). The legacy aggregator's limit
+		// is tighter than its Gloas value check, so a node without this rule validates, relays and can decide a value
+		// over it. Flip to reject once ssv-spec's validation rules have the limits and every implementation (Anchor
+		// included) enforces them. For an oversized message this makes every later reject, the leader, duplicate and
+		// signature ones included, an ignore, which gains a sender nothing: one without a key can have any message
+		// ignored anyway (e.g. with a wrong domain).
 		if maxSize := maxFullDataSizeFor(role); len(signedSSVMessage.FullData) > maxSize {
 			e := ErrFullDataTooBig
 			e.got = len(signedSSVMessage.FullData)
