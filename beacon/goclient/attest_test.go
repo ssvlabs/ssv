@@ -559,6 +559,33 @@ func TestGoClient_GetAttestationData_Weighted(t *testing.T) {
 	})
 }
 
+// blockRootToSlot records its block-header request like any other beacon request, failed or not; a root it
+// has cached isn't requested again.
+func TestBlockRootToSlot_RecordsRequest(t *testing.T) {
+	const headerSlot = phase0.Slot(500)
+	okServer, _ := createBeaconServer(t, beaconServerResponseOptions{SlotReturnedFromHeaderEndpoint: headerSlot})
+	t.Cleanup(okServer.Close)
+	failingServer, _ := createBeaconServer(t, beaconServerResponseOptions{WithHeaderEndpointError: true})
+	t.Cleanup(failingServer.Close)
+	client, err := createClient(t.Context(), okServer.URL+";"+failingServer.URL, false)
+	require.NoError(t, err)
+	okClient, failingClient := client.clients[0], client.clients[1]
+
+	recordedBefore := recordedCLRequests(t, "BeaconBlockHeader", nil)
+	for range 2 { // the second time from the cache
+		slot, err := client.blockRootToSlot(t.Context(), okClient, phase0.Root{1}, 100, client.log)
+		require.NoError(t, err)
+		require.Equal(t, headerSlot, slot)
+	}
+	_, err = client.blockRootToSlot(t.Context(), failingClient, phase0.Root{2}, 100, client.log)
+	require.Error(t, err)
+
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: okClient.Address(), method: http.MethodGet}:                                                            1,
+		{server: failingClient.Address(), method: http.MethodGet, failed: true, status: http.StatusInternalServerError}: 1,
+	}, recordedCLRequests(t, "BeaconBlockHeader", recordedBefore))
+}
+
 func createClient(
 	ctx context.Context,
 	beaconServerURL string,
