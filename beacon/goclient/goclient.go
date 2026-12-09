@@ -425,8 +425,9 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 
 // fastestClientResult tries every beacon client at once (see tryClient) and returns the first success,
 // canceling the attempts still in flight. It is for a time-critical route such as block production: a slow
-// or hung client delays the result only when no other one answers. When every client fails it returns their
-// errors, joined in the clients' configured order; with no clients it fails outright.
+// or hung client delays the result only when no other one answers. The client the result came from is
+// logged, since the configured order doesn't tell. When every client fails it returns their errors, joined in
+// the clients' configured order; with no clients it fails outright.
 //
 // The common timeout is the only bound on the wait, so ctx need not carry a deadline. A canceled attempt
 // may still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
@@ -459,6 +460,10 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 	for range gc.clients {
 		r := <-results
 		if r.err == nil {
+			gc.log.Debug("fastest client result",
+				zap.String("route_name", routeName),
+				zap.String("client_addr", gc.clients[r.clientIdx].Address()),
+			)
 			return r.res, nil
 		}
 		clientErrs[r.clientIdx] = r.err

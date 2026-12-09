@@ -16,6 +16,7 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
@@ -119,6 +120,29 @@ func TestFastestClientResult_LosingAttemptsEnd(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, winner.Address(), got)
 	})
+}
+
+// fastestClientResult logs which client the result came from, here not the first one configured.
+func TestFastestClientResult_LogsTheWinner(t *testing.T) {
+	winner := clientAt("http://winner:5052")
+	core, logs := observer.New(zap.DebugLevel)
+	gc := &GoClient{
+		log:           zap.New(core),
+		commonTimeout: defaultCommonTimeout,
+		clients:       []Client{clientAt("http://failing:5052"), winner},
+	}
+
+	_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(_ context.Context, client Client) (int, error) {
+		if client != winner {
+			return 0, errors.New("down")
+		}
+		return 1, nil
+	})
+	require.NoError(t, err)
+
+	entries := logs.FilterMessage("fastest client result").All()
+	require.Len(t, entries, 1)
+	require.Equal(t, map[string]any{"route_name": "Route", "client_addr": winner.Address()}, entries[0].ContextMap())
 }
 
 func TestHealthy(t *testing.T) {
