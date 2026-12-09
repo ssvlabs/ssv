@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 	"github.com/ssvlabs/ssv/observability"
@@ -242,6 +243,50 @@ func TestGetGloasBeaconBlock_BuilderBid(t *testing.T) {
 	want, err := cfg.MarshalSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, body)
+}
+
+// GetGloasBeaconBlock logs, at debug, which beacon node's block it uses (here not the first one configured,
+// which fails) and whether that node built the block itself.
+func TestGetGloasBeaconBlock_LogsTheBlockUsed(t *testing.T) {
+	bid := testGloasBlock()
+	bid.Body.SignedExecutionPayloadBid.Message.BuilderIndex, bid.Body.SignedExecutionPayloadBid.Message.Value = 5, 10
+
+	tests := []struct {
+		name      string
+		response  mocks.Response
+		selfBuild bool
+	}{
+		{name: "self-build", response: produceResponse(t, testGloasContents(t), true), selfBuild: true},
+		{name: "builder's bid", response: produceResponse(t, bid, false), selfBuild: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			failing := newFakeNode(t, produceRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)))
+			serving := newFakeNode(t, produceRoute, tc.response)
+			core, logs := observer.New(zap.DebugLevel)
+			client, err := New(t.Context(), zap.New(core), Options{
+				BeaconNodeAddr: failing.srv.URL + ";" + serving.srv.URL,
+				CommonTimeout:  time.Second,
+				LongTimeout:    time.Second,
+			})
+			require.NoError(t, err)
+
+			_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig("https://builder.example.com", 10))
+			require.NoError(t, err)
+
+			entries := logs.FilterMessage("selected fastest gloas proposal").All()
+			require.Len(t, entries, 1)
+			require.Equal(t, zap.DebugLevel, entries[0].Level)
+			logged := entries[0].ContextMap()
+			require.IsType(t, time.Duration(0), logged["took"])
+			delete(logged, "took")
+			require.Equal(t, map[string]any{
+				"slot":        uint64(7),
+				"client_addr": client.clients[1].Address(),
+				"self_build":  tc.selfBuild,
+			}, logged)
+		})
+	}
 }
 
 // GetGloasBeaconBlock isn't stopped by a beacon node that is down, by one that predates the beacon-APIs#630
