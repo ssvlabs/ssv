@@ -13,14 +13,13 @@ import (
 	"github.com/ssvlabs/ssv/utils/format"
 )
 
-// errSingleClient adds the client's address and the route to a single-client error, with the request URL a
-// transport error quotes masked (see maskRequestURL).
+// errSingleClient adds the client's address and the route to a single-client error, masking the request URL
+// a transport error quotes (see maskRequestURL).
 func errSingleClient(err error, clientAddr string, routeName string) error {
 	return fmt.Errorf("single-client request %s -> %s: %w", clientAddr, routeName, maskRequestURL(err))
 }
 
-// errMultiClient adds the route to a multi-client error, with the request URL a transport error quotes masked
-// (see maskRequestURL).
+// errMultiClient adds the route to a multi-client error, masking the request URL as errSingleClient does.
 func errMultiClient(err error, routeName string) error {
 	return fmt.Errorf("multi-client request -> %s: %w", routeName, maskRequestURL(err))
 }
@@ -34,7 +33,8 @@ func maskRequestURL(err error) error {
 	if !errors.As(err, &urlErr) {
 		return err
 	}
-	// The wrappers above the *url.Error already carry its text, with the URL quoted, in their own.
+	// url.Error prints its URL quoted, and the wrappers above it carry that text in their own, so the quoted
+	// form is replaced throughout.
 	masked := strings.ReplaceAll(err.Error(), strconv.Quote(urlErr.URL), strconv.Quote(format.RedactURL(urlErr.URL)))
 	return &maskedURLError{err: err, text: masked}
 }

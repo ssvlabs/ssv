@@ -52,7 +52,7 @@ func TestSubmitProposerPreferences(t *testing.T) {
 	// SignedProposerPreferences is fixed-size, so the SSZ list is its elements back to back.
 	want, err := prefs[0].MarshalSSZ()
 	require.NoError(t, err)
-	failing.lastRequest(t)
+	require.Equal(t, 1, failing.requestCount())
 	for _, node := range accepting {
 		req, body := node.lastRequest(t)
 		require.Equal(t, http.MethodPost, req.Method)
@@ -90,17 +90,9 @@ func TestProposerDutiesDependentRoot(t *testing.T) {
 		{name: "null duty", response: `{"dependent_root":"` + root.String() + `","execution_optimistic":false,"data":[null]}`, wantErr: "nil proposer duty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
-				if r.URL.Path == "/eth/v2/validator/duties/proposer/3" {
-					return mocks.NewResponse(json.RawMessage(tc.response)), nil
-				}
-				return resp, nil
-			})
-			defer srv.Close()
-			client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: srv.URL, CommonTimeout: time.Second, LongTimeout: time.Second})
-			require.NoError(t, err)
+			node := newFakeNode(t, "/eth/v2/validator/duties/proposer/3", mocks.NewResponse(json.RawMessage(tc.response)))
 
-			got, err := client.ProposerDutiesDependentRoot(t.Context(), 3)
+			got, err := newFakeNodeClient(t, node).ProposerDutiesDependentRoot(t.Context(), 3)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

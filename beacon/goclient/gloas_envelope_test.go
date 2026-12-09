@@ -52,7 +52,7 @@ func TestSubmitExecutionPayloadEnvelope(t *testing.T) {
 
 	want, err := contents.MarshalSSZ()
 	require.NoError(t, err)
-	failing.lastRequest(t)
+	require.Equal(t, 1, failing.requestCount())
 	for _, node := range accepting {
 		req, body := node.lastRequest(t)
 		require.Equal(t, http.MethodPost, req.Method)

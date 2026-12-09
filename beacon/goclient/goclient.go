@@ -389,8 +389,7 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 
 // firstClientResult runs fn against each beacon client in turn, each under its own common-timeout
 // budget, and returns the first success. When every client fails it returns their joined errors; with no
-// clients it fails outright. Each attempt is recorded as one request under httpMethod; as on the
-// go-eth2-client routes, its duration includes decoding the response.
+// clients it fails outright. Each attempt is recorded as one request under httpMethod.
 func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
 	var zero T
 	if len(gc.clients) == 0 {

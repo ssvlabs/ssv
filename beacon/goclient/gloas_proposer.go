@@ -83,8 +83,7 @@ func producedBlock(resp *api.Response[*api.VersionedEPBSProposal]) (*gloas.Produ
 	}
 	proposal := resp.Data
 	produced := &gloas.ProducedBlock{BuilderURL: responseHeader(resp.Metadata, "Eth-Builder-Url")}
-	// go-eth2-client fills the arm Eth-Execution-Payload-Included selects: the block, and the envelope too when
-	// the payload is included.
+	// go-eth2-client fills the one arm Eth-Execution-Payload-Included selects: Gloas or GloasContents.
 	if !proposal.ExecutionPayloadIncluded {
 		produced.Block = proposal.Gloas
 		return produced, nil
@@ -99,8 +98,8 @@ func producedBlock(resp *api.Response[*api.VersionedEPBSProposal]) (*gloas.Produ
 	return produced, nil
 }
 
-// responseHeader returns the response header name, which go-eth2-client passes on in the response metadata,
-// or "" when the beacon node didn't send it.
+// responseHeader returns the named response header's value, which go-eth2-client passes on in the response
+// metadata, or "" when the beacon node didn't send it.
 func responseHeader(metadata map[string]any, name string) string {
 	for key, value := range metadata {
 		if strings.EqualFold(key, name) {

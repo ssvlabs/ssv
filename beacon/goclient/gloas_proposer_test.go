@@ -297,7 +297,7 @@ func TestSubmitGloasBeaconBlock(t *testing.T) {
 
 			require.NoError(t, client.SubmitGloasBeaconBlock(t.Context(), block, builderURL))
 
-			failing.lastRequest(t)
+			require.Equal(t, 1, failing.requestCount())
 			for _, node := range accepting {
 				req, body := node.lastRequest(t)
 				require.Equal(t, http.MethodPost, req.Method)

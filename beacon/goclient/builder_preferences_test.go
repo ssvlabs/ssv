@@ -61,7 +61,7 @@ func TestSubmitBuilderPreferences(t *testing.T) {
 
 	require.NoError(t, client.SubmitBuilderPreferences(t.Context(), entries))
 
-	failing.lastRequest(t)
+	require.Equal(t, 1, failing.requestCount())
 	for _, node := range accepting {
 		req, body := node.lastRequest(t)
 		require.Equal(t, http.MethodPost, req.Method)
