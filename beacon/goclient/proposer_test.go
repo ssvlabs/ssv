@@ -496,7 +496,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnProviderError(t *testing.T) {
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)
@@ -528,7 +528,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnEmptyPreparations(t *testing.T
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)
@@ -597,6 +597,7 @@ func TestProposalPreparationReconnectLogic_SubmitsSuccessfully(t *testing.T) {
 		return expectedPreparations, nil
 	})
 
+	recordedBefore := recordedCLRequests(t, "SubmitProposalPreparations", nil)
 	// Manually trigger reconnection behavior
 	if len(client.clients) > 0 {
 		client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log)
@@ -607,6 +608,10 @@ func TestProposalPreparationReconnectLogic_SubmitsSuccessfully(t *testing.T) {
 	defer mu.Unlock()
 	require.True(t, submissionCalled, "submission endpoint should be called")
 	require.Equal(t, expectedPreparations, submittedPreparations)
+	// Recorded under the regular submit's route.
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: client.clients[0].Address(), method: http.MethodPost}: 1,
+	}, recordedCLRequests(t, "SubmitProposalPreparations", recordedBefore))
 }
 
 func TestProposalPreparationReconnectLogic_HandlesSubmissionError(t *testing.T) {
@@ -637,11 +642,15 @@ func TestProposalPreparationReconnectLogic_HandlesSubmissionError(t *testing.T) 
 		}, nil
 	})
 
+	recordedBefore := recordedCLRequests(t, "SubmitProposalPreparations", nil)
 	// Should handle submission error gracefully
 	if len(client.clients) > 0 {
 		client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log)
 	}
 	require.Equal(t, 1, submissionAttempts, "should attempt submission once")
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: client.clients[0].Address(), method: http.MethodPost, failed: true, status: http.StatusInternalServerError}: 1,
+	}, recordedCLRequests(t, "SubmitProposalPreparations", recordedBefore))
 }
 
 func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
@@ -653,7 +662,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)

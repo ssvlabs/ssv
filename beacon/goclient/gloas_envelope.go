@@ -2,44 +2,38 @@ package goclient
 
 import (
 	"context"
-	"fmt"
+
+	"github.com/attestantio/go-eth2-client/api"
+	"github.com/attestantio/go-eth2-client/spec"
 
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
-// Gloas §6 envelope publish endpoint (beacon-APIs#580, merged 2026-06-29). The body form is selected by the
-// required Eth-Blob-Data-Included header (beacon-APIs#624): "true" is SignedExecutionPayloadEnvelopeContents,
-// the signed envelope with its blobs and KZG proofs, which any beacon node can broadcast; "false" is the
-// bare signed envelope, accepted only by the node that built the block and cached them. The node always
-// sends the former (SIP #94 §6).
-const (
-	gloasPublishEnvelopePath = "/eth/v1/beacon/execution_payload_envelopes"
-	blobDataIncludedHeader   = "Eth-Blob-Data-Included"
-)
-
-// SubmitExecutionPayloadEnvelope publishes the §6 reveal as SSZ to all configured beacon nodes concurrently,
-// succeeding if at least one accepts it. Carrying the blob data lets every node broadcast it, so the reveal
-// has the same all-node redundancy as the §4 block publish. Re-publishing is safe — nodes dedupe by block
-// root. Hand-rolled: it predates the go-eth2-client fork's typed envelope calls (issue #3014).
+// SubmitExecutionPayloadEnvelope publishes the §6 reveal to all configured beacon nodes concurrently,
+// succeeding if at least one accepts it. go-eth2-client sends it as SSZ with its blobs and KZG proofs
+// (Eth-Blob-Data-Included: true, beacon-APIs#624), the form any beacon node can broadcast, not only the one
+// that built the block, so the reveal has the same all-node redundancy as the §4 block publish (SIP #94 §6).
+// Re-publishing is safe — nodes dedupe by block root — and an already-known answer counts as success (see
+// isAlreadyKnown): the builder operator publishes to each of its beacon nodes, and operators sharing a
+// beacon node both publish the identical reveal, so a node can receive it twice.
 func (gc *GoClient) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
-	body, err := contents.MarshalSSZ()
-	if err != nil {
-		return fmt.Errorf("marshal signed execution payload envelope contents: %w", err)
+	opts := &api.SubmitExecutionPayloadEnvelopeOpts{
+		SignedExecutionPayloadEnvelope: &spec.VersionedSignedExecutionPayloadEnvelope{
+			Version: spec.DataVersionGloas,
+			Gloas:   contents.SignedExecutionPayloadEnvelope,
+		},
+		KZGProofs: contents.KZGProofs,
+		Blobs:     contents.Blobs,
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
 	defer cancel()
 
 	return gc.multiClientSubmit(ctx, "SubmitExecutionPayloadEnvelope", func(ctx context.Context, client Client) error {
-		return submitExecutionPayloadEnvelope(ctx, gc.clientAddresses[client], body)
+		err := client.SubmitExecutionPayloadEnvelope(ctx, opts)
+		if isAlreadyKnown(err) {
+			return nil
+		}
+		return err
 	})
-}
-
-// submitExecutionPayloadEnvelope POSTs the SSZ contents tagged Eth-Blob-Data-Included: true. An
-// already-known answer counts as success (see gloasPublishSSZ): the builder operator publishes to each of
-// its beacon nodes, and operators sharing a beacon node both publish the identical reveal, so a node can
-// receive it twice.
-func submitExecutionPayloadEnvelope(ctx context.Context, addr unmaskedAddr, contentsSSZ []byte) error {
-	headers := map[string]string{blobDataIncludedHeader: "true"}
-	return gloasPublishSSZ(ctx, addr, gloasPublishEnvelopePath, contentsSSZ, headers)
 }

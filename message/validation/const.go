@@ -64,19 +64,30 @@ const maxRequestAuthDistinctRoots = gloas.MaxRequestAuthDistinctRoots
 const maxRequestAuthEntries = gloas.MaxRequestAuthEntries
 
 const (
-	signatureSize    = 256
-	signatureOffset  = 0
-	operatorIDOffset = signatureOffset + signatureSize
-	MessageOffset    = operatorIDOffset + operatorIDSize
+	msgTypeSize       = 8 // uint64
+	maxSignaturesSize = maxSignatures * rsaSignatureSize
+	maxOperatorIDSize = maxSignatures * operatorIDSize
 )
 
 const (
-	qbftMsgTypeSize            = 8     // uint64
-	heightSize                 = 8     // uint64
-	roundSize                  = 8     // uint64
-	maxNoJustificationSize     = 3616  // from KB
-	max1JustificationSize      = 50624 // from KB
-	maxConsensusMsgSize        = qbftMsgTypeSize + heightSize + roundSize + identifierSize + rootSize + roundSize + maxSignatures*(maxNoJustificationSize+max1JustificationSize)
+	qbftMsgTypeSize = 8 // uint64
+	heightSize      = 8 // uint64
+	roundSize       = 8 // uint64
+	// qbftMsgFieldsSize is the sum of the field sizes, without SSZ offsets, of a consensus message without its
+	// justifications (Round and DataRound each take roundSize). SSZ adds a 4-byte offset for each variable-size field
+	// and each variable-size list element, so this size and the three below are smaller than their messages'
+	// encodings.
+	qbftMsgFieldsSize = qbftMsgTypeSize + heightSize + roundSize + identifierSize + rootSize + roundSize
+	// maxNoJustificationSize is the sum of the field sizes, without SSZ offsets, of a signed consensus message with
+	// no justifications (a prepare).
+	maxNoJustificationSize = maxSignaturesSize + maxOperatorIDSize + msgTypeSize + identifierSize + qbftMsgFieldsSize
+	// max1JustificationSize is the sum of the field sizes, without SSZ offsets, of a signed consensus message
+	// justified by one such message per signer (a prepared round change).
+	max1JustificationSize = maxNoJustificationSize + maxSignatures*maxNoJustificationSize
+	// maxConsensusMsgSize is the sum of the field sizes, without SSZ offsets, of the largest consensus message: a
+	// proposal justified by a prepared round change and a prepare per signer. maxEncodedConsensusMsgSize's encoding
+	// overhead covers the offsets (TestSizeCapsCoverSpecWorstCase).
+	maxConsensusMsgSize        = qbftMsgFieldsSize + maxSignatures*(maxNoJustificationSize+max1JustificationSize)
 	maxEncodedConsensusMsgSize = maxConsensusMsgSize + maxConsensusMsgSize/encodingOverheadDivisor + 4
 )
 
@@ -92,16 +103,56 @@ const (
 	maxEncodedPartialSignatureSize = maxPartialSignatureMsgsSize + maxPartialSignatureMsgsSize/encodingOverheadDivisor + 4
 )
 
+// Consensus values (SignedSSVMessage.FullData). Message validation does not decode them, and from Gloas on decoding
+// would not bound a block or an aggregate anyway: their lists and aggregation bits are progressive (EIP-7916,
+// EIP-7688). So validation holds each role's FullData to the role's largest value at any fork (maxFullDataSizeFor),
+// within FullData's own ssz-max. const_test.go builds the largest values and pins these sizes.
 const (
-	msgTypeSize           = 8 // uint64
-	maxSignaturesSize     = maxSignatures * rsaSignatureSize
-	maxOperatorIDSize     = maxSignatures * operatorIDSize
-	pectraMaxFullDataSize = 8388836 // from spectypes.SignedSSVMessage
+	// maxFullDataSize is SignedSSVMessage.FullData's ssz-max.
+	maxFullDataSize = 8388836
+
+	// proposerConsensusDataOverhead is a ProposerConsensusData's encoding besides DataSSZ, at its largest duty
+	// (13 sync committee indices).
+	proposerConsensusDataOverhead = 228
+
+	// maxCommitteeValueSize is the committee's value: a BeaconVote, 120 bytes from Gloas on and 112 before.
+	maxCommitteeValueSize = 120
+
+	// maxProposerValueSize keeps FullData's cap, which ssv-spec sized for a pre-Gloas block and its execution
+	// payload. A Gloas block carries a bid instead: the largest Gloas proposal (every list of the block at its limit,
+	// every attestation and attester slashing at the beacon chain's largest) encodes in
+	// maxGloasProposalDataSizeWithoutDepositRequests bytes, plus gloasDepositRequestSize per deposit request of the
+	// parent payload. Gloas sets no limit on those (gas does) and the proposer does not choose them: the cap fits
+	// ~30,900 of them, and a tighter one would let anyone who floods a payload with deposits make the next
+	// proposer's cluster miss its slot.
+	maxProposerValueSize                           = maxFullDataSize
+	maxGloasProposalDataSizeWithoutDepositRequests = 2454408
+	gloasDepositRequestSize                        = 192
+
+	// maxAggregatorCommitteeValueSize keeps FullData's cap, which is below the value's own ssz-max.
+	maxAggregatorCommitteeValueSize = maxFullDataSize
+
+	// maxAggregatedAttestationSize is ssv-spec's bound on an aggregate (AggregatedAttestations' ssz-max): well above
+	// the beacon chain's largest (16621 bytes), as a Gloas aggregate's aggregation bits are a progressive bitlist.
+	maxAggregatedAttestationSize = 131308
+
+	// maxAggregatorValueSize is the legacy aggregator's value: a ProposerConsensusData holding an AggregateAndProof
+	// (aggregator index, aggregate offset and selection proof, then the aggregate). Before Gloas the aggregate's type
+	// bounds it far lower; from Gloas on neither its type nor the value check does, so it gets ssv-spec's bound.
+	maxAggregatorValueSize = proposerConsensusDataOverhead + validatorIndexSize + 4 + 96 + maxAggregatedAttestationSize
+
+	// maxSyncCommitteeContributions is the most contributions the legacy sync committee contribution's value holds.
+	maxSyncCommitteeContributions = 13
+
+	// maxSyncCommitteeContributionValueSize is the legacy sync committee contribution's value: a
+	// ProposerConsensusData holding its contributions, each an offset, a selection proof and a
+	// SyncCommitteeContribution.
+	maxSyncCommitteeContributionValueSize = proposerConsensusDataOverhead + maxSyncCommitteeContributions*(4+96+160)
 )
 
 const (
 	maxPayloadDataSize = max(maxEncodedConsensusMsgSize, maxEncodedPartialSignatureSize)
-	maxSignedMsgSize   = maxSignaturesSize + maxOperatorIDSize + msgTypeSize + identifierSize + maxPayloadDataSize + pectraMaxFullDataSize
+	maxSignedMsgSize   = maxSignaturesSize + maxOperatorIDSize + msgTypeSize + identifierSize + maxPayloadDataSize + maxFullDataSize
 )
 
 // MaxEncodedMsgSize defines max pubsub message size

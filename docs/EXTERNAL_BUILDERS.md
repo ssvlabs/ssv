@@ -24,8 +24,8 @@ testnet is tracked in [ssvlabs/aetheria#173](https://github.com/ssvlabs/aetheria
 Configuration is the `Builders` block (see `config.example.yaml`), using the ecosystem's
 [keymanager-APIs#88](https://github.com/ethereum/keymanager-APIs/pull/88) `BuilderConfig` vocabulary:
 top-level `MinBid` and `BuilderBoostFactor` (applied to p2p bids, and the default for any entry that omits
-its own) plus an `Entries` list — each entry `URL`, `AuthData`, optional `BuilderPubKeys`,
-`MaxExecutionPayment`, `MinBid`, `BuilderBoostFactor`.
+its own) plus an `Entries` list — each entry `URL`, `AuthData`, optional `BuilderPubKeys` (at most
+64), `MaxExecutionPayment`, `MinBid`, `BuilderBoostFactor`.
 
 **Every operator of every committee sharing a validator MUST configure the identical list — all `n`
 operators, not just a quorum.** The builder authenticates the cluster by one BLS signature over
@@ -47,13 +47,10 @@ byte-identical `data`:
   explicitly (see [MEV-Boost and commit-boost after Gloas](#mev-boost-and-commit-boost-after-gloas)).
 - The unsigned knobs (`MinBid`, `BuilderBoostFactor`, `MaxExecutionPayment`) don't affect signing, but
   divergence makes the cluster's effective bid policy depend on which operator leads the round — keep them
-  identical too. They are sent on the `produceBlockV4` POST and honored by beacon nodes that implement it
-  (beacon-APIs#630); against an older node the request falls back to GET, where only `BuilderBoostFactor`
-  still applies (the GET's long-standing knob) — `MinBid` and the per-entry knobs are POST-only.
-- Remote-signing operators (Web3Signer) cannot produce request-auth partials — there is no request-auth
-  signing type there yet. A node with `Builders` entries set and a remote signer warns at startup and drops
-  its direct-builder **entries** (keeping the top-level p2p knobs); the cluster still reconstructs auths
-  while at most `f` operators are remote-signing.
+  identical too. They are sent on the `produceBlockV4` POST (beacon-APIs#630).
+- Remote-signing operators sign request auths through Web3Signer's `BUILDER_REQUEST_AUTH` request, which
+  needs Web3Signer 26.9.0+ and an ssv-signer release with Gloas support. With older versions their auth
+  partials fail, and the cluster still reconstructs auths while at most `f` of its operators can't sign them.
 
 ### How it works
 
@@ -76,10 +73,20 @@ local-build config (empty `builders`, `builder_boost_factor` 100). The 100 weigh
 with the local build — profit maximization, the same default beacon nodes applied to the pre-#630 GET — so
 an unconfigured cluster behaves as before, which also means it follows p2p bids as soon as staked builders
 gossip any. A cluster that prefers its own local build instead sets a knobs-only config —
-`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable". A
-beacon node that predates the #630 POST answers it with 404/405; the node falls back to the legacy GET for
-that node, still carrying `BuilderBoostFactor` (the one knob that GET honors) — `MinBid` and the per-entry
-knobs are POST-only.
+`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable".
+
+Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse v8.3.0, Prysm v7.2.0, Teku
+26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
+404/405, and the node moves on to its next beacon node.
+
+The node requests the block through go-eth2-client, which refuses a block that doesn't match the request (its
+slot or RANDAO reveal), one inconsistent with itself (a payload envelope for another block, a self-built block
+whose bid carries a value) and a malformed response (a required header missing, a value header that isn't a
+decimal integer), so the node moves on to its next beacon node as well. Neither the node nor go-eth2-client
+checks the bid against this config. The beacon node applies `MinBid`, `MaxExecutionPayment` and
+`BuilderBoostFactor` when it picks a bid, and the node proposes the block it returns, so a bid below its
+`MinBid` can still be proposed: Lighthouse returns one when its own build fails and no bid reaches the
+minimum.
 
 ### MEV-Boost and commit-boost after Gloas
 

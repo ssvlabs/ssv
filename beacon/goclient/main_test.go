@@ -15,6 +15,12 @@ var pkgTestMetricReader *sdkmetric.ManualReader
 
 func TestMain(m *testing.M) {
 	pkgTestMetricReader = sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(pkgTestMetricReader)))
+	// No cardinality limit: each fake beacon node records its requests under its own address, so a repeated
+	// run (-count) passes OTel's default of 2000 series per instrument, and past it a request lands in the
+	// overflow series, where recordedCLRequests doesn't see it.
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(pkgTestMetricReader),
+		sdkmetric.WithCardinalityLimit(0),
+	))
 	os.Exit(m.Run())
 }

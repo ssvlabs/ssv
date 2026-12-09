@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -18,121 +16,146 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+)
+
+const (
+	payloadAttestationDataRoute = "/eth/v1/validator/payload_attestation_data"
+	payloadAttestationsRoute    = "/eth/v1/beacon/pool/payload_attestations"
 )
 
 // GoClient must satisfy the PTC beacon-node surface.
 var _ beacon.PTCCalls = (*GoClient)(nil)
 
-func TestRequestPTCDuties(t *testing.T) {
-	duty := &gloas.PTCDuty{PubKey: phase0.BLSPubKey{0x11, 0x22}, ValidatorIndex: 7, Slot: 9}
+// The duties come with the dependent_root they were derived from; only the look-ahead reconciliation reads
+// it, so a response without one still yields the duties. A response without duties fails.
+func TestPayloadAttestationDuties(t *testing.T) {
+	duty := &gloas.PTCDuty{PubKey: phase0.BLSPubKey{0x11, 0x22}, ValidatorIndex: 7, Slot: 3*32 + 9} // in epoch 3
 	dutyJSON, err := json.Marshal(duty)
 	require.NoError(t, err)
 	dependentRoot := phase0.Root{0x01, 0x02}
 
-	var gotMethod, gotPath string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotBody, _ = io.ReadAll(r.Body)
-		_, _ = fmt.Fprintf(w, `{"dependent_root":"%#x","execution_optimistic":false,"data":[%s]}`, dependentRoot, dutyJSON)
-	}))
-	defer srv.Close()
+	for _, tc := range []struct {
+		name     string
+		response string
+		wantRoot phase0.Root
+		wantErr  string
+	}{
+		{
+			name:     "dependent root",
+			response: fmt.Sprintf(`{"dependent_root":"%#x","execution_optimistic":false,"data":[%s]}`, dependentRoot, dutyJSON),
+			wantRoot: dependentRoot,
+		},
+		{
+			name:     "no dependent root",
+			response: fmt.Sprintf(`{"execution_optimistic":false,"data":[%s]}`, dutyJSON),
+		},
+		{
+			name:     "null duties",
+			response: fmt.Sprintf(`{"dependent_root":"%#x","execution_optimistic":false,"data":null}`, dependentRoot),
+			wantErr:  "PTC duties",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newFakeNode(t, "/eth/v1/validator/duties/ptc/3", mocks.NewResponse(json.RawMessage(tc.response)))
 
-	duties, err := requestPTCDuties(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 3, []phase0.ValidatorIndex{7, 8})
-	require.NoError(t, err)
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v1/validator/duties/ptc/3", gotPath)
-	require.JSONEq(t, `["7","8"]`, string(gotBody))
-	require.Equal(t, &gloas.PTCDuties{DependentRoot: dependentRoot, Duties: []*gloas.PTCDuty{duty}}, duties)
+			duties, err := newFakeNodeClient(t, node).PayloadAttestationDuties(t.Context(), 3, []phase0.ValidatorIndex{7, 8})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &gloas.PTCDuties{DependentRoot: tc.wantRoot, Duties: []*gloas.PTCDuty{duty}}, duties)
+
+			req, body := node.lastRequest(t)
+			require.Equal(t, http.MethodPost, req.Method)
+			require.JSONEq(t, `["7","8"]`, string(body))
+		})
+	}
 }
 
-func TestRequestPayloadAttestationData(t *testing.T) {
+// payloadAttestationDataResponse is a beacon node's answer with data: versioned, as beacon-APIs requires.
+func payloadAttestationDataResponse(t *testing.T, data *gloas.PayloadAttestationData) mocks.Response {
+	t.Helper()
+	dataJSON, err := json.Marshal(data)
+	require.NoError(t, err)
+	return mocks.NewResponse(json.RawMessage(`{"version":"gloas","data":` + string(dataJSON) + `}`))
+}
+
+// The data comes from the first beacon node that answers. A 204 is that node's answer — the abstain signal,
+// (nil, nil) — so the nodes behind it aren't asked, and data for another slot is refused.
+func TestFetchPayloadAttestationData(t *testing.T) {
 	data := &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0xaa}, Slot: 9, PayloadPresent: true}
-	dataJSON, err := json.Marshal(data)
-	require.NoError(t, err)
 
-	var gotMethod, gotPath, gotQuery string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
-		_, _ = fmt.Fprintf(w, `{"version":"gloas","data":%s}`, dataJSON)
-	}))
-	defer srv.Close()
+	t.Run("data", func(t *testing.T) {
+		node := newFakeNode(t, payloadAttestationDataRoute, payloadAttestationDataResponse(t, data))
 
-	got, err := requestPayloadAttestationData(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 9)
-	require.NoError(t, err)
-	require.Equal(t, http.MethodGet, gotMethod)
-	require.Equal(t, "/eth/v1/validator/payload_attestation_data", gotPath)
-	require.Equal(t, "slot=9", gotQuery)
-	require.Equal(t, data, got)
+		got, err := newFakeNodeClient(t, node).fetchPayloadAttestationData(t.Context(), 9)
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+		req, _ := node.lastRequest(t)
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, "slot=9", req.URL.RawQuery)
+	})
+
+	t.Run("failing node", func(t *testing.T) {
+		failing := newStatusNode(t, payloadAttestationDataRoute, http.StatusServiceUnavailable)
+		answering := newFakeNode(t, payloadAttestationDataRoute, payloadAttestationDataResponse(t, data))
+
+		got, err := newFakeNodeClient(t, failing, answering).fetchPayloadAttestationData(t.Context(), 9)
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+		require.Equal(t, 1, failing.requestCount())
+	})
+
+	t.Run("no block seen", func(t *testing.T) {
+		abstaining := newFakeNode(t, payloadAttestationDataRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusNoContent)))
+		behind := newFakeNode(t, payloadAttestationDataRoute, payloadAttestationDataResponse(t, data))
+
+		got, err := newFakeNodeClient(t, abstaining, behind).fetchPayloadAttestationData(t.Context(), 9)
+		require.NoError(t, err)
+		require.Nil(t, got)
+		require.Zero(t, behind.requestCount(), "the operator abstains on its own node's view")
+	})
+
+	t.Run("another slot", func(t *testing.T) {
+		node := newFakeNode(t, payloadAttestationDataRoute, payloadAttestationDataResponse(t, data))
+
+		got, err := newFakeNodeClient(t, node).fetchPayloadAttestationData(t.Context(), 10)
+		require.ErrorContains(t, err, "payload attestation data for slot 9; expected 10")
+		require.Nil(t, got)
+	})
 }
 
-// Data for another slot is refused rather than cached: the runner signs the observation under the duty
-// slot's domain, so a beacon node answering for the wrong slot must surface here (SIP #94 §3).
-func TestRequestPayloadAttestationData_SlotMismatch(t *testing.T) {
-	data := &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0xaa}, Slot: 10, PayloadPresent: true}
-	dataJSON, err := json.Marshal(data)
-	require.NoError(t, err)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"version":"gloas","data":%s}`, dataJSON)
-	}))
-	defer srv.Close()
-
-	got, err := requestPayloadAttestationData(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 9)
-	require.ErrorContains(t, err, "payload attestation data slot mismatch: got 10, want 9")
-	require.Nil(t, got)
-}
-
-// A 204 No Content is the beacon-APIs "no block seen" signal: requestPayloadAttestationData surfaces
-// it as (nil, nil), not an error, so the PTC member abstains.
-func TestRequestPayloadAttestationData_NoContent(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-
-	got, err := requestPayloadAttestationData(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 9)
-	require.NoError(t, err)
-	require.Nil(t, got)
-}
-
+// Every beacon node gets the messages, as JSON, not just the first to accept them, and one accepting them is
+// enough.
 func TestSubmitPayloadAttestationMessages(t *testing.T) {
 	msgs := []*gloas.PayloadAttestationMessage{{
 		ValidatorIndex: 7,
 		Data:           &gloas.PayloadAttestationData{BeaconBlockRoot: phase0.Root{0xaa}, Slot: 9, PayloadPresent: true},
 		Signature:      phase0.BLSSignature{0xbb},
 	}}
+	accepting := []*fakeNode{
+		newStatusNode(t, payloadAttestationsRoute, http.StatusOK),
+		newStatusNode(t, payloadAttestationsRoute, http.StatusOK),
+	}
+	failing := newStatusNode(t, payloadAttestationsRoute, http.StatusInternalServerError)
+	client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
 
-	var gotMethod, gotPath, gotVersion string
-	var gotBody []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotVersion = r.Header.Get("Eth-Consensus-Version")
-		gotBody, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
+	require.NoError(t, client.SubmitPayloadAttestationMessages(t.Context(), msgs))
 
-	require.NoError(t, submitPayloadAttestationMessages(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, msgs))
-	require.Equal(t, http.MethodPost, gotMethod)
-	require.Equal(t, "/eth/v1/beacon/pool/payload_attestations", gotPath)
-	require.Equal(t, consensusVersionGloas, gotVersion)
 	want, err := json.Marshal(msgs)
 	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(gotBody))
-}
-
-func TestPTCDo_ErrorStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"code":503,"message":"beacon node is syncing"}`, http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
-
-	_, err := requestPayloadAttestationData(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 5)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "503")
+	require.Equal(t, 1, failing.requestCount())
+	for _, node := range accepting {
+		req, body := node.lastRequest(t)
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, contentTypeJSON, req.Header.Get("Content-Type"))
+		require.Equal(t, consensusVersionGloas, req.Header.Get(consensusVersionHeader))
+		require.JSONEq(t, string(want), string(body))
+	}
 }
 
 // newPayloadAttestationTestClient wires a GoClient whose payload-attestation fetch is the given fake, with
