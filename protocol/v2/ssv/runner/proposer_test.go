@@ -1480,20 +1480,25 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 // An operator whose own block fails the value check starts no instance for the slot, so it can't vote on any
 // proposal. When the block's external bid fails the fee recipient check, paying another address than the proposer
 // preferences carry or with that address unknown, the operator falls back to a self-build and starts the instance
-// with it. A bid paying the preferences' address is proposed as is.
+// with it. A bid paying the preferences' address is proposed as is. The self-build request carries no builders, even
+// when the cluster has some, and is sent once: if the beacon node answers it with an external bid failing the check
+// too, the operator starts no instance.
 func TestProposerRunnerGloasBidFeeRecipientFallback(t *testing.T) {
 	t.Parallel()
 
 	version := networkconfig.DataVersionGloas
 	duty := ssvtestingutils.TestingProposerDutyV(version)
+	otherAddress := fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xc3}}
 	tests := []struct {
 		name      string
 		provider  ssv.CutoffFeeRecipientProvider
+		builders  bool // a builder is configured, with its auth for the slot, so the first produce carries it
 		selfBuild bool // whether the operator falls back to a self-build
 	}{
 		{name: "bid pays the preferences' fee recipient", provider: fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient}},
-		{name: "bid pays another address", provider: fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xc3}}, selfBuild: true},
+		{name: "bid pays another address", provider: otherAddress, selfBuild: true},
 		{name: "fee recipient lookup fails", provider: errFeeRecipientProvider{}, selfBuild: true},
+		{name: "bid pays another address, with builders configured", provider: otherAddress, builders: true, selfBuild: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1506,6 +1511,16 @@ func TestProposerRunnerGloasBidFeeRecipientFallback(t *testing.T) {
 			beacon.selfBuildBlock, beacon.selfBuildEnvelope = selfBuild.Block, selfBuildEnvelope
 			runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasTestConfig(duty.Slot))
 			setControllerValCheck(runner, tc.provider)
+			var produceConfig *gloas.ProduceBuilderConfig // the first produce's builder config
+			if tc.builders {
+				builders, err := gloas.ResolveBuilderConfig(gloas.BuilderConfig{Entries: []gloas.BuilderEntry{{URL: "https://b.example"}}})
+				require.NoError(t, err)
+				runner.builders = builders
+				runner.requestAuthCache = ssv.NewRequestAuthCache(runner.NetworkConfig.EstimatedCurrentSlot)
+				runner.requestAuthCache.Store(duty.Slot, builders.Entries[0].Identity, &gloas.SignedBuilderRequestAuth{})
+				produceConfig = runner.gloasBuilderConfig(t.Context(), duty.Slot)
+				require.Len(t, produceConfig.Builders, 1)
+			}
 
 			require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
 			processPreConsensusQuorum(t, runner, keySet, version)
@@ -1517,17 +1532,39 @@ func TestProposerRunnerGloasBidFeeRecipientFallback(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.selfBuild {
 				requireSameRoot(t, external.Block, proposal.Block)
-				require.Equal(t, []*gloas.ProduceBuilderConfig{nil}, beacon.gloasProduceConfigs)
+				require.Equal(t, []*gloas.ProduceBuilderConfig{produceConfig}, beacon.gloasProduceConfigs)
 				require.Equal(t, "https://b.example", runner.gloasDuty.builderURL)
 				return
 			}
 			requireSameRoot(t, selfBuild.Block, proposal.Block)
 			require.Equal(t, selfBuild.PayloadRoot, proposal.PayloadRoot)
-			require.Equal(t, []*gloas.ProduceBuilderConfig{nil, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
+			require.Equal(t, []*gloas.ProduceBuilderConfig{produceConfig, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
 			require.Empty(t, runner.gloasDuty.builderURL)
 			require.Same(t, selfBuildEnvelope, runner.gloasDuty.producedEnvelope)
 		})
 	}
+
+	t.Run("beacon node answers the self-build request with an external bid", func(t *testing.T) {
+		t.Parallel()
+
+		beacon := newProposerTestBeacon(nil)
+		beacon.getGloasBlock = gloasExternalBuildProposal(duty.Slot).Block // the answer to every produce
+		runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasTestConfig(duty.Slot))
+		setControllerValCheck(runner, otherAddress)
+
+		require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+		logger := zap.NewNop()
+		for operatorID := spectypes.OperatorID(1); operatorID < keySet.Threshold; operatorID++ {
+			msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
+			require.NoError(t, runner.ProcessPreConsensus(t.Context(), logger, msg))
+		}
+		finalMsg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[keySet.Threshold], keySet.Threshold, version)
+		err := runner.ProcessPreConsensus(t.Context(), logger, finalMsg)
+
+		require.ErrorIs(t, err, ssv.ErrBidFeeRecipient)
+		require.Nil(t, runner.State.RunningInstance, "an instance started")
+		require.Equal(t, []*gloas.ProduceBuilderConfig{nil, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
+	})
 }
 
 // StartNewDuty clears the previous duty's state, including when doppelganger protection keeps the new duty
