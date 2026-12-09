@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
@@ -105,11 +106,12 @@ func NewTestEnvironment(ctx context.Context) (*TestEnvironment, error) {
 func NewTestEnvironmentFor(ctx context.Context, web3SignerImage string, web3SignerNetworkFlags []string, beaconConfig *common.BeaconConfig) (*TestEnvironment, error) {
 	// SetTestCurrentEpoch moves the config's clock, so each environment needs its own copy.
 	cfg := *beaconConfig
+	cfg.Forks = maps.Clone(beaconConfig.Forks)
 	env := &TestEnvironment{
 		ctx:                    ctx,
 		migrationsPath:         "../testdata/migrations",
 		web3SignerImage:        web3SignerImage,
-		web3SignerNetworkFlags: web3SignerNetworkFlags,
+		web3SignerNetworkFlags: slices.Clone(web3SignerNetworkFlags),
 		beaconConfig:           &cfg,
 	}
 
