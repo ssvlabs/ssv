@@ -555,9 +555,11 @@ func (gc *GoClient) blockRootToSlot(ctx context.Context, client Client, root pha
 	timeoutContext, cancel := context.WithTimeout(ctx, gc.scaleToAttestationWindow(gc.weightedAttestationDataSoftTimeout, attSlot)/4)
 	defer cancel()
 
+	start := time.Now()
 	blockResponse, err := client.BeaconBlockHeader(timeoutContext, &api.BeaconBlockHeaderOpts{
 		Block: root.String(),
 	})
+	recordRequest(ctx, logger, "BeaconBlockHeader", client, http.MethodGet, false, time.Since(start), err)
 
 	if err != nil {
 		return 0, fmt.Errorf("failed to fetch block header from the client: %w", err)
