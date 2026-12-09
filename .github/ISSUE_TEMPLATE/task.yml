@@ -1,0 +1,22 @@
+name: Task
+description: A planned piece of work for the team.
+type: Task
+projects: ["ssvlabs/11"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What must be true when this task is done?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Scope, approach, open questions.
+  - type: textarea
+    id: links
+    attributes:
+      label: Links
+      description: Parent issue, related PRs, docs.

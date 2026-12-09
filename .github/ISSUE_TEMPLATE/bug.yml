@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work as expected.
+type: Bug
+projects: ["ssvlabs/11"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!WARNING]
+        > **Security vulnerability?** Do not open an issue. Report it privately through the [SSV Network bug bounty on Immunefi](https://immunefi.com/bug-bounty/ssvnetwork/).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the problem. Include error messages and logs.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to ...
+        2. Click ...
+        3. See ...
+  - type: input
+    id: node-version
+    attributes:
+      label: SSV node version
+      placeholder: v2.5.2
+    validations:
+      required: true
+  - type: input
+    id: clients
+    attributes:
+      label: Beacon and execution clients (with versions)
+      placeholder: Lighthouse v7.0.0, Geth v1.15.0
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options:
+        - mainnet
+        - hoodi
+        - other
+  - type: textarea
+    id: context
+    attributes:
+      label: More context
+      description: Screenshots, links, and where the report came from (for example, a Discord thread).
