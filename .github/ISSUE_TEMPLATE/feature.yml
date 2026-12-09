@@ -1,6 +1,7 @@
 name: Feature request
 description: Suggest a new feature or a change.
 type: Feature
+labels: ["enhancement"]
 projects: ["ssvlabs/11"]
 body:
   - type: textarea

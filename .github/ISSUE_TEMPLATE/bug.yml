@@ -1,6 +1,7 @@
 name: Bug report
 description: Something does not work as expected.
 type: Bug
+labels: ["bug"]
 projects: ["ssvlabs/11"]
 body:
   - type: markdown
