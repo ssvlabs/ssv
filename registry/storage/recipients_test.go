@@ -1221,6 +1221,79 @@ func TestStorage_DiscardedChangesAreNotFlushed(t *testing.T) {
 	requireHistoryKeys(t, db, 2)
 }
 
+// A change is visible to the transaction's own readers as soon as it is saved, and reaches the history when
+// the block is flushed. In between, a cutoff before the change must still get the value before it.
+func TestStorage_GetFeeRecipientAt_changeOfTheBlockInFlight(t *testing.T) {
+	logger := log.TestLogger(t)
+	owner := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	before := bellatrix.ExecutionAddress{0xa}
+	after := bellatrix.ExecutionAddress{0xb}
+
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, db basedb.Database, s storage.Recipients)
+		want  bellatrix.ExecutionAddress
+	}{
+		{
+			name: "owner that never set a fee recipient",
+			setup: func(t *testing.T, _ basedb.Database, s storage.Recipients) {
+				require.NoError(t, s.BumpNonce(nil, owner))
+			},
+			want: bellatrix.ExecutionAddress(owner),
+		},
+		{
+			name:  "owner without a record",
+			setup: func(*testing.T, basedb.Database, storage.Recipients) {},
+			want:  bellatrix.ExecutionAddress(owner),
+		},
+		{
+			name: "owner with a fee recipient set before the history was kept",
+			setup: func(t *testing.T, db basedb.Database, _ storage.Recipients) {
+				setLegacyRecord(t, db, owner, before)
+			},
+			want: before,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := kv.NewInMemory(logger, basedb.Options{})
+			require.NoError(t, err)
+			defer db.Close()
+			tc.setup(t, db, mustOpenRecipients(t, db))
+			// Load the records the setup wrote.
+			s := mustOpenRecipients(t, db)
+			// The blocks before the one in flight are processed.
+			s.SetFeeRecipientEventCoverage(1_000)
+
+			txn := db.Begin()
+			defer txn.Discard()
+			_, err = s.SaveRecipientData(txn, owner, after, storage.EventBlock{Number: 20, Timestamp: 1_012})
+			require.NoError(t, err)
+
+			// The current value is the new one within the block.
+			current, err := s.GetFeeRecipient(owner)
+			require.NoError(t, err)
+			require.Equal(t, after, current)
+
+			got, err := s.GetFeeRecipientAt(owner, 990)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, "before the flush")
+
+			require.NoError(t, s.FlushRecipientData(txn))
+			require.NoError(t, txn.Commit())
+
+			got, err = s.GetFeeRecipientAt(owner, 990)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, "after the flush")
+
+			s.SetFeeRecipientEventCoverage(1_013)
+			got, err = s.GetFeeRecipientAt(owner, 1_012)
+			require.NoError(t, err)
+			require.Equal(t, after, got)
+		})
+	}
+}
+
 func setLegacyRecord(t *testing.T, db basedb.Database, owner common.Address, feeRecipient bellatrix.ExecutionAddress) {
 	t.Helper()
 	legacy, err := json.Marshal(map[string]any{"ownerAddress": owner, "feeRecipientAddress": [20]byte(feeRecipient), "nonce": 3})

@@ -327,6 +327,14 @@ func (s *recipientsStorage) GetFeeRecipientAt(owner common.Address, cutoff uint6
 
 	history := s.histories[owner]
 	if len(history) == 0 {
+		// A change of the block being processed is already in feeRecipients and reaches histories only when
+		// the block is flushed. Until then the pending history answers as the flushed one will: the value
+		// before the change at the cutoffs before it.
+		if pending := s.pending[owner]; pending != nil {
+			history = pending.history
+		}
+	}
+	if len(history) == 0 {
 		// No change since the history was introduced: the current value holds at every cutoff. An owner
 		// without a record has never set a fee recipient, so the default applies.
 		if recipient, found := s.feeRecipients[owner]; found {
