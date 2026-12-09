@@ -900,11 +900,29 @@ func (r *ProposerRunner) matchProducedEnvelope(logger *zap.Logger, proposalData 
 		r.gloasDuty.envelopeMatch = envelopeMatchBuilder
 	default:
 		r.gloasDuty.envelopeMatch = envelopeMatchOther
+		r.warnOwnBlockWithoutReveal(logger, proposalData)
 	}
 	if r.gloasDuty.envelopeMatch != envelopeMatchBuilder {
 		r.releaseProducedEnvelope()
 	}
 	return r.gloasDuty.envelopeMatch
+}
+
+// warnOwnBlockWithoutReveal warns when the decided block is this operator's own self-built produce but its
+// produced envelope doesn't match the decided value (another envelope field, or a payload root it didn't
+// produce). No operator publishes the reveal then, and this is the only operator that can tell.
+func (r *ProposerRunner) warnOwnBlockWithoutReveal(logger *zap.Logger, proposalData *gloas.GloasProposalData) {
+	if r.gloasDuty.producedEnvelope == nil {
+		return
+	}
+	root, err := proposalData.Block.HashTreeRoot()
+	if err != nil || root != r.gloasDuty.producedRoot {
+		return
+	}
+	payloadRoot, err := r.gloasDuty.producedEnvelope.Envelope.Payload.HashTreeRoot()
+	logger.Warn("own block decided but the produced envelope doesn't match the decided value, not publishing",
+		fields.Slot(proposalData.Block.Slot),
+		zap.Bool("payload_root_matches", err == nil && phase0.Root(payloadRoot) == proposalData.PayloadRoot))
 }
 
 // releaseProducedEnvelope drops the reveal data — the payload, blobs and proofs behind a self-build
