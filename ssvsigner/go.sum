@@ -164,10 +164,10 @@ github.com/sirupsen/logrus v1.9.4 h1:TsZE7l11zFCLZnZ+teH4Umoq5BhEIfIzfRDZ1Uzql2w
 github.com/sirupsen/logrus v1.9.4/go.mod h1:ftWc9WdOfJ0a92nsE2jF5u5ZwH8Bv2zdeOC42RjbV2g=
 github.com/sourcegraph/conc v0.3.0 h1:OQTbbt6P72L20UqAkXXuLOj79LfEanQ+YQFNpLA9ySo=
 github.com/sourcegraph/conc v0.3.0/go.mod h1:Sdozi7LEKbFPqYX2/J+iBAM6HpqSLTASQIKqDmF7Mt0=
-github.com/ssvlabs/eth2-key-manager v1.5.7-0.20260901124029-39a18877e131 h1:qafgob3ZWLi/m0ABHKYW+E3UCWaNF0NIwujUxb0fufs=
-github.com/ssvlabs/eth2-key-manager v1.5.7-0.20260901124029-39a18877e131/go.mod h1:tjzhmMzrc0Lzc/OMW1h9Mz8AhmKH7FQC/nFiMNJ0bd8=
-github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a h1:0KN9sj5Us0WVFcqr1NLqTc7xBRYE8HlIBGZNvOR/rKA=
-github.com/ssvlabs/go-eth2-client v0.6.31-0.20261203103724-4534e39abc1a/go.mod h1:IcbypY5iD/c/T5OLWVuZyWS8kM8HXkGc0ZW12uikfys=
+github.com/ssvlabs/eth2-key-manager v1.5.7 h1:8a6mUumhBwu7LtIIklbKzZLG/T+1/wQXVDeEm+cSU2M=
+github.com/ssvlabs/eth2-key-manager v1.5.7/go.mod h1:1ZlZuzcNdItIUG/hM71GA2Sr5DRxPT/+DKTOmkWIr48=
+github.com/ssvlabs/go-eth2-client v0.6.31-0.20261207092314-2697c161ed56 h1:NwFMow5fCPaEpV0B6NFdUPoiXgS5XsnsiQ26+Ynzq20=
+github.com/ssvlabs/go-eth2-client v0.6.31-0.20261207092314-2697c161ed56/go.mod h1:IcbypY5iD/c/T5OLWVuZyWS8kM8HXkGc0ZW12uikfys=
 github.com/ssvlabs/ssv-spec v1.2.3-0.20261203103919-c04cf604dbb6 h1:+A9k1AmHEY7EFG1Px4fd3qbQrFt8YOOJCIzlSoo5EIw=
 github.com/ssvlabs/ssv-spec v1.2.3-0.20261203103919-c04cf604dbb6/go.mod h1:21yIyz7OFz7t0w4K4EpQoFNuZc/s833F71mAyz3EhO4=
 github.com/stretchr/objx v0.5.3 h1:jmXUvGomnU1o3W/V5h2VEradbpJDwGrzugQQvL0POH4=

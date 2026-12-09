@@ -100,7 +100,7 @@ type ControllerOptions struct {
 	// Chosen from BenchmarkRouterFanout for the current pod shape, where the
 	// 3.6 CPU cgroup quota rounds to GOMAXPROCS=4.
 	MsgRouterConcurrency int    `yaml:"MsgRouterConcurrency" env:"MSG_ROUTER_CONCURRENCY" env-description:"Number of goroutines draining the network message router; 16 is tuned for ~4 vCPU pods, override on larger hosts"`
-	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Gas limit for MEV block proposals (must match across committee, otherwise MEV fails). Do not change unless you know what you're doing"`
+	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Target gas limit for block proposals: validator registrations before Gloas, proposer preferences from Gloas. Must match across the committee, otherwise the threshold signature fails. Unset (0): proposer preferences target the SSV network config's gas-limit schedule (EIP-8261) value for the proposal epoch, and otherwise (registrations included) 36000000. Do not change unless you know what you're doing"`
 }
 
 func (o *ControllerOptions) ApplyDefaults() {
@@ -193,6 +193,9 @@ type Controller struct {
 // NewController creates a new validator controller instance.
 func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 	logger.Debug("setting up validator controller")
+	if !options.ExporterMode && options.NetworkConfig != nil {
+		warnGasLimitDiffersFromSchedule(logger, options.NetworkConfig, options.GasLimit)
+	}
 
 	// lookup in a map that holds all relevant operators
 	operatorsIDs := &sync.Map{}

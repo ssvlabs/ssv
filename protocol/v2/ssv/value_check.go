@@ -255,7 +255,7 @@ func validateNoDuplicateAggregatorCommittee(cd *spectypes.AggregatorCommitteeCon
 // FeeRecipientAddressUpdated events in later execution blocks don't count (SIP #94 §5). The proposer preferences
 // sign it, and the proposer value check requires external bids to pay it. GetFeeRecipientAt fails with
 // registrystorage.ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and
-// with registrystorage.ErrFeeRecipientUnknown for a cutoff before a backfilled history's first change.
+// with registrystorage.ErrFeeRecipientUnknown for a cutoff before a rebuilt history's first change.
 type CutoffFeeRecipientProvider interface {
 	GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"go.uber.org/zap"
@@ -15,23 +16,35 @@ import (
 // FetchLogsFunc fetches the contract's logs from fromBlock on, like executionclient's FetchHistoricalLogs.
 type FetchLogsFunc func(ctx context.Context, fromBlock uint64) (<-chan executionclient.BlockLogs, <-chan error, error)
 
-// BackfillFeeRecipientHistory completes the fee recipient history of a database that an earlier version had
-// synced through lastProcessedBlock. It does nothing for a database whose history is complete, so it runs
-// once, at the first start on a version that keeps the history, and must run before the events sync on.
+// BackfillFeeRecipientHistory rebuilds the fee recipient history if it isn't kept through the last processed
+// block, and must run before the events sync on. That is the case on the first start on a version that keeps
+// the history, and after a version that keeps none processed blocks: the history then misses their changes.
+// A database without processed events, or whose history is kept through them, needs nothing.
 //
-// That version stored each owner's current fee recipient only, while proposer preferences sign the fee
-// recipient as of a cutoff up to MIN_SEED_LOOKAHEAD + 1 epochs in the past (SIP-94 §5). For an owner whose
-// fee recipient changed after a cutoff still in use, the stored value is not the one its peers sign. So the
-// FeeRecipientAddressUpdated events of the last blocks that version processed are fetched again and handed
-// to the storage, which records them and marks what preceded them as unknown: nothing is signed for those
-// owners at the cutoffs before their change. The blocks fetched are the ones a cutoff still in use can fall
-// in, executionclient.BlockTimestampFillWindow of them.
-func (eh *EventHandler) BackfillFeeRecipientHistory(ctx context.Context, lastProcessedBlock uint64, fetchLogs FetchLogsFunc) error {
-	done, err := eh.nodeStorage.FeeRecipientHistoryBackfilled(nil)
+// Proposer preferences sign the fee recipient as of a cutoff up to MIN_SEED_LOOKAHEAD + 1 epochs in the past
+// (SIP-94 §5). For an owner whose fee recipient changed after a cutoff still in use, the stored value is not
+// the one its peers sign. So the FeeRecipientAddressUpdated events of the last processed blocks are fetched
+// again and handed to the storage, which records them and marks what preceded them as unknown: nothing is
+// signed for those owners at the cutoffs before their change. The blocks fetched are the ones a cutoff still
+// in use can fall in, executionclient.BlockTimestampFillWindow of them.
+//
+// The fetch has to reach the last processed block. While the execution client is behind it, the fetch is
+// retried every feeRecipientBackfillRetryDelay until it isn't or ctx is done.
+func (eh *EventHandler) BackfillFeeRecipientHistory(ctx context.Context, fetchLogs FetchLogsFunc) error {
+	lastProcessed, found, err := eh.nodeStorage.GetLastProcessedBlock(nil)
+	if err != nil {
+		return fmt.Errorf("get last processed block: %w", err)
+	}
+	if !found || lastProcessed == nil {
+		return nil // no events processed, so the history is complete
+	}
+	lastProcessedBlock := lastProcessed.Uint64()
+
+	through, found, err := eh.nodeStorage.FeeRecipientHistoryThrough(nil)
 	if err != nil {
 		return err
 	}
-	if done {
+	if found && through >= lastProcessedBlock {
 		return nil
 	}
 
@@ -40,28 +53,64 @@ func (eh *EventHandler) BackfillFeeRecipientHistory(ctx context.Context, lastPro
 		fromBlock = lastProcessedBlock - executionclient.BlockTimestampFillWindow + 1
 	}
 
-	// The fetch runs up to the chain's head: stop it once it is past the blocks to backfill.
+	var updates []registrystorage.FeeRecipientUpdate
+	for {
+		var reached uint64
+		updates, reached, err = eh.fetchFeeRecipientUpdates(ctx, fromBlock, lastProcessedBlock, fetchLogs)
+		if err != nil {
+			return fmt.Errorf("fetch logs from block %d: %w", fromBlock, err)
+		}
+		if reached >= lastProcessedBlock {
+			break
+		}
+		eh.logger.Warn("can't backfill the fee recipient history yet: the execution client is behind the last processed block",
+			zap.Uint64("last_processed_block", lastProcessedBlock),
+			zap.Uint64("fetched_through_block", reached),
+			zap.Uint64("history_kept_through_block", through))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(eh.feeRecipientBackfillRetryDelay):
+		}
+	}
+
+	if err := eh.nodeStorage.RebuildFeeRecipientHistory(updates, lastProcessedBlock); err != nil {
+		return fmt.Errorf("rebuild the fee recipient history: %w", err)
+	}
+
+	eh.logger.Info("backfilled the fee recipient history",
+		zap.Uint64("from_block", fromBlock),
+		zap.Uint64("to_block", lastProcessedBlock),
+		zap.Int("fee_recipient_updates", len(updates)))
+	return nil
+}
+
+// fetchFeeRecipientUpdates returns the FeeRecipientAddressUpdated events in [fromBlock, toBlock], and the last
+// block the fetch reached, which is below toBlock if the execution client is behind it. The fetch reports each
+// batch's last block even without logs, so a fetch that ends early is told apart from one without events.
+func (eh *EventHandler) fetchFeeRecipientUpdates(
+	ctx context.Context,
+	fromBlock, toBlock uint64,
+	fetchLogs FetchLogsFunc,
+) (updates []registrystorage.FeeRecipientUpdate, reached uint64, err error) {
+	// The fetch runs up to the chain's head: stop it once it is past toBlock.
 	fetchCtx, stopFetch := context.WithCancel(ctx)
 	defer stopFetch()
 	logsCh, errsCh, err := fetchLogs(fetchCtx, fromBlock)
 	if errors.Is(err, executionclient.ErrNothingToSync) {
-		// The execution client's head is behind the blocks already processed, so there is nothing to read
-		// them from. Leave the history unmarked for the next start.
-		eh.logger.Warn("could not backfill the fee recipient history: the execution client is behind the last processed block",
-			zap.Uint64("last_processed_block", lastProcessedBlock))
-		return nil
+		return nil, 0, nil // the execution client's head is before fromBlock
 	}
 	if err != nil {
-		return fmt.Errorf("fetch logs from block %d: %w", fromBlock, err)
+		return nil, 0, err
 	}
 
-	var updates []registrystorage.FeeRecipientUpdate
 	stopped := false
 	for block := range logsCh {
 		if stopped {
 			continue // drain, so that the fetch can end
 		}
-		if block.BlockNumber > lastProcessedBlock {
+		reached = max(reached, block.BlockNumber)
+		if block.BlockNumber > toBlock {
 			stopFetch()
 			stopped = true
 			continue
@@ -90,25 +139,9 @@ func (eh *EventHandler) BackfillFeeRecipientHistory(ctx context.Context, lastPro
 			})
 		}
 	}
+	// A fetch cut short by ctx ends without an error, and reached tells how far it got: the blocks come in order.
 	if err := <-errsCh; err != nil && !stopped {
-		return fmt.Errorf("fetch logs from block %d: %w", fromBlock, err)
+		return nil, 0, err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	txn := eh.nodeStorage.Begin()
-	defer txn.Discard()
-	if err := eh.nodeStorage.BackfillFeeRecipientHistory(txn, updates); err != nil {
-		return err
-	}
-	if err := txn.Commit(); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
-	}
-
-	eh.logger.Info("backfilled the fee recipient history",
-		zap.Uint64("from_block", fromBlock),
-		zap.Uint64("to_block", lastProcessedBlock),
-		zap.Int("fee_recipient_updates", len(updates)))
-	return nil
+	return updates, reached, nil
 }

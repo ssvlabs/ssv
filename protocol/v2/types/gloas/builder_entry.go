@@ -19,6 +19,9 @@ import (
 // MaxRequestAuthDistinctRoots, the wire budget that config implies.
 const MaxBuilderEntries = 8
 
+// MaxBuilderAuthDataSize is builder-specs' MAX_BUILDER_AUTH_DATA_SIZE: the ByteList limit of BuilderRequestAuth.Data.
+const MaxBuilderAuthDataSize = 4096
+
 // MaxRequestAuthDistinctRoots bounds the distinct BuilderRequestAuth signing roots one signer may put
 // on the wire per proposal slot: at most one per configured entry (entries sharing auth_data share a
 // root), so the budget equals the entry cap. No headroom is provisioned — auth roots don't move with
@@ -36,6 +39,10 @@ const MaxRequestAuthEntries = MaxBuilderEntries
 // MaxBuilderURLSize is the beacon-API's MAX_BUILDER_URL_SIZE: the longest builder URL a produceBlockV4
 // BuilderEntry may carry.
 const MaxBuilderURLSize = 2048
+
+// MaxBuilderPubKeys is the beacon-API's MAX_BUILDER_PUBKEYS: the most builder public keys a produceBlockV4
+// BuilderEntry may pin.
+const MaxBuilderPubKeys = 64
 
 // defaultBuilderBoostFactor is the neutral bid multiplier (keymanager-APIs#88 / beacon-APIs#630).
 const defaultBuilderBoostFactor = 100
@@ -87,12 +94,12 @@ type BuilderEntry struct {
 	// agreed with the builder out of band. When omitted it defaults to the URL's hostname (see
 	// DefaultAuthData).
 	AuthData string `yaml:"AuthData"`
-	// BuilderPubKeys optionally pins the BLS public keys (0x-hex) that bids from this builder must be
-	// signed with (keymanager-APIs#88). Empty accepts a bid from any builder.
+	// BuilderPubKeys optionally pins the BLS public keys (0x-hex), at most MaxBuilderPubKeys, that bids
+	// from this builder must be signed with (keymanager-APIs#88). Empty accepts a bid from any builder.
 	BuilderPubKeys []string `yaml:"BuilderPubKeys"`
 	// MaxExecutionPayment caps, in Gwei, the execution-layer (trusted, off-protocol) payment accepted
-	// from this builder; submitted via submitBuilderPreferences and the local backstop when valuing
-	// bids (builder-specs).
+	// from this builder; submitted via submitBuilderPreferences (builder-specs) and sent on the produce
+	// request, for the beacon node to apply when it picks a bid.
 	MaxExecutionPayment uint64 `yaml:"MaxExecutionPayment"`
 	// MinBid is the minimum bid value (Gwei) below which this builder's bids are ignored in favor of
 	// the local payload; nil inherits the enclosing BuilderConfig's MinBid.
@@ -113,7 +120,7 @@ func (c *BuilderConfig) EffectiveBoostFactor() uint64 {
 // Configured reports whether the operator set any direct-builder configuration — entries or the top-level
 // p2p knobs (MinBid / BuilderBoostFactor); the zero value is false. Either way §4 produces over the
 // produceBlockV4 POST — this resolved config when true, a neutral local-build config when false — so a
-// knobs-only config is honored, and clearing entries for a remote signer keeps the p2p knobs.
+// knobs-only config is honored.
 func (c *BuilderConfig) Configured() bool {
 	return len(c.Entries) > 0 || c.MinBid != 0 || c.BuilderBoostFactor != nil
 }
@@ -226,9 +233,9 @@ func (c *ResolvedBuilderConfig) Configured() bool { return c.configured }
 
 // ResolveBuilderConfig validates cfg and decodes it into its runtime form in one pass: it applies every
 // builder-set check (entry cap, http(s) URLs, decodable within-limit auth data, no duplicate (URL, auth
-// data) identity, 48-byte builder pubkeys) and, per entry, decodes AuthData, resolves the effective knobs,
-// and computes the Identity. Decoding once here is why the §4/§5 read paths carry no parse-error branches.
-// ValidateBuilderConfig is this, discarding the result.
+// data) identity, at most MaxBuilderPubKeys 48-byte builder pubkeys) and, per entry, decodes AuthData,
+// resolves the effective knobs, and computes the Identity. Decoding once here is why the §4/§5 read paths
+// carry no parse-error branches. ValidateBuilderConfig is this, discarding the result.
 func ResolveBuilderConfig(cfg BuilderConfig) (ResolvedBuilderConfig, error) {
 	if len(cfg.Entries) > MaxBuilderEntries {
 		return ResolvedBuilderConfig{}, fmt.Errorf("%d builder entries exceed the %d limit", len(cfg.Entries), MaxBuilderEntries)
@@ -287,6 +294,9 @@ func ResolveBuilderConfig(cfg BuilderConfig) (ResolvedBuilderConfig, error) {
 func (e *BuilderEntry) builderPubKeys() ([]phase0.BLSPubKey, error) {
 	if len(e.BuilderPubKeys) == 0 {
 		return nil, nil
+	}
+	if len(e.BuilderPubKeys) > MaxBuilderPubKeys {
+		return nil, fmt.Errorf("%d BuilderPubKeys exceed the %d limit", len(e.BuilderPubKeys), MaxBuilderPubKeys)
 	}
 	out := make([]phase0.BLSPubKey, 0, len(e.BuilderPubKeys))
 	for j, s := range e.BuilderPubKeys {

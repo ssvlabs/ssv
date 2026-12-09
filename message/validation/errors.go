@@ -27,13 +27,13 @@ func (e Error) Error() string {
 	sb.WriteString(e.text)
 
 	if e.got != nil {
-		sb.WriteString(fmt.Sprintf(", got %v", e.got))
+		fmt.Fprintf(&sb, ", got %v", e.got)
 	}
 	if e.want != nil {
-		sb.WriteString(fmt.Sprintf(", want %v", e.want))
+		fmt.Fprintf(&sb, ", want %v", e.want)
 	}
 	if e.innerErr != nil {
-		sb.WriteString(fmt.Sprintf(": %s", e.innerErr.Error()))
+		fmt.Fprintf(&sb, ": %s", e.innerErr.Error())
 	}
 
 	return sb.String()
@@ -105,6 +105,8 @@ var (
 	ErrMissingFullData = Error{text: "proposal, prepared round change or decided message without full data"}
 	// Ignored for now; see the rule in validateConsensusMessageSemantics.
 	ErrJustificationWithFullData = Error{text: "justification with full data"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrFullDataTooBig = Error{text: "full data too big for this role"}
 )
 
 // Messages with these errors are rejected (regardless of what peer they come from).

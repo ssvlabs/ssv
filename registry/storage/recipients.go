@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,15 +24,17 @@ var (
 	// recipientsHistoryPrefix holds the fee recipient changes, one key per owner and block. It must not start
 	// with "recipients/", the prefix the recipient records are listed under.
 	recipientsHistoryPrefix = []byte("recipients-history")
-	// recipientsHistoryBackfilledKey marks a database whose fee recipient history is complete: one that was
-	// created with the history, or whose history was backfilled (see BackfillFeeRecipientHistory).
-	recipientsHistoryBackfilledKey = []byte("recipients-history-backfilled")
+	// recipientsHistoryThroughKey holds the last block the fee recipient history is kept through. It is written
+	// with the last processed block (see SetFeeRecipientHistoryThrough), so a version that keeps no history and
+	// processes blocks after it leaves it behind, and the history is rebuilt (see RebuildFeeRecipientHistory).
+	recipientsHistoryThroughKey = []byte("recipients-history-through")
 )
 
 type Nonce uint16
 
 // feeRecipientHistoryRetention is how far back an owner's fee recipient changes are kept, counted from the
-// owner's newest change. Older changes are folded into the single entry that precedes the window.
+// owner's newest change. Older changes are folded into the single entry that precedes the window, at most
+// maxPrunedFeeRecipientChanges of them per block.
 //
 // The fee recipient is read as of a cutoff, the start of the epoch MIN_SEED_LOOKAHEAD before the proposal
 // epoch (SIP-94 §5), and the readers come within a slot of MIN_SEED_LOOKAHEAD + 1 epochs after it: the
@@ -39,29 +43,37 @@ type Nonce uint16
 // than that with a margin: MIN_SEED_LOOKAHEAD + 2 epochs are about 19 minutes on mainnet.
 const feeRecipientHistoryRetention = 30 * time.Minute
 
+// maxPrunedFeeRecipientChanges bounds the history entries one owner's changes in a block delete. An owner gains
+// at most one entry per block, so the entries left past the window stay few, and the reads ignore them.
+const maxPrunedFeeRecipientChanges = 2
+
+// feeRecipientRebuildBatchSize is how many history entries RebuildFeeRecipientHistory writes per transaction.
+const feeRecipientRebuildBatchSize = 1_000
+
 // ErrFeeRecipientEventsNotCovered is returned by GetFeeRecipientAt while the contract events have not been
 // processed past the cutoff: a FeeRecipientAddressUpdated event at or before it may still be unseen.
 var ErrFeeRecipientEventsNotCovered = errors.New("contract events are not processed past the fee recipient cutoff")
 
 // ErrFeeRecipientUnknown is returned by GetFeeRecipientAt for a cutoff that precedes the owner's first
-// recorded change in a database that an earlier version, which kept no history, had synced: the value the
-// change replaced isn't known. Nothing can be signed for such a cutoff. It stops once the cutoffs in use
-// are past that change, at most MIN_SEED_LOOKAHEAD + 1 epochs after the first start on this version.
+// recorded change in a rebuilt history (see RebuildFeeRecipientHistory): the value the change replaced isn't
+// known. Nothing can be signed for such a cutoff. It stops once the cutoffs in use are past that change, at
+// most MIN_SEED_LOOKAHEAD + 1 epochs after the rebuild.
 var ErrFeeRecipientUnknown = errors.New("fee recipient as of the cutoff is unknown")
 
 // EventBlock is the execution block a contract event was emitted in.
 type EventBlock struct {
 	Number uint64
-	// Timestamp is the block's Unix timestamp. Zero means it is unknown; the event then counts as preceding
-	// every cutoff. The execution client leaves it unknown only for blocks too old for a cutoff still in use
-	// (see executionclient's BlockTimestampFillWindow).
+	// Timestamp is the block's Unix timestamp. Zero means it is unknown; the change is then recorded at the
+	// time of the owner's last recorded change (see appendFeeRecipientChange). The execution client leaves it
+	// unknown only for blocks too old for a cutoff still in use (see executionclient's
+	// BlockTimestampFillWindow), and local events have none.
 	Timestamp uint64
 }
 
 // FeeRecipientChange is one change of an owner's fee recipient, as set by a FeeRecipientAddressUpdated event.
 // It is stored under its own key (owner, block number), so recording a change writes one small entry however
-// long the owner's history is. An owner's changes within one block share the key: only the last one can be
-// the answer for a cutoff, which is a block timestamp.
+// long the owner's history is. An owner's changes with the same timestamp, and so those within one block,
+// share an entry: only the last one can be the answer for a cutoff, which is a block timestamp.
 type FeeRecipientChange struct {
 	FeeRecipient bellatrix.ExecutionAddress
 	BlockNumber  uint64
@@ -158,16 +170,21 @@ type Recipients interface {
 	// the owner's last FeeRecipientAddressUpdated event in an execution block whose timestamp is at or before
 	// the cutoff, or the owner's own address if there is none (SIP-94 §5). It returns
 	// ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and with
-	// ErrFeeRecipientUnknown for a cutoff before a backfilled history's first change.
+	// ErrFeeRecipientUnknown for a cutoff before a rebuilt history's first change.
 	GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error)
-	// FeeRecipientHistoryBackfilled tells whether the fee recipient history is complete: the database was
-	// created with it, or BackfillFeeRecipientHistory has run.
-	FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error)
-	// BackfillFeeRecipientHistory completes the history of a database that an earlier version, which kept
-	// none, had synced, and marks it complete. updates are the FeeRecipientAddressUpdated events of the last
-	// blocks that version processed, in the order they were emitted. A database without processed events is
-	// marked with no updates.
-	BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []FeeRecipientUpdate) error
+	// FeeRecipientHistoryThrough returns the last block the fee recipient history is kept through. The
+	// history is complete if that is the last processed block. found is false for a database written by a
+	// version that keeps no history.
+	FeeRecipientHistoryThrough(r basedb.Reader) (block uint64, found bool, err error)
+	// SetFeeRecipientHistoryThrough records that the history is kept through the block. It is written with
+	// the last processed block, in the same transaction.
+	SetFeeRecipientHistoryThrough(rw basedb.ReadWriter, block uint64) error
+	// RebuildFeeRecipientHistory replaces the history with the changes in updates, the
+	// FeeRecipientAddressUpdated events of the last blocks processed through throughBlock, in the order they
+	// were emitted, and then records the history as kept through throughBlock. It is for a history that is
+	// not kept through the last processed block: a version that keeps none processed blocks. It writes in
+	// transactions of its own, the mark last.
+	RebuildFeeRecipientHistory(updates []FeeRecipientUpdate, throughBlock uint64) error
 	// FeeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
 	// processed, zero while it is unknown. Every FeeRecipientAddressUpdated event in a block with an earlier
 	// or equal timestamp has been applied.
@@ -178,8 +195,16 @@ type Recipients interface {
 	GetNextNonce(r basedb.Reader, owner common.Address) (Nonce, error)
 	BumpNonce(rw basedb.ReadWriter, owner common.Address) error
 	// SaveRecipientData records the fee recipient an owner set in the given execution block. Events must be
-	// saved in canonical execution order.
+	// saved in canonical execution order. It returns nil if the fee recipient didn't change.
+	//
+	// With a transaction, the change takes effect in memory at once but is written by FlushRecipientData,
+	// which must be called with the same transaction before it commits: an owner's record and history are
+	// then written once however many changes the transaction saved. Without one (rw nil), it is written at
+	// once.
 	SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress, block EventBlock) (*RecipientData, error)
+	// FlushRecipientData writes the changes SaveRecipientData saved in the transaction: per owner, its record,
+	// at most two history entries, and the deletion of at most maxPrunedFeeRecipientChanges old ones.
+	FlushRecipientData(rw basedb.ReadWriter) error
 	DeleteRecipientData(rw basedb.ReadWriter, owner common.Address) error
 	DropRecipients() error
 }
@@ -204,9 +229,22 @@ type recipientsStorage struct {
 	// then holds at every cutoff.
 	histories map[common.Address][]FeeRecipientChange
 
+	// pending holds the changes SaveRecipientData saved in the transaction pendingRW that FlushRecipientData
+	// has not written yet, by owner.
+	pending   map[common.Address]*pendingRecipient
+	pendingRW basedb.ReadWriter
+
 	// eventCoverage is the timestamp of the latest execution block whose contract events are processed.
 	// It is not persisted: after a restart it is unknown until the event syncer processes a block.
 	eventCoverage atomic.Uint64
+}
+
+// pendingRecipient is an owner's fee recipient changes saved in a transaction and not written yet.
+type pendingRecipient struct {
+	// record is the owner's record as read before the first change, with the latest fee recipient.
+	record RecipientData
+	// history is the owner's history with the changes, a copy owned by the pending entry.
+	history []FeeRecipientChange
 }
 
 // NewRecipientsStorage creates a new instance of Storage.
@@ -289,6 +327,14 @@ func (s *recipientsStorage) GetFeeRecipientAt(owner common.Address, cutoff uint6
 
 	history := s.histories[owner]
 	if len(history) == 0 {
+		// A change of the block being processed is already in feeRecipients and reaches histories only when
+		// the block is flushed. Until then the pending history answers as the flushed one will: the value
+		// before the change at the cutoffs before it.
+		if pending := s.pending[owner]; pending != nil {
+			history = pending.history
+		}
+	}
+	if len(history) == 0 {
 		// No change since the history was introduced: the current value holds at every cutoff. An owner
 		// without a record has never set a fee recipient, so the default applies.
 		if recipient, found := s.feeRecipients[owner]; found {
@@ -314,70 +360,105 @@ func (s *recipientsStorage) GetFeeRecipientAt(owner common.Address, cutoff uint6
 	return asOfCutoff.FeeRecipient, nil
 }
 
-// FeeRecipientHistoryBackfilled implements Recipients.
-func (s *recipientsStorage) FeeRecipientHistoryBackfilled(r basedb.Reader) (bool, error) {
-	_, found, err := s.db.UsingReader(r).Get(s.prefix, recipientsHistoryBackfilledKey)
+// FeeRecipientHistoryThrough implements Recipients.
+func (s *recipientsStorage) FeeRecipientHistoryThrough(r basedb.Reader) (uint64, bool, error) {
+	obj, found, err := s.db.UsingReader(r).Get(s.prefix, recipientsHistoryThroughKey)
 	if err != nil {
-		return false, fmt.Errorf("could not get the fee recipient history backfill mark: %w", err)
+		return 0, false, fmt.Errorf("could not get the block the fee recipient history is kept through: %w", err)
 	}
-	return found, nil
+	if !found {
+		return 0, false, nil
+	}
+	if len(obj.Value) != 8 {
+		return 0, false, fmt.Errorf("invalid fee recipient history block length: %d", len(obj.Value))
+	}
+	return binary.BigEndian.Uint64(obj.Value), true, nil
 }
 
-// BackfillFeeRecipientHistory implements Recipients.
+// SetFeeRecipientHistoryThrough implements Recipients.
+func (s *recipientsStorage) SetFeeRecipientHistoryThrough(rw basedb.ReadWriter, block uint64) error {
+	if err := s.db.Using(rw).Set(s.prefix, recipientsHistoryThroughKey, binary.BigEndian.AppendUint64(nil, block)); err != nil {
+		return fmt.Errorf("could not set the block the fee recipient history is kept through: %w", err)
+	}
+	return nil
+}
+
+// RebuildFeeRecipientHistory implements Recipients.
 //
-// An earlier version stored only an owner's current fee recipient. The history starts from it, as the value
-// at every cutoff, which is wrong for an owner whose fee recipient changed shortly before this version first
-// started: at a cutoff before that change, the owner's value was the one the change replaced. That one isn't
-// stored anywhere, and its event may be arbitrarily old. So each such owner gets a history that starts with
-// an unknown value, followed by its changes from updates. A cutoff before the first of them then fails with
-// ErrFeeRecipientUnknown, and the operator signs nothing for it rather than a value its peers don't sign.
+// A history that isn't kept through the last processed block can't be trusted: a version that keeps none
+// processed the blocks after it, and updated the owners' records without it. That happens on the first start
+// on a version that keeps the history, and again after running an older version in between. Each owner's
+// record holds its current fee recipient, which is the value at every cutoff for an owner whose fee recipient
+// didn't change in the blocks a cutoff still in use can fall in. For one that changed there, the value before
+// the change isn't stored anywhere, and its event may be arbitrarily old. So each such owner gets a history
+// that starts with an unknown value, followed by its changes from updates. A cutoff before the first of them
+// then fails with ErrFeeRecipientUnknown, and the operator signs nothing for it rather than a value its peers
+// don't sign.
 //
 // Only the updates with a known timestamp matter. One without is too old for a cutoff still in use (see
-// EventBlock.Timestamp), and so is the value it replaced.
-func (s *recipientsStorage) BackfillFeeRecipientHistory(rw basedb.ReadWriter, updates []FeeRecipientUpdate) error {
+// EventBlock.Timestamp), and so is the value it replaced. An update that sets the value the owner's previous
+// one set changes nothing and isn't recorded.
+func (s *recipientsStorage) RebuildFeeRecipientHistory(updates []FeeRecipientUpdate, throughBlock uint64) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	histories := make(map[common.Address][]FeeRecipientChange)
+	var owners []common.Address // in order of their first update, for deterministic writes
 	for _, update := range updates {
 		if update.Block.Timestamp == 0 {
 			continue
 		}
-		if len(s.histories[update.Owner]) > 0 {
-			continue // already recorded with its history
-		}
-		history := histories[update.Owner]
-		if len(history) == 0 {
+		history, ok := histories[update.Owner]
+		if !ok {
 			history = []FeeRecipientChange{{Unknown: true}}
+			owners = append(owners, update.Owner)
 		}
-		change := FeeRecipientChange{
+		if last := history[len(history)-1]; !last.Unknown && last.FeeRecipient == update.FeeRecipient {
+			continue
+		}
+		histories[update.Owner] = appendFeeRecipientChange(history, FeeRecipientChange{
 			FeeRecipient: update.FeeRecipient,
 			BlockNumber:  update.Block.Number,
 			Timestamp:    update.Block.Timestamp,
-		}
-		if last := history[len(history)-1]; !last.Unknown && last.BlockNumber == change.BlockNumber {
-			// An owner's changes within a block share an entry: only the last one can answer a cutoff.
-			history[len(history)-1] = change
-		} else {
-			history = append(history, change)
-		}
-		histories[update.Owner] = history
+		})
 	}
 
-	for owner, history := range histories {
-		for _, change := range history {
-			if err := s.db.Using(rw).Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
+	// The old history goes first. Until the mark is written last, a failure leaves the history to rebuild on
+	// the next start.
+	if err := s.db.DropPrefix(recipientsHistoryDBPrefix(s.prefix)); err != nil {
+		return fmt.Errorf("could not drop the fee recipient history: %w", err)
+	}
+	s.histories = make(map[common.Address][]FeeRecipientChange)
+	s.pending, s.pendingRW = nil, nil
+
+	txn := s.db.Begin()
+	defer func() { txn.Discard() }()
+	written := 0
+	for _, owner := range owners {
+		for _, change := range histories[owner] {
+			if written == feeRecipientRebuildBatchSize {
+				if err := txn.Commit(); err != nil {
+					return fmt.Errorf("could not commit fee recipient history entries: %w", err)
+				}
+				txn.Discard()
+				txn = s.db.Begin()
+				written = 0
+			}
+			if err := txn.Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
 				return fmt.Errorf("could not set fee recipient history entry: %w", err)
 			}
+			written++
 		}
 	}
-	if err := s.db.Using(rw).Set(s.prefix, recipientsHistoryBackfilledKey, []byte{1}); err != nil {
-		return fmt.Errorf("could not set the fee recipient history backfill mark: %w", err)
+	if err := txn.Commit(); err != nil {
+		return fmt.Errorf("could not commit fee recipient history entries: %w", err)
 	}
 
-	for owner, history := range histories {
-		s.histories[owner] = history
+	if err := s.SetFeeRecipientHistoryThrough(nil, throughBlock); err != nil {
+		return err
 	}
+
+	s.histories = histories
 	return nil
 }
 
@@ -396,47 +477,38 @@ func (s *recipientsStorage) SetFeeRecipientEventCoverage(blockTimestamp uint64) 
 	}
 }
 
-// appendFeeRecipientChange records the change in the owner's history. It returns the new history, the
-// entries to store and the entries to delete from the store.
+// appendFeeRecipientChange records the change at the end of a non-empty history, which it may modify, and
+// returns the history.
 //
-// A history starts with the value in effect before its first recorded change (previous, with an unknown
-// timestamp and block). A change in the same block as the history's last one replaces it. The history loses
-// the entries that can no longer be the answer for a cutoff inside the retention window, which ends at the new
-// change.
-func appendFeeRecipientChange(
-	history []FeeRecipientChange,
-	previous bellatrix.ExecutionAddress,
-	change FeeRecipientChange,
-) (updated, stored, removed []FeeRecipientChange) {
-	if len(history) == 0 {
-		history = []FeeRecipientChange{{FeeRecipient: previous}}
-		// A change in block 0 has the key of this entry and is stored in its place.
-		if change.BlockNumber != 0 {
-			stored = append(stored, history[0])
-		}
-	}
+// A change whose timestamp is the same as the last entry's takes that entry's place and key, and so does a
+// change in the same block, which has the same timestamp: only the last one can be the answer for a cutoff. A
+// change without a timestamp (zero) is recorded at the last entry's, since block timestamps only grow: it
+// takes the last entry's place too, and counts as made when that entry was.
+func appendFeeRecipientChange(history []FeeRecipientChange, change FeeRecipientChange) []FeeRecipientChange {
 	last := history[len(history)-1]
-	// Block timestamps only grow, but an unknown one is zero: don't let it sort before the entries it follows.
 	if change.Timestamp < last.Timestamp {
 		change.Timestamp = last.Timestamp
 	}
-	if change.BlockNumber <= last.BlockNumber {
-		// Same block as the last change (events are saved in canonical order, so an earlier block isn't
-		// expected): the change takes its place and its key.
+	if change.Timestamp == last.Timestamp || change.BlockNumber <= last.BlockNumber {
+		// Events are saved in canonical order, so an earlier block isn't expected.
 		change.BlockNumber = last.BlockNumber
-		// Don't modify the slice in place: the caller's in-memory history must stay intact if storing fails.
-		history = append(history[:len(history)-1:len(history)-1], change)
-	} else {
-		history = append(history[:len(history):len(history)], change)
+		history[len(history)-1] = change
+		return history
 	}
-	stored = append(stored, change)
+	return append(history, change)
+}
 
+// pruneFeeRecipientHistory drops the entries that can no longer be the answer for a cutoff inside the retention
+// window, which ends at the history's newest change, keeping the last entry at or before the window's start: it
+// is the value in effect when the window opens. It drops at most maxPrunedFeeRecipientChanges, the oldest; the
+// rest go with later changes, and the reads skip them meanwhile.
+func pruneFeeRecipientHistory(history []FeeRecipientChange) []FeeRecipientChange {
 	retention := uint64(feeRecipientHistoryRetention / time.Second)
-	if change.Timestamp <= retention {
-		return history, stored, nil
+	newest := history[len(history)-1].Timestamp
+	if newest <= retention {
+		return history
 	}
-	oldest := change.Timestamp - retention
-	// Keep the last entry at or before the window's start: it is the value in effect when the window opens.
+	oldest := newest - retention
 	first := 0
 	for i := range history {
 		if history[i].Timestamp > oldest {
@@ -444,7 +516,7 @@ func appendFeeRecipientChange(
 		}
 		first = i
 	}
-	return history[first:], stored, history[:first]
+	return history[min(first, maxPrunedFeeRecipientChanges):]
 }
 
 func (s *recipientsStorage) getRecipientData(r basedb.Reader, owner common.Address) (*RecipientData, bool, error) {
@@ -491,6 +563,8 @@ func (s *recipientsStorage) BumpNonce(rw basedb.ReadWriter, owner common.Address
 		return fmt.Errorf("could not get recipient data: %w", err)
 	}
 
+	pending := s.pendingChange(rw, owner)
+
 	if !found {
 		// Create a variable of type Nonce
 		nonce := Nonce(0)
@@ -500,6 +574,10 @@ func (s *recipientsStorage) BumpNonce(rw basedb.ReadWriter, owner common.Address
 			Owner:        owner,
 			Nonce:        &nonce, // Assign the address of nonceValue to Nonce field
 			FeeRecipient: bellatrix.ExecutionAddress(owner),
+		}
+		// A fee recipient saved earlier in the transaction is written by FlushRecipientData.
+		if pending != nil {
+			rData.FeeRecipient = pending.record.FeeRecipient
 		}
 	}
 
@@ -533,67 +611,130 @@ func (s *recipientsStorage) BumpNonce(rw basedb.ReadWriter, owner common.Address
 	return nil
 }
 
-// SaveRecipientData saves or updates fee recipient for an owner, recording the change in the owner's history.
-// Returns the saved data, or nil if the fee recipient didn't change
+// pendingChange returns the owner's changes saved in the transaction rw and not written yet, or nil.
+func (s *recipientsStorage) pendingChange(rw basedb.ReadWriter, owner common.Address) *pendingRecipient {
+	if rw == nil || rw != s.pendingRW {
+		return nil
+	}
+	return s.pending[owner]
+}
+
+// SaveRecipientData implements Recipients.
 func (s *recipientsStorage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress, block EventBlock) (*RecipientData, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Check if recipient data exists
-	existingData, found, err := s.getRecipientData(rw, owner)
-	if err != nil {
-		return nil, fmt.Errorf("could not get recipient data: %w", err)
+	if rw == nil || rw != s.pendingRW {
+		// Changes saved in another transaction were never flushed: it was discarded.
+		s.pending, s.pendingRW = make(map[common.Address]*pendingRecipient), rw
 	}
 
-	// If fee recipient hasn't changed, return nil
-	if found && existingData.FeeRecipient == feeRecipient {
+	pending := s.pending[owner]
+	if pending == nil {
+		existingData, found, err := s.getRecipientData(rw, owner)
+		if err != nil {
+			return nil, fmt.Errorf("could not get recipient data: %w", err)
+		}
+		// If fee recipient hasn't changed, return nil
+		if found && existingData.FeeRecipient == feeRecipient {
+			return nil, nil
+		}
+
+		// Until an owner sets a fee recipient, it is the owner's own address.
+		pending = &pendingRecipient{record: RecipientData{Owner: owner, FeeRecipient: bellatrix.ExecutionAddress(owner)}}
+		if found {
+			pending.record = *existingData
+		}
+		pending.history = slices.Clone(s.histories[owner])
+		if len(pending.history) == 0 {
+			// The value in effect before the first recorded change, with an unknown block and timestamp.
+			pending.history = []FeeRecipientChange{{FeeRecipient: pending.record.FeeRecipient}}
+		}
+		s.pending[owner] = pending
+	} else if pending.record.FeeRecipient == feeRecipient {
 		return nil, nil
 	}
 
-	// Prepare recipient data. Until an owner sets a fee recipient, it is the owner's own address.
-	recipientData := existingData
-	previous := bellatrix.ExecutionAddress(owner)
-	if !found {
-		recipientData = &RecipientData{
-			Owner: owner,
-		}
-	} else {
-		previous = existingData.FeeRecipient
-	}
-	recipientData.FeeRecipient = feeRecipient
-	history, stored, removed := appendFeeRecipientChange(s.histories[owner], previous, FeeRecipientChange{
+	pending.record.FeeRecipient = feeRecipient
+	pending.history = appendFeeRecipientChange(pending.history, FeeRecipientChange{
 		FeeRecipient: feeRecipient,
 		BlockNumber:  block.Number,
 		Timestamp:    block.Timestamp,
 	})
-
-	// Marshal and save
-	raw, err := json.Marshal(recipientData)
-	if err != nil {
-		return nil, fmt.Errorf("could not marshal recipient data: %w", err)
-	}
-
-	if err = s.db.Using(rw).Set(s.prefix, buildRecipientKey(owner), raw); err != nil {
-		return nil, fmt.Errorf("could not set recipient data: %w", err)
-	}
-
-	// The history is stored one entry per key, so a change costs a constant number of small writes.
-	for _, change := range removed {
-		if err = s.db.Using(rw).Delete(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber)); err != nil {
-			return nil, fmt.Errorf("could not delete fee recipient history entry: %w", err)
-		}
-	}
-	for _, change := range stored {
-		if err = s.db.Using(rw).Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
-			return nil, fmt.Errorf("could not set fee recipient history entry: %w", err)
-		}
-	}
-
-	// Update in-memory maps
+	// Readers within the transaction, such as a share added after the change, see it at once.
 	s.feeRecipients[owner] = feeRecipient
-	s.histories[owner] = history
 
-	return recipientData, nil
+	saved := pending.record
+	if rw == nil {
+		if err := s.flush(nil); err != nil {
+			return nil, err
+		}
+	}
+	return &saved, nil
+}
+
+// FlushRecipientData implements Recipients.
+func (s *recipientsStorage) FlushRecipientData(rw basedb.ReadWriter) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if rw != s.pendingRW {
+		return nil // nothing saved in this transaction
+	}
+	return s.flush(rw)
+}
+
+// flush writes the pending changes. The caller holds the lock.
+func (s *recipientsStorage) flush(rw basedb.ReadWriter) error {
+	histories := make(map[common.Address][]FeeRecipientChange, len(s.pending))
+	for owner, pending := range s.pending {
+		// The nonce may have been bumped since the change was saved: keep it.
+		record, found, err := s.getRecipientData(rw, owner)
+		if err != nil {
+			return fmt.Errorf("could not get recipient data: %w", err)
+		}
+		if !found {
+			record = &RecipientData{Owner: owner}
+		}
+		record.FeeRecipient = pending.record.FeeRecipient
+		raw, err := json.Marshal(record)
+		if err != nil {
+			return fmt.Errorf("could not marshal recipient data: %w", err)
+		}
+		if err := s.db.Using(rw).Set(s.prefix, buildRecipientKey(owner), raw); err != nil {
+			return fmt.Errorf("could not set recipient data: %w", err)
+		}
+
+		// Write only the entries that differ from the stored history. The changes of a block share an entry, and
+		// an owner's first change also stores the value before it, so that's at most two; the pruning deletes at
+		// most maxPrunedFeeRecipientChanges.
+		history := pruneFeeRecipientHistory(pending.history)
+		stored := make(map[uint64]FeeRecipientChange, len(s.histories[owner]))
+		for _, change := range s.histories[owner] {
+			stored[change.BlockNumber] = change
+		}
+		for _, change := range history {
+			if previous, ok := stored[change.BlockNumber]; ok {
+				delete(stored, change.BlockNumber)
+				if previous == change {
+					continue
+				}
+			}
+			if err := s.db.Using(rw).Set(s.prefix, buildRecipientHistoryKey(owner, change.BlockNumber), change.encodeValue()); err != nil {
+				return fmt.Errorf("could not set fee recipient history entry: %w", err)
+			}
+		}
+		for blockNumber := range stored {
+			if err := s.db.Using(rw).Delete(s.prefix, buildRecipientHistoryKey(owner, blockNumber)); err != nil {
+				return fmt.Errorf("could not delete fee recipient history entry: %w", err)
+			}
+		}
+		histories[owner] = history
+	}
+
+	maps.Copy(s.histories, histories)
+	s.pending, s.pendingRW = nil, nil
+	return nil
 }
 
 func (s *recipientsStorage) DeleteRecipientData(rw basedb.ReadWriter, owner common.Address) error {
@@ -612,6 +753,7 @@ func (s *recipientsStorage) DeleteRecipientData(rw basedb.ReadWriter, owner comm
 	// Remove from in-memory maps
 	delete(s.feeRecipients, owner)
 	delete(s.histories, owner)
+	delete(s.pending, owner)
 
 	return nil
 }
@@ -626,10 +768,14 @@ func (s *recipientsStorage) DropRecipients() error {
 	if err := s.db.DropPrefix(recipientsHistoryDBPrefix(s.prefix)); err != nil {
 		return fmt.Errorf("could not drop fee recipient history prefix: %w", err)
 	}
+	if err := s.db.Delete(s.prefix, recipientsHistoryThroughKey); err != nil {
+		return fmt.Errorf("could not delete the block the fee recipient history is kept through: %w", err)
+	}
 
 	// Clear in-memory maps. The coverage goes too: the events are about to be synced again from the start.
 	s.feeRecipients = make(map[common.Address]bellatrix.ExecutionAddress)
 	s.histories = make(map[common.Address][]FeeRecipientChange)
+	s.pending, s.pendingRW = nil, nil
 	s.eventCoverage.Store(0)
 
 	return nil

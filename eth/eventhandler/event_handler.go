@@ -72,6 +72,10 @@ type EventHandler struct {
 
 	fullNode bool
 	logger   *zap.Logger
+
+	// feeRecipientBackfillRetryDelay is how long BackfillFeeRecipientHistory waits for an execution client
+	// that is behind the last processed block before it tries again.
+	feeRecipientBackfillRetryDelay time.Duration
 }
 
 func New(
@@ -93,6 +97,8 @@ func New(
 		keyManager:          keyManager,
 		doppelgangerHandler: doppelgangerHandler,
 		logger:              zap.NewNop(),
+
+		feeRecipientBackfillRetryDelay: 5 * time.Second,
 	}
 
 	for _, opt := range opts {
@@ -181,6 +187,11 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 		if task != nil {
 			tasks = append(tasks, task)
 		}
+	}
+
+	// The block's fee recipient changes are written once per owner, however many events it has.
+	if err := eh.nodeStorage.FlushRecipientData(txn); err != nil {
+		return nil, fmt.Errorf("write fee recipients: %w", err)
 	}
 
 	if err := eh.nodeStorage.SaveLastProcessedBlock(txn, new(big.Int).SetUint64(block.BlockNumber)); err != nil {
@@ -469,6 +480,10 @@ func (eh *EventHandler) HandleLocalEvents(ctx context.Context, localEvents []loc
 		if err := eh.processLocalEvent(ctx, txn, event); err != nil {
 			return fmt.Errorf("process local event: %w", err)
 		}
+	}
+
+	if err := eh.nodeStorage.FlushRecipientData(txn); err != nil {
+		return fmt.Errorf("write fee recipients: %w", err)
 	}
 
 	if err := txn.Commit(); err != nil {

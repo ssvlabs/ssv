@@ -9,6 +9,8 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
@@ -669,7 +671,20 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Empty(t, network.BroadcastedMsgs)
 		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
 		// It isn't a failed duty: the slot is emitted again once the events are past the cutoff.
-		require.True(t, disp.bySlot[proposalSlot].hasDutyRunning())
+		requireDutyOpen(t, disp.bySlot[proposalSlot].BaseRunner)
+	})
+
+	t.Run("abstains when the fee recipient as of the cutoff is unknown", func(t *testing.T) {
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{err: registrystorage.ErrFeeRecipientUnknown}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Empty(t, network.BroadcastedMsgs)
+		sub := disp.bySlot[proposalSlot]
+		require.Nil(t, sub.proposerPreferences)
+		// Concluded as not required, not as failed: a failed duty isn't marked succeeded.
+		require.Nil(t, sub.dutyConcluded, "the duty is concluded")
+		require.True(t, sub.State.Succeeded)
 	})
 
 	// SIP #94 §5: neither round gates the other. The request-auth round has no fee recipient in it, so it
@@ -688,7 +703,7 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs))
 		waiting := disp.bySlot[proposalSlot]
 		require.Nil(t, waiting.proposerPreferences)
-		require.True(t, waiting.hasDutyRunning())
+		requireDutyOpen(t, waiting.BaseRunner)
 
 		// The events are processed past the cutoff and the scheduler emits the slot again.
 		feeRecipients.err = nil
@@ -704,5 +719,84 @@ func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
 		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(0))
 		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(1))
 		require.Equal(t, uint64(cfg.EpochStartTime(1).Unix()), cfg.ProposerPreferencesFeeRecipientCutoff(2))
+	})
+}
+
+// requireDutyOpen checks that the duty is running and hasn't concluded: concluding it, as failed or otherwise,
+// hands the outcome to the watcher and clears dutyConcluded.
+func requireDutyOpen(t *testing.T, b *BaseRunner) {
+	t.Helper()
+	require.True(t, b.hasDutyRunning())
+	require.NotNil(t, b.dutyConcluded, "the duty has concluded")
+}
+
+// The target gas limit (EIP-8261): the operator's configured value always wins, even above the schedule; otherwise
+// the SSV config's schedule value for the proposal slot's epoch — not the current one; otherwise 36M. The default
+// cases name the literal, not DefaultGasLimit: with no schedule entry active every client in a cluster has to sign
+// the same value, so a change to the constant (which is also the validator-registration default) must fail here.
+func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
+	keySet := spectestingutils.Testing4SharesSet()
+	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
+
+	const (
+		scheduleEpoch = phase0.Epoch(1000)
+		scheduled     = uint64(200_000_000)
+	)
+	withSchedule := cloneTestNetworkConfig()
+	withSchedule.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: scheduleEpoch, GasLimit: scheduled}}
+	firstScheduledSlot := withSchedule.FirstSlotAtEpoch(scheduleEpoch)
+
+	build := func(t *testing.T, cfg *networkconfig.Network, configured uint64, proposalSlot phase0.Slot, logger *zap.Logger) uint64 {
+		t.Helper()
+		sub := newProposerPreferencesSlotRunner(ProposerPreferencesRunnerOptions{
+			BaseRunnerOptions: BaseRunnerOptions{
+				NetworkConfig: cfg,
+				Share:         map[phase0.ValidatorIndex]*spectypes.Share{share.ValidatorIndex: share},
+				Beacon:        &prefsTestBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), dependentRoot: phase0.Root{0x01}},
+			},
+			FeeRecipientProvider: fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xfe}},
+			GasLimit:             configured,
+		}, nil)
+		prefs, err := sub.buildProposerPreferences(context.Background(), logger, proposalSlot)
+		require.NoError(t, err)
+		require.Equal(t, proposalSlot, prefs.ProposalSlot)
+		return prefs.TargetGasLimit
+	}
+
+	tests := map[string]struct {
+		cfg          *networkconfig.Network
+		configured   uint64
+		proposalSlot phase0.Slot
+		want         uint64
+	}{
+		"no schedule, not configured: default":                {cfg: cloneTestNetworkConfig(), proposalSlot: firstScheduledSlot, want: 36_000_000},
+		"no schedule, configured: configured":                 {cfg: cloneTestNetworkConfig(), configured: 45_000_000, proposalSlot: firstScheduledSlot, want: 45_000_000},
+		"proposal epoch before the entry: default":            {cfg: withSchedule, proposalSlot: firstScheduledSlot - 1, want: 36_000_000},
+		"proposal epoch at the entry: scheduled":              {cfg: withSchedule, proposalSlot: firstScheduledSlot, want: scheduled},
+		"proposal epoch after the entry: scheduled":           {cfg: withSchedule, proposalSlot: firstScheduledSlot + 100, want: scheduled},
+		"configured below the schedule: configured":           {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot, want: 60_000_000},
+		"configured, proposal epoch before the entry":         {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot - 1, want: 60_000_000},
+		"configured above the schedule: still the configured": {cfg: withSchedule, configured: 300_000_000, proposalSlot: firstScheduledSlot, want: 300_000_000},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tt.want, build(t, tt.cfg, tt.configured, tt.proposalSlot, zap.NewNop()))
+		})
+	}
+
+	t.Run("the source is logged at debug", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		build(t, withSchedule, 0, firstScheduledSlot, zap.New(core))
+		entries := logs.FilterMessageSnippet("target gas limit").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.DebugLevel, entries[0].Level)
+		require.Equal(t, gasLimitSourceSchedule, entries[0].ContextMap()["source"])
+	})
+	// The configured-above-schedule warning is node-wide and emitted once at startup (validator.NewController), not
+	// through a validator's duty logger.
+	t.Run("a configured value above the schedule doesn't warn per duty", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		require.Equal(t, uint64(300_000_000), build(t, withSchedule, 300_000_000, firstScheduledSlot, zap.New(core)))
+		require.Zero(t, logs.Len())
 	})
 }

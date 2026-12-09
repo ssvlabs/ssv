@@ -127,8 +127,8 @@ func (r *proposerPreferencesSlotRunner) processRequestAuthPartial(ctx context.Co
 
 	if r.requestAuths == nil {
 		if len(r.builders) == 0 {
-			// No overlay here (never configured, or disabled for a remote signer): no root will
-			// ever be frozen for this slot, so retrying cannot help.
+			// No overlay configured here: no root will ever be frozen for this slot, so retrying
+			// cannot help.
 			return errors.New("no builders configured")
 		}
 		// Duty assigned but not executed here yet: retryable, so a partial racing the duty start
@@ -211,10 +211,10 @@ func (r *proposerPreferencesSlotRunner) submitBuilderPreferences(ctx context.Con
 	entries := make([]*gloas.BuilderPreferencesEntry, 0, len(builders))
 	for _, builder := range builders {
 		entries = append(entries, &gloas.BuilderPreferencesEntry{
-			ProposerPubKey:      pubkey,
-			URL:                 builder.URL,
+			ProposerPubkey:      pubkey,
+			URL:                 []byte(builder.URL),
 			Auth:                signed,
-			MaxExecutionPayment: builder.MaxExecutionPayment,
+			MaxExecutionPayment: phase0.Gwei(builder.MaxExecutionPayment),
 		})
 	}
 	if err := r.beacon.SubmitBuilderPreferences(ctx, entries); err != nil {

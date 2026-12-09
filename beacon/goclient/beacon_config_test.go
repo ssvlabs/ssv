@@ -399,23 +399,29 @@ func newGloasBeaconNode(t *testing.T, epoch phase0.Epoch, specDelay time.Duratio
 		if r.URL.Path != specPath {
 			return resp, nil
 		}
-		var spec struct {
-			Data map[string]any `json:"data"`
-		}
-		if err := json.Unmarshal(resp.Body, &spec); err != nil {
-			return resp, err
-		}
-		spec.Data["GLOAS_FORK_EPOCH"] = strconv.FormatUint(uint64(epoch), 10)
-		spec.Data["GLOAS_FORK_VERSION"] = "0x07000000"
-		body, err := json.Marshal(spec)
-		if err != nil {
-			return resp, err
-		}
-		resp.Body, resp.Delay = body, specDelay
-		return resp, nil
+		resp.Delay = specDelay
+		return scheduleGloas(resp, epoch)
 	})
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// scheduleGloas returns the mock spec response with Gloas scheduled at the epoch.
+func scheduleGloas(resp mocks.Response, epoch phase0.Epoch) (mocks.Response, error) {
+	var spec struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body, &spec); err != nil {
+		return resp, err
+	}
+	spec.Data["GLOAS_FORK_EPOCH"] = strconv.FormatUint(uint64(epoch), 10)
+	spec.Data["GLOAS_FORK_VERSION"] = "0x07000000"
+	body, err := json.Marshal(spec)
+	if err != nil {
+		return resp, err
+	}
+	resp.Body = body
+	return resp, nil
 }
 
 // Through real clients at startup: with the lagging beacon node listed first, the node still takes the upgraded

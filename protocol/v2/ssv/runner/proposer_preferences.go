@@ -557,6 +557,15 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 		logger.Info("proposer preferences not signed yet: contract events are not processed past the fee recipient cutoff",
 			fields.Slot(proposalSlot), zap.Error(err))
 		return nil
+	case errors.Is(err, registrystorage.ErrFeeRecipientUnknown):
+		// Not a failure either: the fee recipient history was rebuilt after a version that kept none processed
+		// blocks, and the owner's value as of this cutoff is unknown. This operator abstains rather than sign a
+		// value its peers may not. No later emission can change that, so the duty concludes; the request-auth
+		// round above is unaffected.
+		logger.Info("proposer preferences not signed: the fee recipient as of the cutoff is unknown after the history was rebuilt",
+			fields.Slot(proposalSlot), zap.Error(err))
+		r.markDutyNotRequired()
+		return nil
 	default:
 		// Building hits the beacon node (dependent-root fetch) and validator config (fee recipient);
 		// a failure there is operational, so record a failed duty to surface it in metrics.
@@ -609,17 +618,17 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 }
 
 // buildProposerPreferences assembles the preference for the proposal slot from this operator's own
-// view: the target gas limit from validator config (matching validator registration), the owner's fee
-// recipient as of the proposal epoch's cutoff, and the dependent_root of the proposer duties for the
-// proposal slot's epoch — the seed that fixed this proposal assignment (SIP #94 §5), fetched per-operator
-// so convergence is over identical roots.
+// view: the target gas limit per proposerPreferencesGasLimit, the owner's fee recipient as of the proposal
+// epoch's cutoff, and the dependent_root of the proposer duties for the proposal slot's epoch — the seed that
+// fixed this proposal assignment (SIP #94 §5), fetched per-operator so convergence is over identical roots.
 //
 // The fee recipient is not the current one: operators process the contract's events at their own pace, so
 // around an update they would sign different preferences and miss quorum, and gossip keeps only the first
 // preference per (dependent_root, proposal_slot). The cutoff is a function of the proposal epoch, so every
 // operator, and every re-emission for the slot, reads the same value; an update after it applies from the
-// first epoch whose cutoff includes it. The read fails until the events are processed past the cutoff: an
-// operator that lags signs late rather than signing another value.
+// first epoch whose cutoff includes it. The read fails until the events are processed past the cutoff
+// (ErrFeeRecipientEventsNotCovered): the scheduler emits the epoch when it is due whether or not they are, and
+// once more when they are, so an operator that lags signs late rather than signing another value.
 func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Context, logger *zap.Logger, proposalSlot phase0.Slot) (*gloas.ProposerPreferences, error) {
 	validatorPubKey := r.GetShare().ValidatorPubKey
 	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
@@ -633,10 +642,7 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		return nil, fmt.Errorf("could not get fee recipient for validator %x as of %d: %w", validatorPubKey, cutoff, err)
 	}
 
-	gasLimit := r.gasLimit
-	if gasLimit == 0 {
-		gasLimit = DefaultGasLimit
-	}
+	gasLimit := proposerPreferencesGasLimit(logger, r.NetworkConfig.SSV, r.gasLimit, epoch)
 
 	dependentRoot, err := r.beacon.ProposerDutiesDependentRoot(ctx, epoch)
 	if err != nil {
@@ -654,10 +660,11 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 	}
 
 	// The inputs are final when read here: the scheduler emits an epoch only once its dependent_root block has
-	// settled and the contract events are processed past the fee recipient cutoff, and target_gas_limit is
-	// config. A later reorg that changes dependent_root is handled — the scheduler re-emits only on a real
-	// change and message validation admits the new signing root — but a preference already published under
-	// the old root is not retracted (it is a different gossip key, so it doesn't block the new one).
+	// settled, the fee recipient read above succeeds only once the contract events are processed past the
+	// cutoff, and target_gas_limit is config. A later reorg that changes dependent_root is handled — the
+	// scheduler re-emits only on a real change and message validation admits the new signing root — but a
+	// preference already published under the old root is not retracted (it is a different gossip key, so it
+	// doesn't block the new one).
 	//
 	// A re-emission that can't build its preference keeps the one already broadcast (executeDuty):
 	// if a dependent_root change triggered it, that preference is stale, peers converge on the new root without
@@ -669,6 +676,36 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		FeeRecipient:   feeRecipient,
 		TargetGasLimit: gasLimit,
 	}, nil
+}
+
+// Where a proposer preference's target gas limit came from, for logs.
+const (
+	gasLimitSourceOperator = "operator_config"
+	gasLimitSourceSchedule = "gas_limit_schedule"
+	gasLimitSourceDefault  = "default"
+)
+
+// proposerPreferencesGasLimit is the target gas limit of the proposer preference for a proposal in epoch, in SIP-94
+// §5's order: the operator's configured gas limit (ExperimentalGasLimit) when set; otherwise the SSV network config's
+// gas-limit schedule entry for the proposal's epoch (not the current one: preferences are emitted ahead, possibly
+// across an entry); otherwise DefaultGasLimit. A configured value that differs from the schedule is warned about
+// once, node-wide, at startup (validator.NewController), not here per duty.
+//
+// A cluster's operators threshold-sign the preference without a consensus round, so they must all arrive at the same
+// value. The schedule therefore comes only from the SSV network config, never from the beacon node: beacon clients
+// differ in whether they serve GAS_LIMIT_SCHEDULE, and the default must not depend on which one an operator runs.
+func proposerPreferencesGasLimit(logger *zap.Logger, ssvCfg *networkconfig.SSV, configured uint64, epoch phase0.Epoch) uint64 {
+	gasLimit, source := DefaultGasLimit, gasLimitSourceDefault
+	if configured != 0 {
+		gasLimit, source = configured, gasLimitSourceOperator
+	} else if scheduled, ok := ssvCfg.ScheduledGasLimit(epoch); ok {
+		gasLimit, source = scheduled, gasLimitSourceSchedule
+	}
+	logger.Debug("proposer preferences: target gas limit",
+		fields.Epoch(epoch),
+		zap.Uint64("target_gas_limit", gasLimit),
+		zap.String("source", source))
+	return gasLimit
 }
 
 func (r *proposerPreferencesSlotRunner) GetNetwork() protocolp2p.Network { return r.network }
