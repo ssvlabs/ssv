@@ -65,7 +65,7 @@ Consensys tutorial: https://docs.web3signer.consensys.io/get-started/start-web3s
 - From the Gloas fork on, use Web3Signer 26.9.0 or later (26.12.0 or later on Hoodi), with your network's
   Gloas fork in its schedule, and an SSV-Signer release with Gloas support: older versions lack the request
   types for payload attestations, proposer preferences and builder request auths, and Gloas support in the
-  aggregate request and, in Web3Signer, the block request. The self-built execution-payload envelope can't be
+  aggregate request. (Web3Signer 25.11.0 does sign the Gloas block; the other requests fail as errors.) The self-built execution-payload envelope can't be
   signed remotely (Web3Signer needs the full execution payload, which operators don't share), so a remote
   signer counts against `f` like an offline operator: a cluster reveals a self-built payload only while at
   most `f` of its operators sign remotely or are offline.

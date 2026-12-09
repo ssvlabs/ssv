@@ -16,7 +16,7 @@ The tests validate that each database correctly prevents slashable operations in
 
 ## Test Environment
 
-- **Web3Signer 26.12.0** with PostgreSQL slashing protection database
+- **Web3Signer 26.12.0** with PostgreSQL slashing protection database; `TestGloasForkInfo` also runs 25.11.0, with `--network=hoodi` on both images
 - **Gloas fork** scheduled at `testenv.GloasForkEpoch` in both the test beacon config and Web3Signer (`--Xnetwork-gloas-fork-epoch`), since mainnet hasn't scheduled it; only suites that move the clock past it run on Gloas
 - **TLS Security**: Mandatory HTTPS with self-signed certificates
 - **Docker containers** managed via testcontainers-go
@@ -40,6 +40,7 @@ e2e/
 │   ├── attestation_test.go     # Attestation slashing tests
 │   ├── proposer_test.go        # Block proposal slashing tests
 │   ├── gloas_test.go           # Gloas (ePBS) signing consistency tests
+│   ├── gloas_fork_info_test.go # Gloas signing through deployed Web3Signer setups
 │   └── ...                     # More tests to be implemented
 ├── testenv/                    # Container & environment management
 └── testdata/migrations/        # Web3Signer DB migrations
@@ -66,6 +67,11 @@ e2e/
 - They also agree on a pre-Gloas aggregate, which stays on the legacy request type
 - Web3Signer refuses a signing root that doesn't match the request's data, which is what makes those matches meaningful
 - The remote signer refuses the self-built execution-payload envelope
+
+### Gloas Through Deployed Setups (`TestGloasForkInfo`)
+- Runs once per deployed Web3Signer setup, both with `--network=hoodi` and the node's config at Hoodi's Gloas epoch 143616: 25.11.0, whose own Hoodi schedule has no Gloas, and 26.12.0, whose schedule has it
+- Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls; on 26.12.0 also aggregates at the last Fulu and first Gloas slots and at a later Gloas slot (Web3Signer picks their container from its own schedule) and a payload attestation (accepted only with Gloas in that schedule); on 25.11.0 the Gloas aggregates and the payload attestation must be refused
+- Both sides of the fork epoch: randao and sync committee message at the last Fulu and first Gloas slots, the aggregation slot and an attestation at the first Gloas slot
 
 ## Running Tests
 

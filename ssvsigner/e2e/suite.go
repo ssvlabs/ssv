@@ -22,6 +22,9 @@ type E2ETestSuite struct {
 	suite.Suite
 	env *testenv.TestEnvironment
 	ctx context.Context
+
+	// NewEnvironment builds each test's environment. Nil means testenv.NewTestEnvironment.
+	NewEnvironment func(context.Context) (*testenv.TestEnvironment, error)
 }
 
 // SetupTest initializes a fresh test environment for each test
@@ -29,7 +32,11 @@ func (s *E2ETestSuite) SetupTest() {
 	s.ctx = s.T().Context()
 
 	// Create test environment
-	env, err := testenv.NewTestEnvironment(s.ctx)
+	newEnvironment := s.NewEnvironment
+	if newEnvironment == nil {
+		newEnvironment = testenv.NewTestEnvironment
+	}
+	env, err := newEnvironment(s.ctx)
 	s.Require().NoError(err, "Failed to create test environment")
 	s.env = env
 
