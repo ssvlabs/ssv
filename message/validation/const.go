@@ -73,15 +73,20 @@ const (
 	qbftMsgTypeSize = 8 // uint64
 	heightSize      = 8 // uint64
 	roundSize       = 8 // uint64
-	// qbftMsgFieldsSize is a consensus message without its justifications (Round and DataRound each take roundSize).
+	// qbftMsgFieldsSize is the sum of the field sizes, without SSZ offsets, of a consensus message without its
+	// justifications (Round and DataRound each take roundSize). SSZ adds a 4-byte offset for each variable-size field
+	// and each variable-size list element, so this size and the three below are smaller than their messages'
+	// encodings.
 	qbftMsgFieldsSize = qbftMsgTypeSize + heightSize + roundSize + identifierSize + rootSize + roundSize
-	// maxNoJustificationSize is a signed consensus message with no justifications (a prepare).
+	// maxNoJustificationSize is the sum of the field sizes, without SSZ offsets, of a signed consensus message with
+	// no justifications (a prepare).
 	maxNoJustificationSize = maxSignaturesSize + maxOperatorIDSize + msgTypeSize + identifierSize + qbftMsgFieldsSize
-	// max1JustificationSize is a signed consensus message justified by one such message per signer (a prepared
-	// round change).
+	// max1JustificationSize is the sum of the field sizes, without SSZ offsets, of a signed consensus message
+	// justified by one such message per signer (a prepared round change).
 	max1JustificationSize = maxNoJustificationSize + maxSignatures*maxNoJustificationSize
-	// maxConsensusMsgSize is the largest consensus message: a proposal justified by a prepared round change and a
-	// prepare per signer.
+	// maxConsensusMsgSize is the sum of the field sizes, without SSZ offsets, of the largest consensus message: a
+	// proposal justified by a prepared round change and a prepare per signer. maxEncodedConsensusMsgSize's encoding
+	// overhead covers the offsets (TestSizeCapsCoverSpecWorstCase).
 	maxConsensusMsgSize        = qbftMsgFieldsSize + maxSignatures*(maxNoJustificationSize+max1JustificationSize)
 	maxEncodedConsensusMsgSize = maxConsensusMsgSize + maxConsensusMsgSize/encodingOverheadDivisor + 4
 )

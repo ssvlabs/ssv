@@ -33,6 +33,16 @@ func TestSizeCapsCoverSpecWorstCase(t *testing.T) {
 	require.GreaterOrEqual(t, MaxEncodedMsgSize, maxmsgsize.MaxSizeSignedSSVMessageFromQBFTWith2Justification)
 }
 
+// TestConsensusMsgSizes pins const.go's QBFT message sizes (sums of field sizes, without SSZ offsets) and the cap
+// built on them. TestSizeCapsCoverSpecWorstCase fails only once that cap drops below ssv-spec's largest message, so
+// it does not show a change to how the sums are derived.
+func TestConsensusMsgSizes(t *testing.T) {
+	require.Equal(t, 3616, maxNoJustificationSize)
+	require.Equal(t, 50624, max1JustificationSize)
+	require.Equal(t, 705240, maxConsensusMsgSize)
+	require.Equal(t, 740506, maxEncodedConsensusMsgSize)
+}
+
 // TestConsensusValueSizes pins const.go's consensus-value sizes by building each role's largest value at any fork,
 // and decodes the capped roles' values as their value checks do. If this fails after a spec or go-eth2-client bump,
 // re-derive the corresponding const.go values.
