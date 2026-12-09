@@ -1309,9 +1309,10 @@ func TestFetchLogsInBatches_SubdivideOnLargeResponse(t *testing.T) {
 			}
 			if tc.wantErr != nil {
 				if tc.failure == readLimit && errors.Is(err, context.DeadlineExceeded) {
-					// go-ethereum's rpc client doesn't fail a request whose write hasn't been acknowledged when the
-					// read error arrives (handler.cancelAllRequests skips the in-flight op), so if the oversized reply
-					// beats that acknowledgement the request waits out its timeout instead.
+					// go-ethereum's rpc client doesn't fail a request whose read error arrives before the dispatch
+					// loop learns its write finished (handler.cancelAllRequests skips the in-flight op), so that
+					// request waits out its own timeout instead. Only that timeout is excused, not the subtest's.
+					require.NoError(t, ctx.Err())
 					t.Log("the read limit hit the in-flight request; it ended at its timeout")
 				} else {
 					require.ErrorIs(t, err, tc.wantErr)
