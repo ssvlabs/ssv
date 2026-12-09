@@ -109,26 +109,36 @@ func TestRequestErrorOmitsAddressPath(t *testing.T) {
 	t.Cleanup(front.Close)
 
 	core, logs := observer.New(zap.DebugLevel)
-	client, err := New(t.Context(), zap.New(core), Options{BeaconNodeAddr: front.URL + "/" + apiKey, CommonTimeout: time.Second, LongTimeout: time.Second})
-	require.NoError(t, err)
+	// Each call gets a client of its own. After a transport error go-eth2-client re-checks the connection in the
+	// background, under the failed call's context; when that is canceled first, the client is left inactive,
+	// and its next call fails before it reaches the beacon node.
+	newClient := func() *GoClient {
+		client, err := New(t.Context(), zap.New(core), Options{BeaconNodeAddr: front.URL + "/" + apiKey, CommonTimeout: time.Second, LongTimeout: time.Second})
+		require.NoError(t, err)
+		return client
+	}
 
-	_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil) // the single-client errors, joined
+	_, err := newClient().GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil) // the single-client errors, joined
 	require.ErrorContains(t, err, "EOF")
 	require.NotContains(t, err.Error(), apiKey)
 
-	err = client.SubmitProposerPreferences(t.Context(), testProposerPreferences()) // and wrapped as a multi-client error
+	err = newClient().SubmitProposerPreferences(t.Context(), testProposerPreferences()) // and wrapped as a multi-client error
 	require.ErrorContains(t, err, "EOF")
 	require.NotContains(t, err.Error(), apiKey)
 
+	client := newClient()
 	_, err = client.blockRootToSlot(t.Context(), client.clients[0], phase0.Root{1}, 7, client.log) // a direct call
 	require.ErrorContains(t, err, "EOF")
 	require.NotContains(t, err.Error(), apiKey)
 
+	client = newClient()
 	client.SetProposalPreparationsProvider(func() ([]*eth2apiv1.ProposalPreparation, error) {
 		return []*eth2apiv1.ProposalPreparation{{ValidatorIndex: 1}}, nil
 	})
 	client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log) // only logs its error
-	require.Equal(t, 1, logs.FilterMessage("failed to submit proposal preparations on reconnect").Len())
+	warnings := logs.FilterMessage("failed to submit proposal preparations on reconnect").All()
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0].ContextMap()["error"], "EOF")
 
 	for _, entry := range logs.All() {
 		require.NotContains(t, fmt.Sprint(entry.Message, entry.ContextMap()), apiKey)
