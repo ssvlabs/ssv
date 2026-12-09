@@ -26,19 +26,20 @@ type deployedWeb3Signer struct {
 	beaconConfig *common.BeaconConfig
 	gloasEpoch   phase0.Epoch
 	gloasVersion phase0.Version
-	// scheduled: Web3Signer's own schedule for this network has Gloas at gloasEpoch, so the requests whose
-	// root depends on that schedule (the Gloas aggregate's container, the Gloas-only request types) are signed.
+	// scheduled: Web3Signer's own schedule for this network has Gloas at gloasEpoch, so the requests that
+	// depend on that schedule (aggregates on both sides of the fork, the Gloas-only request types) are signed;
+	// otherwise the Gloas aggregates and the Gloas-only requests must be refused.
 	scheduled bool
 }
 
-// deployedWeb3Signers lists the setups to check. For the requests signed here, Web3Signer takes the fork
+// deployedWeb3Signers lists the setups to check. For most requests signed here, Web3Signer takes the fork
 // version and genesis validators root from fork_info, and --network only has to put the slot at Altair or
-// later. For other requests the network matters: the aggregate's container and the registration's genesis
-// fork come from Web3Signer's own network config, and the Gloas-only requests need Gloas in its schedule.
+// later. The aggregates differ: Web3Signer picks their container from its own schedule, so they sign only
+// when its Gloas epoch equals the node's, and the Gloas-only requests need Gloas in that schedule.
 var deployedWeb3Signers = []deployedWeb3Signer{
 	{
-		// An operator still on a pre-Gloas Web3Signer. On this image the Gloas aggregate and the Gloas-only
-		// requests come back as errors, so they aren't signed here.
+		// An operator still on a pre-Gloas Web3Signer. On this image the Gloas aggregates and the Gloas-only
+		// requests come back as errors, which the suite requires.
 		name:         "hoodi 25.11.0",
 		image:        "consensys/web3signer:25.11.0",
 		network:      "hoodi",
@@ -60,7 +61,8 @@ var deployedWeb3Signers = []deployedWeb3Signer{
 
 // GloasForkInfoTestSuite signs, at Gloas slots, the block and the older requests the node still sends to
 // Web3Signer there (attestation, randao reveal, aggregation slot and the sync committee requests), against a
-// deployed Web3Signer setup. Web3Signer rebuilds the signing root from the request and its fork_info and
+// deployed Web3Signer setup; on a setup whose schedule has Gloas, also aggregates on both sides of the fork
+// and a payload attestation. Web3Signer rebuilds the signing root from the request and its fork_info and
 // refuses a mismatch, so a remote signature equal to the local one shows it derived the Gloas domain from
 // fork_info. Both sides take the fork schedule from the same beacon config, so the suite shows Web3Signer
 // agrees with what the node sends, not that the config matches Hoodi (common.HoodiBeaconConfig is checked
@@ -151,7 +153,7 @@ func (s *GloasForkInfoTestSuite) TestGloasForkInfo() {
 				domain, err := s.CalculateDomain(tt.domainType, s.GetEnv().GetBeaconConfig().EstimatedEpochAtSlot(tt.slot))
 				s.Require().NoError(err)
 				_, _, err = s.GetEnv().GetRemoteKeyManager().SignBeaconObject(ctx, tt.obj, domain, pubKey, tt.slot, tt.domainType)
-				s.Require().Error(err)
+				s.Require().ErrorContains(err, "error status")
 			})
 		}
 	}
