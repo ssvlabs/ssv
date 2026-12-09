@@ -311,9 +311,18 @@ func encodeGloasProposal(t *testing.T, proposal *gloas.GloasProposalData) []byte
 	return dataSSZ
 }
 
+// fixedFeeRecipient answers GetFeeRecipientAt with the same address at every cutoff.
+type fixedFeeRecipient bellatrix.ExecutionAddress
+
+func (f fixedFeeRecipient) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
+	return bellatrix.ExecutionAddress(f), nil
+}
+
+// newGloasProposerChecker expects external bids to pay the zero address, as the test blocks' bids do.
 func newGloasProposerChecker(signer ekm.BeaconSigner) ValueChecker {
 	cfg := networkconfig.TestNetworkWithGloas(0)
-	return NewProposerChecker(signer, cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex, phase0.BLSPubKey{}, nil, nil)
+	return NewProposerChecker(signer, cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex, phase0.BLSPubKey{}, nil,
+		fixedFeeRecipient{})
 }
 
 // A Gloas proposer value validates via the node-side decode of the §4 wrapper (there is no spectypes
@@ -336,7 +345,7 @@ func TestProposerChecker_RunningDutySlot(t *testing.T) {
 	value := gloasProposerConsensusData(t, gloasProposalSSZ(t, gloasProposerSlot))
 	check := func(running phase0.Slot) error {
 		checker := NewProposerChecker(fakeSlashingSigner{}, cfg.Beacon, spectypes.ValidatorPK(gloasProposerPK), gloasProposerIndex,
-			phase0.BLSPubKey{}, func() phase0.Slot { return running }, nil)
+			phase0.BLSPubKey{}, func() phase0.Slot { return running }, fixedFeeRecipient{})
 		return checker.CheckValue(value)
 	}
 
@@ -419,7 +428,9 @@ func (p fakeCutoffFeeRecipients) GetFeeRecipientAt(cutoff uint64) (bellatrix.Exe
 }
 
 // An external bid must pay the fee recipient the slot's proposer preferences carry: the owner's as of the start
-// of the epoch before the slot's (SIP #94 §5), not a later one. A self-build bid is not checked.
+// of the epoch before the slot's (SIP #94 §5), not a later one. Without that address, from a failed lookup or no
+// provider at all, an external bid is rejected. Every rejection wraps ErrBidFeeRecipient. A self-build bid is not
+// checked.
 func TestProposerChecker_GloasBidFeeRecipient(t *testing.T) {
 	cfg := networkconfig.TestNetworkWithGloas(0)
 	const epoch = phase0.Epoch(3)
@@ -428,6 +439,7 @@ func TestProposerChecker_GloasBidFeeRecipient(t *testing.T) {
 	nextCutoff := uint64(cfg.EpochStartTime(epoch).Unix()) // #nosec G115 -- genesis is after the Unix epoch
 	announced := bellatrix.ExecutionAddress{0xa1}          // the owner's fee recipient at the slot's cutoff
 	newer := bellatrix.ExecutionAddress{0xb2}              // set by the owner after that cutoff
+	other := bellatrix.ExecutionAddress{0xc3}
 	history := fakeCutoffFeeRecipients{byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: announced, nextCutoff: newer}}
 
 	value := func(builderIndex gloas.BuilderIndex, feeRecipient bellatrix.ExecutionAddress) []byte {
@@ -453,30 +465,35 @@ func TestProposerChecker_GloasBidFeeRecipient(t *testing.T) {
 		{
 			name:     "external bid paying another address",
 			provider: history,
-			value:    value(external, bellatrix.ExecutionAddress{0xc3}),
-			wantErr:  "does not match the proposer preferences",
+			value:    value(external, other),
+			wantErr:  fmt.Sprintf("bid pays %s, not the proposer preferences' %s", other, announced),
 			wantCode: spectypes.QBFTValueInvalidErrorCode,
 		},
 		{
 			name:     "external bid paying a fee recipient set after the cutoff",
 			provider: history,
 			value:    value(external, newer),
-			wantErr:  "does not match the proposer preferences",
+			wantErr:  fmt.Sprintf("bid pays %s, not the proposer preferences' %s", newer, announced),
 			wantCode: spectypes.QBFTValueInvalidErrorCode,
 		},
 		{
 			// Its value must be 0, so it pays nothing; the lookup isn't made.
 			name:     "self-build bid is not checked",
 			provider: fakeCutoffFeeRecipients{err: fmt.Errorf("not asked")},
-			value:    value(gloas.BuilderIndexSelfBuild, bellatrix.ExecutionAddress{0xc3}),
+			value:    value(gloas.BuilderIndexSelfBuild, other),
 		},
 		{
 			name:     "failed lookup rejects an external bid",
 			provider: fakeCutoffFeeRecipients{err: fmt.Errorf("events not processed")},
 			value:    value(external, announced),
-			wantErr:  "could not get the proposer preferences fee recipient: events not processed",
+			wantErr:  "could not get the fee recipient as of the cutoff: events not processed",
 		},
-		{name: "no provider skips the check", provider: nil, value: value(external, bellatrix.ExecutionAddress{0xc3})},
+		{
+			name:     "no fee recipient provider rejects an external bid",
+			provider: nil,
+			value:    value(external, announced),
+			wantErr:  "no fee recipient provider",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -487,6 +504,7 @@ func TestProposerChecker_GloasBidFeeRecipient(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
+			require.ErrorIs(t, err, ErrBidFeeRecipient)
 			require.ErrorContains(t, err, tc.wantErr)
 			if tc.wantCode != 0 {
 				var specErr *spectypes.Error

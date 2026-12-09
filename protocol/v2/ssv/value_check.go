@@ -2,6 +2,7 @@ package ssv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 
@@ -259,6 +260,10 @@ type CutoffFeeRecipientProvider interface {
 	GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error)
 }
 
+// ErrBidFeeRecipient marks the proposer value check's rejection of an external Gloas bid over its fee recipient: the
+// bid doesn't pay the one the slot's proposer preferences carry, or that one can't be read (see checkBidFeeRecipient).
+var ErrBidFeeRecipient = errors.New("gloas bid fee recipient check failed")
+
 type proposerChecker struct {
 	signer          ekm.BeaconSigner
 	beaconConfig    *networkconfig.Beacon
@@ -274,7 +279,7 @@ type proposerChecker struct {
 // §4). The runner re-runs this check on the decided value, its only guard on that value's slot, so its
 // checker must get a runningDutySlot. The slot check is skipped when runningDutySlot is nil (isolated value
 // checks, with no runner behind them) or reports 0 (no duty started yet). feeRecipients supplies the fee
-// recipient a Gloas external bid must pay (see checkBidFeeRecipient); nil skips that check.
+// recipient a Gloas external bid must pay (see checkBidFeeRecipient); nil rejects every external bid.
 func NewProposerChecker(
 	signer ekm.BeaconSigner,
 	beaconConfig *networkconfig.Beacon,
@@ -325,20 +330,25 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 // checkBidFeeRecipient requires an external bid to pay the fee recipient the slot's proposer preferences carry
 // (SIP #94 §4): the builder pays bid.value to bid.fee_recipient, which builders take from the preferences. Like the
 // preferences, it reads the owner's fee recipient as of the proposal epoch's cutoff, so every operator expects the
-// same address and a change after the cutoff doesn't turn away bids made for the slot. A failed lookup rejects the
-// bid. A self-build bid pays nothing (its value must be 0), so it isn't checked.
+// same address and a change after the cutoff doesn't turn away bids made for the slot. With no provider, or a failed
+// lookup, the bid is rejected. A self-build bid pays nothing (its value must be 0), so it isn't checked. Every
+// rejection wraps ErrBidFeeRecipient.
 func (v *proposerChecker) checkBidFeeRecipient(proposal *gloas.GloasProposalData) error {
-	if v.feeRecipients == nil || proposal.SelfBuild() {
+	if proposal.SelfBuild() {
 		return nil
+	}
+	if v.feeRecipients == nil {
+		return fmt.Errorf("%w: no fee recipient provider", ErrBidFeeRecipient)
 	}
 	cutoff := v.beaconConfig.ProposerPreferencesFeeRecipientCutoff(v.beaconConfig.EstimatedEpochAtSlot(proposal.Block.Slot))
 	want, err := v.feeRecipients.GetFeeRecipientAt(cutoff)
 	if err != nil {
-		return fmt.Errorf("could not get the proposer preferences fee recipient: %w", err)
+		return fmt.Errorf("%w: could not get the fee recipient as of the cutoff: %w", ErrBidFeeRecipient, err)
 	}
-	if proposal.Block.Body.SignedExecutionPayloadBid.Message.FeeRecipient != want {
+	if got := proposal.Block.Body.SignedExecutionPayloadBid.Message.FeeRecipient; got != want {
 		// TODO(#3086): use ProposerBidFeeRecipientMismatchErrorCode once the pinned ssv-spec has it (ssv-spec#633).
-		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas bid fee recipient does not match the proposer preferences")
+		return fmt.Errorf("%w: %w", ErrBidFeeRecipient, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode,
+			fmt.Sprintf("bid pays %s, not the proposer preferences' %s", got, want)))
 	}
 	return nil
 }

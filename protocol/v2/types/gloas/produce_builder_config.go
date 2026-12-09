@@ -107,3 +107,9 @@ func BuildProduceConfig(cfg ResolvedBuilderConfig, auths map[string]*SignedBuild
 func NeutralProduceBuilderConfig() *ProduceBuilderConfig {
 	return &ProduceBuilderConfig{BuilderBoostFactor: defaultBuilderBoostFactor}
 }
+
+// SelfBuildProduceConfig is the produceBlockV4 POST body that asks the beacon node for a self-build: no builders,
+// and a boost factor of 0, which it honors as "local unless unviable" (beacon-APIs#630).
+func SelfBuildProduceConfig() *ProduceBuilderConfig {
+	return &ProduceBuilderConfig{BuilderBoostFactor: 0}
+}

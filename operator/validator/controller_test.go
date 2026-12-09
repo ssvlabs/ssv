@@ -45,6 +45,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/qbft"
 	"github.com/ssvlabs/ssv/protocol/v2/qbft/roundtimer"
 	"github.com/ssvlabs/ssv/protocol/v2/queue/worker"
+	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/queue"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/validator"
@@ -1984,28 +1985,44 @@ type unslashableSigner struct{ ekm.BeaconSigner }
 
 func (unslashableSigner) IsBeaconBlockSlashable(phase0.BLSPubKey, phase0.Slot) error { return nil }
 
-// ownerFeeRecipientAt answers GetFeeRecipientAt for one owner and cutoff, and fails for any other.
-type ownerFeeRecipientAt struct {
+// feeRecipientAsk is one GetFeeRecipientAt call: whose fee recipient, as of which cutoff.
+type feeRecipientAsk struct {
 	owner  common.Address
 	cutoff uint64
-	addr   bellatrix.ExecutionAddress
 }
 
-func (f ownerFeeRecipientAt) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
-	if owner != f.owner || cutoff != f.cutoff {
-		return bellatrix.ExecutionAddress{}, fmt.Errorf("unexpected owner %s or cutoff %d", owner, cutoff)
-	}
+// recordingFeeRecipients answers every GetFeeRecipientAt call with addr, and records it.
+type recordingFeeRecipients struct {
+	addr bellatrix.ExecutionAddress
+	asks []feeRecipientAsk
+}
+
+func (f *recordingFeeRecipients) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	f.asks = append(f.asks, feeRecipientAsk{owner: owner, cutoff: cutoff})
 	return f.addr, nil
 }
 
-// SetupRunners gives the proposer value check the share owner's fee recipient as of the slot's cutoff (SIP #94 §5):
-// an external Gloas bid paying it passes, one paying another address doesn't.
-func TestSetupRunnersProposerBidFeeRecipient(t *testing.T) {
+// noDependentRootBeacon has no proposer-duties dependent root, so a proposer-preferences duty stops right after
+// reading its fee recipient.
+type noDependentRootBeacon struct{ beacon.BeaconNode }
+
+func (noDependentRootBeacon) ProposerDutiesDependentRoot(context.Context, phase0.Epoch) (phase0.Root, error) {
+	return phase0.Root{}, errors.New("no dependent root")
+}
+
+func (noDependentRootBeacon) LastProposerDutiesDependentRoot(phase0.Epoch) (phase0.Root, bool) {
+	return phase0.Root{}, false
+}
+
+// SetupRunners gives the proposer value check and the proposer preferences the same fee recipient: the share owner's
+// as of the slot's cutoff (SIP #94 §5). An external Gloas bid paying it passes the check, one paying another address
+// doesn't.
+func TestSetupRunnersCutoffFeeRecipient(t *testing.T) {
 	netCfg := networkconfig.TestNetworkWithGloas(0)
 	const epoch = phase0.Epoch(3)
 	slot := netCfg.FirstSlotAtEpoch(epoch) + 5
 	owner := common.HexToAddress("0x00000000000000000000000000000000000000a1")
-	feeRecipient := bellatrix.ExecutionAddress{0xb2}
+	recipients := &recordingFeeRecipients{addr: bellatrix.ExecutionAddress{0xb2}}
 
 	share := &types.SSVShare{
 		Share: spectypes.Share{
@@ -2018,12 +2035,9 @@ func TestSetupRunnersProposerBidFeeRecipient(t *testing.T) {
 	operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
 	options := &validator.CommonOptions{
 		NetworkConfig: netCfg,
+		Beacon:        noDependentRootBeacon{},
 		Signer:        unslashableSigner{},
-		FeeRecipients: ownerFeeRecipientAt{
-			owner:  owner,
-			cutoff: uint64(netCfg.EpochStartTime(epoch - 1).Unix()), // #nosec G115 -- genesis is after the Unix epoch
-			addr:   feeRecipient,
-		},
+		FeeRecipients: recipients,
 	}
 
 	runners, err := SetupRunners(t.Context(), share, operator, nil, nil, options)
@@ -2052,9 +2066,20 @@ func TestSetupRunnersProposerBidFeeRecipient(t *testing.T) {
 		return value
 	}
 
-	require.NoError(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(feeRecipient)))
-	require.ErrorContains(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(bellatrix.ExecutionAddress{0xc3})),
-		"does not match the proposer preferences")
+	require.NoError(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(recipients.addr)))
+	require.ErrorIs(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(bellatrix.ExecutionAddress{0xc3})), ssv.ErrBidFeeRecipient)
+
+	preferencesDuty := &spectypes.ValidatorDuty{
+		Type:           spectypes.BNRoleProposerPreferences,
+		PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+		ValidatorIndex: share.ValidatorIndex,
+		Slot:           slot,
+	}
+	require.NoError(t, runners[spectypes.RoleProposerPreferences].StartNewDuty(t.Context(), zap.NewNop(), preferencesDuty, 3))
+
+	cutoff := uint64(netCfg.EpochStartTime(epoch - 1).Unix()) // #nosec G115 -- genesis is after the Unix epoch
+	ask := feeRecipientAsk{owner: owner, cutoff: cutoff}
+	require.Equal(t, []feeRecipientAsk{ask, ask, ask}, recipients.asks, "two value checks, then the preferences")
 }
 
 func TestSetupCommitteeRunnersProposerF(t *testing.T) {

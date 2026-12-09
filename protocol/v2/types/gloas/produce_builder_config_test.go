@@ -79,3 +79,10 @@ func TestNeutralProduceBuilderConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"min_bid":"0","builder_boost_factor":"100","builders":[]}`, string(b))
 }
+
+func TestSelfBuildProduceConfig(t *testing.T) {
+	// No builders and a boost factor of 0, which weighs every bid at nothing against the local build.
+	b, err := json.Marshal(SelfBuildProduceConfig())
+	require.NoError(t, err)
+	require.JSONEq(t, `{"min_bid":"0","builder_boost_factor":"0","builders":[]}`, string(b))
+}
