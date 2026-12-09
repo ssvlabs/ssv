@@ -16,7 +16,6 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
@@ -71,11 +70,12 @@ func TestFirstClientResult_TriesClientsInOrder(t *testing.T) {
 // With no beacon clients, fastestClientResult fails instead of returning the zero result as a success.
 func TestFastestClientResult_NoClients(t *testing.T) {
 	called := false
-	_, err := fastestClientResult(context.Background(), &GoClient{}, "Route", http.MethodPost, func(context.Context, Client) (int, error) {
+	_, client, err := fastestClientResult(context.Background(), &GoClient{}, "Route", http.MethodPost, func(context.Context, Client) (int, error) {
 		called = true
 		return 1, nil
 	})
 	require.ErrorContains(t, err, "no clients available")
+	require.Nil(t, client)
 	require.False(t, called)
 }
 
@@ -92,11 +92,12 @@ func TestFastestClientResult_TimesOutEachAttempt(t *testing.T) {
 		require.False(t, hasDeadline)
 
 		start := time.Now()
-		_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, _ Client) (int, error) {
+		_, client, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, _ Client) (int, error) {
 			<-ctx.Done() // a beacon node that never answers
 			return 0, ctx.Err()
 		})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, client)
 		require.Equal(t, defaultCommonTimeout, time.Since(start))
 	})
 }
@@ -110,7 +111,7 @@ func TestFastestClientResult_LosingAttemptsEnd(t *testing.T) {
 		clients := []Client{clientAt("http://loser1:5052"), winner, clientAt("http://loser2:5052")}
 		gc := &GoClient{log: zap.NewNop(), commonTimeout: defaultCommonTimeout, clients: clients}
 
-		got, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, client Client) (string, error) {
+		got, _, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(ctx context.Context, client Client) (string, error) {
 			if client != winner {
 				<-ctx.Done() // ends only once the winner's result has canceled it
 				return "", ctx.Err()
@@ -122,19 +123,18 @@ func TestFastestClientResult_LosingAttemptsEnd(t *testing.T) {
 	})
 }
 
-// fastestClientResult logs, at debug, the client the result came from and no other: here a winner that is
-// neither the first client configured nor the first to answer.
-func TestFastestClientResult_LogsTheWinner(t *testing.T) {
+// fastestClientResult returns the client the result came from: here a winner that is neither the first client
+// configured nor the first to answer.
+func TestFastestClientResult_ReturnsTheWinner(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		winner := clientAt("http://winner:5052")
-		core, logs := observer.New(zap.DebugLevel)
 		gc := &GoClient{
-			log:           zap.New(core),
+			log:           zap.NewNop(),
 			commonTimeout: defaultCommonTimeout,
 			clients:       []Client{clientAt("http://failing:5052"), winner},
 		}
 
-		_, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(_ context.Context, client Client) (int, error) {
+		_, client, err := fastestClientResult(t.Context(), gc, "Route", http.MethodPost, func(_ context.Context, client Client) (int, error) {
 			if client != winner {
 				return 0, errors.New("down")
 			}
@@ -142,11 +142,7 @@ func TestFastestClientResult_LogsTheWinner(t *testing.T) {
 			return 1, nil
 		})
 		require.NoError(t, err)
-
-		entries := logs.FilterMessage("fastest client result").All()
-		require.Len(t, entries, 1)
-		require.Equal(t, zap.DebugLevel, entries[0].Level)
-		require.Equal(t, map[string]any{"route_name": "Route", "client_addr": winner.Address()}, entries[0].ContextMap())
+		require.Same(t, winner, client)
 	})
 }
 
