@@ -306,26 +306,59 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 }
 
 type aggregatorChecker struct {
-	beaconConfig   *networkconfig.Beacon
-	validatorPK    spectypes.ValidatorPK
-	validatorIndex phase0.ValidatorIndex
+	beaconConfig    *networkconfig.Beacon
+	validatorPK     spectypes.ValidatorPK
+	validatorIndex  phase0.ValidatorIndex
+	runningDutySlot func() phase0.Slot
 }
 
+// NewAggregatorChecker validates the legacy (per-validator) aggregator's consensus value. runningDutySlot reports the
+// slot of the duty the runner is running, which the value's duty must be for. The pin is skipped when runningDutySlot
+// is nil (isolated value checks) or reports 0 (no duty started yet).
 func NewAggregatorChecker(
 	beaconConfig *networkconfig.Beacon,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
+	runningDutySlot func() phase0.Slot,
 ) ValueChecker {
 	return &aggregatorChecker{
-		beaconConfig:   beaconConfig,
-		validatorPK:    validatorPK,
-		validatorIndex: validatorIndex,
+		beaconConfig:    beaconConfig,
+		validatorPK:     validatorPK,
+		validatorIndex:  validatorIndex,
+		runningDutySlot: runningDutySlot,
 	}
 }
 
 func (v *aggregatorChecker) CheckValue(value []byte) error {
-	_, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
-	return err
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, v.runningDutySlot)
+	if err != nil {
+		return err
+	}
+
+	// Version picks the container the aggregate-and-proof decodes as, and so the root the operators sign. The chain
+	// accepts only the container of the slot's fork (the Gloas one at Gloas slots, SIP #94 §2), so under any other the
+	// aggregate is lost. Versions that share it, such as Electra at Fulu slots, decode alike and pass. An honest leader
+	// takes Version from its beacon node, which names the slot's fork.
+	slotFork, _ := v.beaconConfig.ForkAtEpoch(v.beaconConfig.EstimatedEpochAtSlot(cd.Duty.Slot))
+	if ssvtypes.AggregateAndProofFork(cd.Version) != ssvtypes.AggregateAndProofFork(slotFork) {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
+	}
+
+	// The aggregate-and-proof must be the duty's: its aggregator must be the duty's validator (SIP #94 §2), whose key
+	// signs it, and its attestation must be of the duty's slot, which the selection proof is for. The beacon node
+	// rejects any other, so the value fails consensus instead of losing the aggregate; an honest leader's is always the
+	// duty's. The selection proof and the aggregate's signature remain the leader's word.
+	aggregatorIndex, data, err := ssvtypes.GetAggregatorIndexAndData(cd)
+	if err != nil {
+		return err
+	}
+	if aggregatorIndex != cd.Duty.ValidatorIndex {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "aggregator index does not match duty validator index")
+	}
+	if data.Slot != cd.Duty.Slot {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "aggregate slot does not match duty slot")
+	}
+	return nil
 }
 
 type syncCommitteeContributionChecker struct {
@@ -354,7 +387,7 @@ func (v *syncCommitteeContributionChecker) CheckValue(value []byte) error {
 // checkValidatorConsensusData decodes and validates a ProposerConsensusData value. On the Gloas
 // proposer path it also decodes the node-side block and returns it (nil otherwise) so callers reuse it
 // instead of decoding the ~MB block a second time. A non-nil runningDutySlot ties the value to the running
-// duty's slot (see NewProposerChecker).
+// duty's slot.
 func checkValidatorConsensusData(
 	value []byte,
 	beaconConfig *networkconfig.Beacon,
@@ -368,12 +401,16 @@ func checkValidatorConsensusData(
 		return nil, nil, fmt.Errorf("failed decoding consensus data: %w", err)
 	}
 
-	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance
-	// finish on it: the running duty could then never complete, and operators would sign a block for a slot
-	// they aren't running (SIP #94 §4). Checked first, as ssv-spec's ProposerValueCheckF does.
+	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance finish on
+	// it, and the operators would sign for a duty they aren't running. Checked first, as ssv-spec's ProposerValueCheckF
+	// does (SIP #94 §4); ssv-spec has an error code for it on the proposer only.
 	if runningDutySlot != nil {
 		if want := runningDutySlot(); want != 0 && cd.Duty.Slot != want {
-			return cd, nil, spectypes.NewError(spectypes.ProposerDutySlotMismatchErrorCode, "consensus data duty slot does not match running duty slot")
+			code := spectypes.QBFTValueInvalidErrorCode
+			if expectedType == spectypes.BNRoleProposer {
+				code = spectypes.ProposerDutySlotMismatchErrorCode
+			}
+			return cd, nil, spectypes.NewError(code, "consensus data duty slot does not match running duty slot")
 		}
 	}
 

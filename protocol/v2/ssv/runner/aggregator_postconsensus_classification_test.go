@@ -114,7 +114,7 @@ func (e *aggregatorRunnerEnv) startAndDecideAggregatorDuty(
 		Version: version,
 		DataSSZ: dataSSZ,
 	}
-	require.NoError(t, e.runner.decide(ctx, e.logger, duty.Slot, consensusData, dummyValueChecker{}))
+	require.NoError(t, e.runner.decide(ctx, e.logger, duty.Slot, consensusData, e.runner.ValCheck))
 
 	for _, msg := range ssvtestingutils.SSVDecidingMsgsV(consensusData, e.keySet, ssvtypes.RoleAggregator) {
 		if err := e.runner.ProcessConsensus(ctx, e.logger, msg); err != nil {
