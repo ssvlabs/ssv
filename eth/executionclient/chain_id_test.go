@@ -35,7 +35,7 @@ func TestExecutionClient_ChainIDReturnsRPCError(t *testing.T) {
 		switch req.Method {
 		case "eth_syncing":
 			resp["result"] = false
-		case "eth_chainId":
+		case ethChainIDMethod:
 			resp["error"] = map[string]any{"code": -32000, "message": "chain id unavailable"}
 		default:
 			resp["error"] = map[string]any{"code": -32601, "message": "method not found: " + req.Method}

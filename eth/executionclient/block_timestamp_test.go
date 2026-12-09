@@ -77,9 +77,9 @@ func stubBlockServer(t *testing.T, getBlock func(ctx context.Context, params []j
 		switch req.Method {
 		case "eth_syncing":
 			resp["result"] = false
-		case "eth_chainId":
+		case ethChainIDMethod:
 			resp["result"] = "0x539"
-		case "eth_getBlockByHash":
+		case ethGetBlockByHashMethod:
 			result, rpcErr := getBlock(r.Context(), req.Params)
 			if rpcErr != "" {
 				resp["error"] = map[string]any{"code": -32000, "message": rpcErr}
@@ -167,7 +167,7 @@ func TestExecutionClient_BlockTimestamp_StubEL(t *testing.T) {
 		})
 		_, err := newClient(t, url).BlockTimestamp(t.Context(), number, hash)
 		require.ErrorContains(t, err, headerNotAvailable)
-		require.ErrorContains(t, err, "eth_getBlockByHash")
+		require.ErrorContains(t, err, ethGetBlockByHashMethod)
 	})
 
 	t.Run("request timeout", func(t *testing.T) {

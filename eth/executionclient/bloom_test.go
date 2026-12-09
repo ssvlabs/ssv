@@ -16,7 +16,11 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
-const ethGetLogsMethod = "eth_getLogs"
+const (
+	ethGetLogsMethod        = "eth_getLogs"
+	ethChainIDMethod        = "eth_chainId"
+	ethGetBlockByHashMethod = "eth_getBlockByHash"
+)
 
 // TestBloomCrossCheck_RecoversMissingLogs verifies that the bloom filter cross-check
 // detects and recovers events that the EL silently dropped (simulates the Geth bug).

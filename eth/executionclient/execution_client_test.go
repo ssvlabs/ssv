@@ -667,7 +667,7 @@ func TestChainReorganizationLogs(t *testing.T) {
 		switch req.Method {
 		case ethGetLogsMethod:
 			result = cannedLogs
-		case "eth_chainId":
+		case ethChainIDMethod:
 			result = "0x1"
 		case "eth_blockNumber":
 			result = "0xa"
@@ -1374,7 +1374,7 @@ func TestFetchLogsInBatches_LogsWithoutBlockTimestamp(t *testing.T) {
 				_ = json.Unmarshal(raw, &req)
 
 				switch req["method"] {
-				case "eth_getBlockByHash":
+				case ethGetBlockByHashMethod:
 					headerByHashCalls.Add(1)
 				case ethGetLogsMethod:
 					// Serve the logs the way an execution client that doesn't know the field does.
@@ -1452,7 +1452,7 @@ func TestFetchLogsInBatches_BlockTimestampHeaderFails(t *testing.T) {
 		_ = json.Unmarshal(raw, &req)
 
 		switch req["method"] {
-		case "eth_getBlockByHash":
+		case ethGetBlockByHashMethod:
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0",
