@@ -29,8 +29,7 @@ const GloasForkEpoch = phase0.Epoch(1_000_000)
 // gloasForkVersion is mainnet's GLOAS_FORK_VERSION, which Web3Signer's mainnet network carries.
 var gloasForkVersion = phase0.Version{0x07, 0x00, 0x00, 0x00}
 
-// WithGloasFork returns a copy of cfg with Gloas scheduled at epoch with the given fork version. Each
-// environment gets its own copy, since SetTestCurrentEpoch moves its clock.
+// WithGloasFork returns a copy of cfg with Gloas scheduled at epoch with the given fork version.
 func WithGloasFork(cfg *common.BeaconConfig, epoch phase0.Epoch, version phase0.Version) *common.BeaconConfig {
 	withGloas := *cfg
 	withGloas.Forks = maps.Clone(cfg.Forks)
@@ -104,12 +103,14 @@ func NewTestEnvironment(ctx context.Context) (*TestEnvironment, error) {
 // NewTestEnvironmentFor creates a test environment with the given Web3Signer image, eth2 network flags and
 // beacon config. The beacon config is what the key managers use, so it must describe the same network.
 func NewTestEnvironmentFor(ctx context.Context, web3SignerImage string, web3SignerNetworkFlags []string, beaconConfig *common.BeaconConfig) (*TestEnvironment, error) {
+	// SetTestCurrentEpoch moves the config's clock, so each environment needs its own copy.
+	cfg := *beaconConfig
 	env := &TestEnvironment{
 		ctx:                    ctx,
 		migrationsPath:         "../testdata/migrations",
 		web3SignerImage:        web3SignerImage,
 		web3SignerNetworkFlags: web3SignerNetworkFlags,
-		beaconConfig:           beaconConfig,
+		beaconConfig:           &cfg,
 	}
 
 	operatorKey, err := common.GenerateOperatorKey()

@@ -27,25 +27,20 @@ type deployedWeb3Signer struct {
 	gloasVersion phase0.Version
 }
 
-// deployedWeb3Signers lists the setups to check. Keep each image in step with what that network runs.
+// deployedWeb3Signers lists the setups to check. Web3Signer builds every signing root here from the
+// request's fork_info (fork version and genesis validators root); --network only picks Teku's milestone for
+// the slot, which is Fulu at these epochs on any network. So the axis that matters is the image: add a row
+// for another release operators may still run, not for another network.
 var deployedWeb3Signers = []deployedWeb3Signer{
 	{
-		// The stage Hoodi signer (v25.11.0, --network=hoodi).
+		// An operator still on a pre-Gloas Web3Signer (v25.11.0, --network=hoodi). The ssvsigner README asks
+		// for 26.12.0 or later from Gloas on; this row checks the requests that still work before the upgrade.
 		name:         "hoodi",
 		image:        "consensys/web3signer:25.11.0",
 		network:      "hoodi",
 		beaconConfig: common.HoodiBeaconConfig,
 		gloasEpoch:   143616,
 		gloasVersion: phase0.Version{0x80, 0x00, 0x09, 0x10},
-	},
-	{
-		// Gloas isn't scheduled on mainnet yet: replace testenv.GloasForkEpoch with the real epoch once it is.
-		name:         "mainnet",
-		image:        "consensys/web3signer:25.11.0",
-		network:      "mainnet",
-		beaconConfig: common.MainnetBeaconConfig,
-		gloasEpoch:   testenv.GloasForkEpoch,
-		gloasVersion: phase0.Version{0x07, 0x00, 0x00, 0x00},
 	},
 }
 
@@ -74,7 +69,7 @@ func (s *GloasForkInfoTestSuite) TestGloasForkInfo() {
 	_, fork := beaconConfig.ForkAtEpoch(beaconConfig.EstimatedEpochAtSlot(slot))
 	s.Require().Equal(d.gloasVersion, fork.CurrentVersion, "the signing slot must be a Gloas slot")
 
-	// A Fulu slot as the control: Web3Signer knows that fork from its own network config.
+	// A Fulu slot as the control. Web3Signer takes this fork from fork_info too.
 	fuluSlot := beaconConfig.FirstSlotAtEpoch(d.gloasEpoch-1) + 5
 
 	// From Gloas on, a committee attestation's index carries the payload status (SIP #94 §2).
@@ -90,6 +85,10 @@ func (s *GloasForkInfoTestSuite) TestGloasForkInfo() {
 	}{
 		{"Fulu randao reveal", spectypes.SSZUint64(beaconConfig.EstimatedEpochAtSlot(fuluSlot)), spectypes.DomainRandao, fuluSlot},
 		{"Fulu sync committee message", spectypes.SSZBytes(syncCommitteeBlockRoot[:]), spectypes.DomainSyncCommittee, fuluSlot},
+		// Both sides of the fork epoch, for the requests that aren't slashing-protected.
+		{"last Fulu slot randao", spectypes.SSZUint64(d.gloasEpoch - 1), spectypes.DomainRandao, beaconConfig.FirstSlotAtEpoch(d.gloasEpoch) - 1},
+		{"first Gloas slot randao", spectypes.SSZUint64(d.gloasEpoch), spectypes.DomainRandao, beaconConfig.FirstSlotAtEpoch(d.gloasEpoch)},
+		{"first Gloas slot sync committee message", spectypes.SSZBytes(syncCommitteeBlockRoot[:]), spectypes.DomainSyncCommittee, beaconConfig.FirstSlotAtEpoch(d.gloasEpoch)},
 		{"attestation", attestation, spectypes.DomainAttester, slot},
 		{"randao reveal", spectypes.SSZUint64(beaconConfig.EstimatedEpochAtSlot(slot)), spectypes.DomainRandao, slot},
 		{"aggregation slot", spectypes.SSZUint64(slot), spectypes.DomainSelectionProof, slot},
