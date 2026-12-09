@@ -252,6 +252,39 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorIs(t, err, ErrDuplicatedMessage)
 	})
 
+	// The switch to the gossip message id v2, end to end in the validator: a peer delivers a prepare before
+	// this node's switch, and the same bytes again after it. Within the fork epoch the second copy is
+	// ignored. From the next epoch it is rejected, like any same-peer duplicate.
+	t.Run("same-peer duplicate after the msg id switch is ignored for the fork epoch", func(t *testing.T) {
+		forkEpoch := phase0.Epoch(1)
+		forkSSV := *netCfg.SSV
+		forkSSV.Forks.Glamsterdam = &networkconfig.GlamsterdamFork{Epoch: forkEpoch}
+		forkCfg := &networkconfig.Network{Beacon: netCfg.Beacon, SSV: &forkSSV}
+		validator := New(forkCfg, validatorStore, operators, dutyStore, signatureVerifier).(*messageValidator)
+
+		slot := forkCfg.FirstSlotAtEpoch(forkEpoch)
+		forkStart := forkCfg.SlotStartTime(slot)
+		topic := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		prepare := generateSignedMessage(ks, committeeIdentifier, slot, func(message *specqbft.Message) { message.MsgType = specqbft.PrepareMsgType })
+		prepare.FullData = nil
+
+		// Received a moment before the switch, by this node's clock.
+		_, err := validator.handleSignedSSVMessage(t.Context(), prepare, topic, peerID, forkStart.Add(-time.Millisecond))
+		require.NoError(t, err)
+
+		for _, at := range []time.Time{forkStart.Add(time.Second), forkStart.Add(forkCfg.SlotDuration)} {
+			_, err = validator.handleSignedSSVMessage(t.Context(), prepare, topic, peerID, at)
+			require.ErrorIs(t, err, ErrDuplicatedMessage)
+			var valErr Error
+			require.ErrorAs(t, err, &valErr)
+			require.True(t, valErr.Reject(), "the same peer's duplicate is a reject")
+			require.Equal(t, pubsub.ValidationIgnore, validator.handleValidationError(t.Context(), peerID, topic, nil, err, at))
+			// The same error once the fork epoch is over.
+			nextEpoch := forkStart.Add(forkCfg.EpochDuration())
+			require.Equal(t, pubsub.ValidationReject, validator.handleValidationError(t.Context(), peerID, topic, nil, err, nextEpoch))
+		}
+	})
+
 	t.Run("state allocated only after signature verification", func(t *testing.T) {
 		calls := 0
 		verifier := signatureverifier.NewMockSignatureVerifier(ctrl)

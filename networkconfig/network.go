@@ -107,6 +107,48 @@ func (n Network) SharePoPAtBlockTime(blockTimestamp uint64) bool {
 	return start <= 0 || blockTimestamp >= uint64(start)
 }
 
+// GossipMsgIDV2AtEpoch reports whether the gossip message id v2 is in use at the given epoch: the
+// Glamsterdam fork is scheduled and the epoch is at or after it.
+func (n Network) GossipMsgIDV2AtEpoch(epoch phase0.Epoch) bool {
+	fork := n.SSV.Forks.Glamsterdam
+	return fork != nil && epoch >= fork.Epoch
+}
+
+// GossipMsgIDV2AtTime reports whether the gossip message id v2 is in use at the given wall-clock time.
+// Before genesis the epoch is taken as 0, so a fork at genesis uses v2 from the start and never
+// switches, and the call never panics (unlike EstimatedSlotAtTime).
+func (n Network) GossipMsgIDV2AtTime(t time.Time) bool {
+	if n.SSV.Forks.Glamsterdam == nil {
+		return false
+	}
+	epoch := phase0.Epoch(0)
+	if !t.Before(n.GenesisTime) {
+		epoch = n.EstimatedEpochAtSlot(n.EstimatedSlotAtTime(t))
+	}
+	return n.GossipMsgIDV2AtEpoch(epoch)
+}
+
+// GossipMsgIDSwitchGraceAtTime reports whether the given wall-clock time is in the Glamsterdam fork
+// epoch: the time after this node switched to the gossip message id v2, during which a peer
+// can deliver once more a message it delivered before the switch (see topics.NewPubsubMsgIDFn). The
+// node asks for such a message again within a few heartbeats of its switch, but nothing bounds when
+// the reply arrives (a slow link, a full queue, a stalled event loop), so the grace is the whole
+// epoch and not its first slot. False while the fork is unscheduled.
+func (n Network) GossipMsgIDSwitchGraceAtTime(t time.Time) bool {
+	fork := n.SSV.Forks.Glamsterdam
+	if fork == nil {
+		return false
+	}
+	start := n.EpochStartTime(fork.Epoch)
+	return !t.Before(start) && t.Before(start.Add(n.EpochDuration()))
+}
+
+// GossipMsgIDV2 reports whether the gossip message id v2 is in use now, by the node's wall clock: like
+// the Boole domain switch, gossip has no block to key on.
+func (n Network) GossipMsgIDV2() bool {
+	return n.GossipMsgIDV2AtTime(time.Now())
+}
+
 func (n Network) BooleForkAtSlot(slot phase0.Slot) bool {
 	return n.BooleForkAtEpoch(n.EstimatedEpochAtSlot(slot))
 }

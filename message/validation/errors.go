@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -193,6 +194,24 @@ func classifyDiscard(err error) (discardKind, string) {
 	return discardIgnored, valErr.Text()
 }
 
+// isMsgIDSwitchDuplicate reports whether err rejects a message as a duplicate from the same peer during the
+// grace time after this node's switch to the gossip message id v2 (the Glamsterdam fork). Such a message
+// is ignored instead.
+//
+// The same peer sending a message twice is normally a fault, because gossipsub's seen cache keeps a peer
+// from delivering one message twice. Across the switch it doesn't: the cache holds the id the message had
+// when it came, v1, and a peer whose clock is ahead advertises it under its v2 id. Once this node is past
+// the fork it no longer recognizes that id, asks for the message again, and gets the same bytes from the
+// same peer (see topics.NewPubsubMsgIDFn). Rejecting them would cost that peer an invalid delivery.
+// A message is advertised for a few heartbeats only, so this node asks again within seconds of its switch.
+// When the reply arrives is not bounded, so the grace is the whole fork epoch.
+func (mv *messageValidator) isMsgIDSwitchDuplicate(err error, receivedAt time.Time) bool {
+	if mv.netCfg == nil || !mv.netCfg.GossipMsgIDSwitchGraceAtTime(receivedAt) {
+		return false
+	}
+	return errors.Is(err, ErrDuplicatedMessage) || errors.Is(err, ErrTooManyPartialSigMessage)
+}
+
 // routineSelfIgnores are the ignore-classified errors that are benign for our own outbound
 // publishes: our validator's own state dedup (ErrDuplicatedMessage, ErrDecidedMessageWithTooFewSigners),
 // slot/round-timing races between building a message and validating it, and a QBFT instance that
@@ -224,7 +243,9 @@ func isRoutineSelfIgnore(err error) bool {
 	return false
 }
 
-func (mv *messageValidator) handleValidationError(ctx context.Context, peerID peer.ID, topic string, decodedMessage *queue.SSVMessage, err error) pubsub.ValidationResult {
+// handleValidationError turns a validation error into the verdict pubsub gets, and records and logs it.
+// receivedAt is the time the message was received at.
+func (mv *messageValidator) handleValidationError(ctx context.Context, peerID peer.ID, topic string, decodedMessage *queue.SSVMessage, err error, receivedAt time.Time) pubsub.ValidationResult {
 	loggerFields := mv.buildLoggerFields(decodedMessage)
 
 	logger := mv.logger.
@@ -237,6 +258,9 @@ func (mv *messageValidator) handleValidationError(ctx context.Context, peerID pe
 	}
 
 	kind, reason := classifyDiscard(err)
+	if kind == discardRejected && mv.isMsgIDSwitchDuplicate(err, receivedAt) {
+		kind = discardIgnored
+	}
 
 	result := pubsub.ValidationIgnore
 	if kind == discardRejected {

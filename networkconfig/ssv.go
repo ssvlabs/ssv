@@ -77,9 +77,9 @@ type SSVForks struct {
 	Boole phase0.Epoch
 	// Glamsterdam is the SSV protocol changes that activate at the same epoch as Ethereum's
 	// Glamsterdam (Gloas) fork: the share proof of possession (placed by the event's block
-	// timestamp). It is a separate config value from the beacon Gloas fork epoch, which the node
-	// reads from the beacon node; nil means unscheduled. A pointer so that the zero value of
-	// SSVForks stays unscheduled.
+	// timestamp) and the gossip message id v2 (placed by the wall-clock epoch). It is a separate
+	// config value from the beacon Gloas fork epoch, which the node reads from the beacon node; nil
+	// means unscheduled. A pointer so that the zero value of SSVForks stays unscheduled.
 	Glamsterdam *GlamsterdamFork
 }
 
@@ -90,6 +90,8 @@ type SSVForks struct {
 //     resyncs later, reaches the same verdict. In a block before the start of Epoch only the legacy
 //     layout is valid (the PoP layout is malformed); at or after it only the PoP layout is valid, and
 //     the proofs must verify (Network.SharePoPAtBlockTime).
+//   - gossip message id v2: gossip has no block to key on, so the node's wall-clock epoch decides
+//     (Network.GossipMsgIDV2).
 type GlamsterdamFork struct {
 	Epoch phase0.Epoch
 }

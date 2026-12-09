@@ -781,7 +781,7 @@ func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network
 	logger.Info("glamsterdam fork scheduled",
 		fields.Epoch(fork.Epoch),
 		zap.Uint64("chain_id", networkConfig.ChainID),
-		zap.Strings("rules", []string{"share_pop"}))
+		zap.Strings("rules", []string{"share_pop", "gossip_msg_id_v2"}))
 	// The SSV fork is meant to activate with the beacon chain's Gloas fork. Both mismatches are
 	// config mistakes worth a loud line, but neither is fatal: the SSV rules don't depend on Gloas.
 	switch gloasEpoch, _ := networkConfig.GloasForkEpoch(); {
