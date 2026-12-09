@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec"
+	eth2gloas "github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
@@ -408,6 +409,36 @@ func TestProposerChecker_GloasListLimit(t *testing.T) {
 	require.ErrorAs(t, checker.CheckValue(gloasProposerConsensusData(t, value)), &specErr)
 	require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code)
 	require.ErrorContains(t, specErr, "voluntary exits")
+}
+
+// So is a block whose attester slashing has an attestation with more attesting indices than Gloas
+// is_valid_indexed_attestation accepts. Up to that many, in both attestations, the block passes.
+func TestProposerChecker_GloasAttestingIndicesLimit(t *testing.T) {
+	const limit = 131072 // MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT
+	checker := newGloasProposerChecker(fakeSlashingSigner{})
+	attestation := func(attestingIndices int) *eth2gloas.IndexedAttestation {
+		return &eth2gloas.IndexedAttestation{
+			AttestingIndices: make([]uint64, attestingIndices),
+			Data:             &phase0.AttestationData{Source: &phase0.Checkpoint{}, Target: &phase0.Checkpoint{}},
+		}
+	}
+	value := func(attestingIndices1, attestingIndices2 int) []byte {
+		block := gloasProposerBlock(gloasProposerSlot)
+		block.Body.AttesterSlashings = []*eth2gloas.AttesterSlashing{{
+			Attestation1: attestation(attestingIndices1),
+			Attestation2: attestation(attestingIndices2),
+		}}
+		return gloasProposerConsensusData(t, encodeGloasProposal(t, &gloas.GloasProposalData{Block: block, PayloadRoot: phase0.Root{0x50}}))
+	}
+
+	require.NoError(t, checker.CheckValue(value(limit, limit)))
+
+	for _, over := range [][]byte{value(limit+1, 0), value(0, limit+1)} {
+		var specErr *spectypes.Error
+		require.ErrorAs(t, checker.CheckValue(over), &specErr)
+		require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code)
+		require.ErrorContains(t, specErr, "131073 attesting indices")
+	}
 }
 
 // payload_root MUST be zero iff the bid is not self-build (SIP #94 §4): a self-build value without one
