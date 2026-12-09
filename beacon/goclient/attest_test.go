@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 
+	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/observability"
 	"github.com/ssvlabs/ssv/utils/hashmap"
@@ -98,13 +99,14 @@ var (
 	}
 )
 
-func TestRequestGloasAttestationData(t *testing.T) {
-	// Gloas payload-status index FULL (1). go-eth2-client's validated path rejects data.Index != 0
-	// post-Electra with ErrInconsistentResult; the hand-rolled Gloas fetch must accept it and keep the
-	// index (the signed §2 value) so attestations don't fail whenever the payload is present.
+// On Gloas, data.Index is the beacon node's payload-status vote (SIP #94 §2): go-eth2-client accepts a FULL
+// (1), which its Electra-era check would refuse, and the node keeps it, with weighted attestation data or
+// without.
+func TestFetchAttestationData_GloasPayloadStatus(t *testing.T) {
+	const gloasEpoch = 10_000_000 // far ahead of the mock chain, yet scheduled
 	data := &phase0.AttestationData{
-		Slot:            9,
-		Index:           1,
+		Slot:            gloasEpoch * 32, // Gloas's first slot, at the mock spec's 32 slots per epoch
+		Index:           1,               // FULL
 		BeaconBlockRoot: phase0.Root{0xaa},
 		Source:          &phase0.Checkpoint{Epoch: 1, Root: phase0.Root{0x01}},
 		Target:          &phase0.Checkpoint{Epoch: 2, Root: phase0.Root{0x02}},
@@ -112,20 +114,26 @@ func TestRequestGloasAttestationData(t *testing.T) {
 	dataJSON, err := json.Marshal(data)
 	require.NoError(t, err)
 
-	var gotMethod, gotPath, gotQuery string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
-		_, _ = fmt.Fprintf(w, `{"data":%s}`, dataJSON)
-	}))
-	defer srv.Close()
+	for _, weighted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("weighted=%t", weighted), func(t *testing.T) {
+			srv := mocks.NewServerWithHandler(func(r *http.Request, resp mocks.Response) (mocks.Response, error) {
+				switch r.URL.Path {
+				case specPath:
+					return scheduleGloas(resp, gloasEpoch)
+				case "/eth/v1/validator/attestation_data":
+					return mocks.NewResponse(json.RawMessage(`{"data":` + string(dataJSON) + `}`)), nil
+				}
+				return resp, nil
+			})
+			defer srv.Close()
+			client, err := createClient(t.Context(), srv.URL, weighted)
+			require.NoError(t, err)
 
-	got, err := requestGloasAttestationData(context.Background(), srv.Client(), unmaskedAddr{srv.URL}, 9)
-	require.NoError(t, err)
-	require.Equal(t, http.MethodGet, gotMethod)
-	require.Equal(t, "/eth/v1/validator/attestation_data", gotPath)
-	require.Equal(t, "slot=9&committee_index=0", gotQuery)
-	require.Equal(t, data, got)
-	require.EqualValues(t, 1, got.Index) // payload-status index survived (not zeroed or rejected)
+			got, err := client.fetchAttestationData(t.Context(), data.Slot)
+			require.NoError(t, err)
+			require.Equal(t, data, got)
+		})
+	}
 }
 
 func TestGoClient_GetAttestationData_Simple(t *testing.T) {

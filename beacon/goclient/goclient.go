@@ -76,6 +76,12 @@ type Client interface {
 	eth2client.NodeVersionProvider
 	eth2client.NodeClientProvider
 	eth2client.BlindedProposalSubmitter
+	eth2client.EPBSProposalProvider
+	eth2client.ProposerPreferencesSubmitter
+	eth2client.BuilderPreferencesSubmitter
+	eth2client.PayloadAttestationDataProvider
+	eth2client.PayloadAttestationMessagesSubmitter
+	eth2client.ExecutionPayloadEnvelopeSubmitter
 }
 
 type MultiClient interface {
@@ -91,6 +97,8 @@ type MultiClient interface {
 	eth2client.SyncCommitteeSubscriptionsSubmitter
 	eth2client.AttesterDutiesProvider
 	eth2client.ProposerDutiesProvider
+	eth2client.ProposerDutiesV2Provider
+	eth2client.PTCDutiesProvider
 	eth2client.SyncCommitteeDutiesProvider
 	eth2client.NodeSyncingProvider
 	eth2client.ProposalProvider
@@ -136,10 +144,6 @@ type GoClient struct {
 
 	clients     []Client
 	multiClient MultiClient
-
-	// clientAddresses holds each client's address for the hand-rolled Gloas requests, which can't be sent to
-	// the log-masked Client.Address(). Drop it once those requests become typed go-eth2-client calls.
-	clientAddresses map[Client]unmaskedAddr
 
 	syncDistanceTolerance phase0.Slot
 
@@ -249,7 +253,6 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		proposalSoftTimeout:                opt.ProposalSoftTimeout,
 		supportedTopics:                    []eventTopic{eventTopicHead, eventTopicBlock},
 		activatedClients:                   hashmap.New[string, struct{}](),
-		clientAddresses:                    make(map[Client]unmaskedAddr),
 	}
 
 	// First error stops the loop on purpose. addSingleClient sets WithAllowDelayedStart(true), so a valid
@@ -384,10 +387,36 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 	return nil
 }
 
-// normalizeBeaconAddr ensures the configured beacon address carries an http(s) scheme, mirroring
-// go-eth2-client's parseAddress. eth2clienthttp normalizes internally, but the hand-rolled Gloas/PTC
-// requests concatenate this stored address into request URLs, so a scheme-less config (e.g. "host:port")
-// would otherwise fail http.NewRequest. Basic-auth credentials and any path prefix are preserved.
+// firstClientResult runs fn against each beacon client in turn, each under its own common-timeout
+// budget, and returns the first success. When every client fails it returns their joined errors; with no
+// clients it fails outright. Each attempt is recorded as one request under httpMethod.
+func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	var zero T
+	if len(gc.clients) == 0 {
+		// Without this, the loop below would return the zero result with a nil error, read as a success.
+		return zero, errMultiClient(errors.New("no clients available"), routeName)
+	}
+	var errs error
+	for _, client := range gc.clients {
+		// Per-client timeout so a hung primary doesn't starve the fallbacks.
+		clientCtx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
+		start := time.Now()
+		res, err := fn(clientCtx, client)
+		recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+		cancel()
+		if err != nil {
+			errs = errors.Join(errs, errSingleClient(err, client.Address(), routeName))
+			continue
+		}
+		return res, nil
+	}
+	return zero, errs
+}
+
+// normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
+// any basic-auth credentials and path prefix, so RedactBeaconAddr can parse it as a URL. go-eth2-client's
+// parseAddress does the same but adds no scheme to an address starting with "http", such as a host named
+// "http-bn", so addSingleClient normalizes before handing the address over.
 func normalizeBeaconAddr(addr string) string {
 	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 		addr = "http://" + addr
@@ -419,8 +448,8 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 		eth2clienthttp.WithHooks(gc.singleClientHooks()),
 	)
 	if err != nil {
-		// A malformed address fails here, and the error quotes it raw (see withoutRequestURL).
-		err = withoutRequestURL(err)
+		// A malformed address fails here, and the error quotes it raw.
+		err = maskRequestURL(err)
 		gc.log.Error("Consensus http client initialization failed",
 			fields.Address(RedactBeaconAddr(addr)),
 			zap.Error(err),
@@ -431,7 +460,6 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 
 	svc := httpClient.(*eth2clienthttp.Service)
 	gc.clients = append(gc.clients, svc)
-	gc.clientAddresses[svc] = unmaskedAddr{addr}
 
 	return nil
 }

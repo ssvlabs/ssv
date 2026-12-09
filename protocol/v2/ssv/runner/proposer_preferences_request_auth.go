@@ -211,10 +211,10 @@ func (r *proposerPreferencesSlotRunner) submitBuilderPreferences(ctx context.Con
 	entries := make([]*gloas.BuilderPreferencesEntry, 0, len(builders))
 	for _, builder := range builders {
 		entries = append(entries, &gloas.BuilderPreferencesEntry{
-			ProposerPubKey:      pubkey,
-			URL:                 builder.URL,
+			ProposerPubkey:      pubkey,
+			URL:                 []byte(builder.URL),
 			Auth:                signed,
-			MaxExecutionPayment: builder.MaxExecutionPayment,
+			MaxExecutionPayment: phase0.Gwei(builder.MaxExecutionPayment),
 		})
 	}
 	if err := r.beacon.SubmitBuilderPreferences(ctx, entries); err != nil {
