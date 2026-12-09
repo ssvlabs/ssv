@@ -334,6 +334,19 @@ func (mc *MultiClient) HeaderByNumber(ctx context.Context, blockNumber *big.Int)
 	return res.(*ethtypes.Header), nil
 }
 
+// BlockTimestamp returns the timestamp of the block with the given number and hash.
+func (mc *MultiClient) BlockTimestamp(ctx context.Context, number uint64, hash ethcommon.Hash) (uint64, error) {
+	f := func(client SingleClientProvider) (any, error) {
+		return client.BlockTimestamp(ctx, number, hash)
+	}
+	res, err := mc.call(contextWithMethod(ctx, "BlockTimestamp"), f)
+	if err != nil {
+		return 0, err
+	}
+
+	return res.(uint64), nil
+}
+
 func (mc *MultiClient) SubscribeFilterLogs(ctx context.Context, q ethereum.FilterQuery, ch chan<- ethtypes.Log) (ethereum.Subscription, error) {
 	f := func(client SingleClientProvider) (any, error) {
 		return client.SubscribeFilterLogs(ctx, q, ch)

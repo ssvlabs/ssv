@@ -38,6 +38,10 @@ type Storage interface {
 	SaveLastProcessedBlock(rw basedb.ReadWriter, offset *big.Int) error
 	GetLastProcessedBlock(r basedb.Reader) (*big.Int, bool, error)
 
+	GetRegistryForkSchedule(r basedb.Reader) (*RegistryForkSchedule, bool, error)
+	SaveRegistryForkSchedule(rw basedb.ReadWriter, schedule *RegistryForkSchedule) error
+	RegistryDropPending() (bool, error)
+
 	GetConfig(rw basedb.ReadWriter) (*ConfigLock, bool, error)
 	SaveConfig(rw basedb.ReadWriter, config *ConfigLock) error
 	DeleteConfig(rw basedb.ReadWriter) error
@@ -192,10 +196,22 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 	return s.recipientStore.BumpNonce(rw, owner)
 }
 
+// DropRegistryData drops what the node builds from the contract's events: shares, operators, recipients
+// with their nonces, the last processed block and the fork schedule record. The drops are separate
+// writes, so a mark is set before the first and removed after the last: a node that stopped in between
+// finds it at the next start (RegistryDropPending) and has to drop again before it syncs.
 func (s *storage) DropRegistryData() error {
-	err := s.dropLastProcessedBlock()
+	err := s.db.Set(OperatorStoragePrefix, registryDropPendingKey, []byte{1})
+	if err != nil {
+		return fmt.Errorf("mark registry drop pending: %w", err)
+	}
+	err = s.dropLastProcessedBlock()
 	if err != nil {
 		return fmt.Errorf("drop last processed block: %w", err)
+	}
+	err = s.dropRegistryForkSchedule()
+	if err != nil {
+		return fmt.Errorf("drop registry fork schedule: %w", err)
 	}
 	err = s.DropShares()
 	if err != nil {
@@ -209,7 +225,20 @@ func (s *storage) DropRegistryData() error {
 	if err != nil {
 		return fmt.Errorf("drop recipients: %w", err)
 	}
+	err = s.db.Delete(OperatorStoragePrefix, registryDropPendingKey)
+	if err != nil {
+		return fmt.Errorf("clear registry drop pending: %w", err)
+	}
 	return nil
+}
+
+// RegistryDropPending reports whether a DropRegistryData started and didn't finish.
+func (s *storage) RegistryDropPending() (bool, error) {
+	_, found, err := s.db.Get(OperatorStoragePrefix, registryDropPendingKey)
+	if err != nil {
+		return false, fmt.Errorf("db: %w", err)
+	}
+	return found, nil
 }
 
 // TODO: review what's not needed anymore and delete

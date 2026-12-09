@@ -66,7 +66,7 @@ func TestHandleValidatorAddedUndecryptableShareIsMalformed(t *testing.T) {
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
 
-	_, err = eh.handleValidatorAdded(ctx, txn, event)
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
 	require.Error(t, err)
 
 	var malformed *MalformedEventError
@@ -115,7 +115,7 @@ func TestHandleValidatorAddedOwnShareMismatchIsMalformed(t *testing.T) {
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
 
-	_, err = eh.handleValidatorAdded(ctx, txn, event)
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
 	require.Error(t, err)
 
 	var malformed *MalformedEventError
@@ -165,7 +165,7 @@ func TestHandleValidatorAddedInconsistentSharesIsMalformed(t *testing.T) {
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
 
-	_, err = eh.handleValidatorAdded(ctx, txn, event)
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
 	require.Error(t, err)
 
 	var malformed *MalformedEventError
@@ -227,7 +227,7 @@ func TestHandleValidatorAddedZeroShareIsMalformed(t *testing.T) {
 			txn := eh.nodeStorage.Begin()
 			defer txn.Discard()
 
-			_, err = eh.handleValidatorAdded(ctx, txn, event)
+			_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
 			require.Error(t, err)
 
 			var malformed *MalformedEventError
@@ -318,7 +318,7 @@ func TestHandleValidatorAddedReusedShareKeyIsMalformed(t *testing.T) {
 			defer txn.Discard()
 
 			stampedFrom := eh.networkConfig.EstimatedCurrentSlot()
-			_, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
+			_, err := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
 			require.NoError(t, err)
 			stampedTo := eh.networkConfig.EstimatedCurrentSlot()
 			if !tc.sameTxn {
@@ -338,7 +338,7 @@ func TestHandleValidatorAddedReusedShareKeyIsMalformed(t *testing.T) {
 			// Two epochs later, a bump of the first validator's share key would raise its slashing protection.
 			advanceEpochs(eh, 2)
 
-			_, err = eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, second, ops, secondOwner, 0))
+			_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, second, ops, secondOwner, 0))
 			var malformed *MalformedEventError
 			require.ErrorAs(t, err, &malformed, "a reused share key must be a malformed (skippable) event")
 			require.ErrorIs(t, err, ErrSharePubKeyInUse)
@@ -396,9 +396,9 @@ func TestHandleValidatorAddedShareKeyOfAnotherOperatorIsAccepted(t *testing.T) {
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
 
-	_, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
+	_, err := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
 	require.NoError(t, err)
-	_, err = eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, second, ops, ethcommon.Address{1}, 0))
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, second, ops, ethcommon.Address{1}, 0))
 	require.NoError(t, err)
 }
 
@@ -439,8 +439,8 @@ func TestHandleValidatorAddedShareKeyOfUndecryptableRegistration(t *testing.T) {
 			txn := eh.nodeStorage.Begin()
 			defer txn.Discard()
 
-			_, firstErr := eh.handleValidatorAdded(ctx, txn, firstEvent)
-			_, secondErr := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, second, ops, ethcommon.Address{1}, 0))
+			_, firstErr := handleValidatorAddedInBlock(ctx, eh, txn, firstEvent)
+			_, secondErr := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, second, ops, ethcommon.Address{1}, 0))
 			// The block is committed with the malformed event skipped.
 			require.NoError(t, txn.Commit())
 
@@ -516,7 +516,7 @@ func TestHandleValidatorRemovedRemovesShareKeyInUse(t *testing.T) {
 
 			txn := eh.nodeStorage.Begin()
 			defer txn.Discard()
-			_, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
+			_, err := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
 			require.NoError(t, err)
 			// handleValidatorAdded rejects the second registration, so store its share as earlier versions did.
 			storeShare(t, eh, txn, second, ops, registrations[1].owner)
@@ -603,7 +603,7 @@ func TestHandleValidatorRemovedKeepsSlashingProtection(t *testing.T) {
 
 			txn := eh.nodeStorage.Begin()
 			defer txn.Discard()
-			_, err = eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, validatorData, ops, testAddr, 0))
+			_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, validatorData, ops, testAddr, 0))
 			require.NoError(t, err)
 			require.NoError(t, txn.Commit())
 
@@ -626,7 +626,7 @@ func TestHandleValidatorRemovedKeepsSlashingProtection(t *testing.T) {
 			requireShareKeyImported(t, km, sharePubKey, false)
 			requireSlashingProtection(t, km, sharePubKey, seeded)
 
-			_, err = eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, validatorData, ops, testAddr, 1))
+			_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, validatorData, ops, testAddr, 1))
 			require.NoError(t, err)
 			require.NoError(t, txn.Commit())
 
@@ -694,10 +694,10 @@ func TestHandleClusterReactivatedShareKeyInUse(t *testing.T) {
 
 			txn := eh.nodeStorage.Begin()
 			defer txn.Discard()
-			_, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
+			_, err := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, first, ops, testAddr, 0))
 			require.NoError(t, err)
 			if fourth != nil {
-				_, err = eh.handleValidatorAdded(ctx, txn, validatorAddedEvent(t, fourth, ops, testAddr, 1))
+				_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, fourth, ops, testAddr, 1))
 				require.NoError(t, err)
 			}
 			// handleValidatorAdded rejects reused share keys, so store the reactivated cluster's shares as earlier
@@ -784,6 +784,11 @@ func setupValidatorAddedTest(t *testing.T, ctx context.Context) (*EventHandler, 
 		Beacon: &beaconConfig,
 		SSV:    networkconfig.TestNetwork.SSV,
 	}
+	return setupValidatorAddedTestWithNetwork(t, ctx, netCfg)
+}
+
+func setupValidatorAddedTestWithNetwork(t *testing.T, ctx context.Context, netCfg *networkconfig.Network) (*EventHandler, []*testOperator, []uint64) {
+	t.Helper()
 
 	ops, err := createOperators(4, 0)
 	require.NoError(t, err)
@@ -1031,4 +1036,18 @@ func requireShareKeyImported(t *testing.T, km *ekm.LocalKeyManager, sharePubKey 
 	accounts, err := km.ListAccounts()
 	require.NoError(t, err)
 	require.Equal(t, imported, shareExist(accounts, sharePubKey[:]), "share key")
+}
+
+// splitBytes splits buf into chunks of lim bytes; the last chunk may be shorter.
+func splitBytes(buf []byte, lim int) [][]byte {
+	var chunk []byte
+	chunks := make([][]byte, 0, len(buf)/lim+1)
+	for len(buf) >= lim {
+		chunk, buf = buf[:lim], buf[lim:]
+		chunks = append(chunks, chunk)
+	}
+	if len(buf) > 0 {
+		chunks = append(chunks, buf[:])
+	}
+	return chunks
 }

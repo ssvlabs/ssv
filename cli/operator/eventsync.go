@@ -36,6 +36,12 @@ func syncContractEvents(
 	keyManager ekm.KeyManager,
 	doppelgangerHandler eventhandler.DoppelgangerProvider,
 ) (*eventsyncer.EventSyncer, func(context.Context) error, error) {
+	// Before any event is processed: a registry synced under another fork schedule must not resume.
+	// newNode has dropped such a registry already, so this only fails if that was skipped.
+	if err := ensureRegistryForkSchedule(ctx, logger, networkConfig, nodeStorage, executionClient, false); err != nil {
+		return nil, nil, err
+	}
+
 	eventFilterer, err := executionClient.Filterer()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to set up event filterer: %w", err)
@@ -56,6 +62,7 @@ func syncContractEvents(
 		doppelgangerHandler,
 		eventhandler.WithFullNode(),
 		eventhandler.WithLogger(logger),
+		eventhandler.WithBlockTimeSource(executionClient),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to setup event data handler: %w", err)
