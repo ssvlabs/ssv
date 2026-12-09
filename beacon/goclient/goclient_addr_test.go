@@ -110,8 +110,8 @@ func TestRequestErrorOmitsAddressPath(t *testing.T) {
 
 	core, logs := observer.New(zap.DebugLevel)
 	// Each call gets a client of its own. After a transport error go-eth2-client re-checks the connection in the
-	// background, under the failed call's context; when that is canceled first, the client is left inactive,
-	// and its next call fails before it reaches the beacon node.
+	// background, under the failed call's context; once that is canceled the check fails, and a later call can
+	// find the client inactive and fail before it reaches the beacon node.
 	newClient := func() *GoClient {
 		client, err := New(t.Context(), zap.New(core), Options{BeaconNodeAddr: front.URL + "/" + apiKey, CommonTimeout: time.Second, LongTimeout: time.Second})
 		require.NoError(t, err)
