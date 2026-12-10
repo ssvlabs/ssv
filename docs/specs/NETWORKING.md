@@ -423,9 +423,18 @@ and therefore creates multiple IDs for the same logical message, causing it to b
 
 See [pubsub spec > message identification](https://github.com/libp2p/specs/blob/master/pubsub/README.md#message-identification) for more details.
 
-The `msg-id` function that is used in `SSV.Network` creates the ID based on the message content:
+The `msg-id` function that is used in `SSV.Network` creates the ID based on the message content
+(the encoded `SignedSSVMessage`, the pubsub message's `data`). It changes at the SSV Glamsterdam fork
+(`Forks.Glamsterdam` in the network config), by the node's wall-clock epoch:
 
-`msg-id = hash(signed-consensus-msg)`
+- before the fork (v1): `msg-id = uint64_le(xxhash64(data)) || 0x00000000` (12 bytes)
+- from the fork on (v2): `msg-id = SHA-256("SSV_GOSSIP_MSG_ID_V2" || uint64_le(len(topic)) || topic || data)[:20]`,
+  where `topic` is the full pubsub topic name, modeled on the Ethereum consensus layer's message id.
+
+On both sides of the fork, a message with empty `data` gets the id `invalid:empty`. Before the fork, one
+whose `from` is not a parseable peer ID gets `invalid:peer_id_error`; from the fork on `from` is ignored,
+and such a message gets the id of its content like any other. Test vectors are in
+`network/topics/msg_id_test.go`.
 
 **TBD** As hashing is CPU intensive, an optimized version of this function would be to hash specific values from the message,
 which will reduce the overhead created by hashing the entire message:
@@ -715,7 +724,10 @@ msgID function to use by libp2p's `pubsub.Router` for calculating `msg_id`:
 `v0` - no msgID function (using default function)
 
 `v1` - a content based msgID function is used, see [msg-id](#message-id): \
-`hash(signed-consensus-msg)`
+`xxhash64(signed-ssv-msg)`
+
+`v2` - from the SSV Glamsterdam fork, a SHA-256 msgID over the topic and the message, see [msg-id](#message-id): \
+`SHA-256(tag || len(topic) || topic || signed-ssv-msg)[:20]`
 
 **user agent**
 

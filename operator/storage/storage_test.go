@@ -191,6 +191,8 @@ func TestDropRegistryData(t *testing.T) {
 		}
 		require.Equal(t, recipients, recipientCount)
 	}
+	require.NoError(t, storage.SaveLastProcessedBlock(nil, big.NewInt(100)))
+	require.NoError(t, storage.SaveRegistryForkSchedule(nil, &RegistryForkSchedule{LastProcessedBlock: 100}))
 	requireSaved(t, len(operatorIDs), len(sharePubKeys), len(recipientOwners))
 
 	// Re-open storage and check again that everything is still saved.
@@ -205,6 +207,12 @@ func TestDropRegistryData(t *testing.T) {
 
 	// Check that everything was dropped.
 	requireSaved(t, 0, 0, 0)
+	_, found, err := storage.GetLastProcessedBlock(nil)
+	require.NoError(t, err)
+	require.False(t, found)
+	_, found, err = storage.GetRegistryForkSchedule(nil)
+	require.NoError(t, err)
+	require.False(t, found, "a resync starts with a fresh fork schedule record")
 
 	// Re-open storage and check again that everything is still dropped.
 	storage, err = NewNodeStorage(network.Beacon, logger, db)
@@ -411,4 +419,42 @@ func Test_NonceBumping(t *testing.T) {
 	nonce, err = operatorStorage.GetNextNonce(nil, owner)
 	require.NoError(t, err)
 	require.Equal(t, registrystorage.Nonce(0), nonce)
+}
+
+func TestRegistryForkSchedule(t *testing.T) {
+	logger := log.TestLogger(t)
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+	storage, err := NewNodeStorage(network.Beacon, logger, db)
+	require.NoError(t, err)
+
+	_, found, err := storage.GetRegistryForkSchedule(nil)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	unscheduled := NewRegistryForkSchedule(networkconfig.TestNetwork, 7)
+	require.Nil(t, unscheduled.GlamsterdamEpoch)
+	require.NoError(t, storage.SaveRegistryForkSchedule(nil, unscheduled))
+	got, found, err := storage.GetRegistryForkSchedule(nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, unscheduled, got)
+
+	ssv := *networkconfig.TestNetwork.SSV
+	ssv.Forks.Glamsterdam = &networkconfig.GlamsterdamFork{Epoch: 0}
+	scheduled := NewRegistryForkSchedule(&networkconfig.Network{Beacon: network.Beacon, SSV: &ssv}, 9)
+	require.NotNil(t, scheduled.GlamsterdamEpoch)
+	require.NoError(t, storage.SaveRegistryForkSchedule(nil, scheduled))
+	got, found, err = storage.GetRegistryForkSchedule(nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, scheduled, got)
+
+	// Epoch 0 is scheduled, not the same as unscheduled.
+	require.False(t, scheduled.SameSchedule(unscheduled))
+	require.True(t, scheduled.SameSchedule(&RegistryForkSchedule{GlamsterdamEpoch: scheduled.GlamsterdamEpoch}))
+	require.True(t, unscheduled.SameSchedule(&RegistryForkSchedule{LastProcessedBlock: 1}))
 }

@@ -164,7 +164,7 @@ func TestPubSubDedupsByContent(t *testing.T) {
 		require.NoError(t, pt.Publish(ctx, shared))
 	}
 
-	contentID := hex.EncodeToString([]byte(topics.MsgID(shared)))
+	contentID := hex.EncodeToString([]byte(topics.PublishMsgID(networkconfig.TestNetwork, topic, shared)))
 	require.Eventually(t, func() bool {
 		for _, e := range logs.FilterField(zap.String("type", ps_pb.TraceEvent_DUPLICATE_MESSAGE.String())).All() {
 			if e.ContextMap()["msgID"] == contentID {

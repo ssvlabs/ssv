@@ -2,11 +2,13 @@ package executionclient
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
@@ -86,4 +88,33 @@ func (c *ethClient) ChainID(ctx context.Context) (*big.Int, error) {
 
 func (c *ethClient) Close() {
 	c.client.Close()
+}
+
+// BlockTimestamp returns the timestamp of the block with the given hash, read from the raw
+// eth_getBlockByHash response. Only the number, hash and timestamp fields are decoded, so it does not
+// depend on the header layout of the fork (a header type that lags the EL would hash differently).
+// It errors unless the EL returns that very block at the expected number, with a timestamp.
+func (c *ethClient) BlockTimestamp(ctx context.Context, number uint64, hash ethcommon.Hash) (uint64, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.reqTimeout)
+	defer cancel()
+
+	var block *struct {
+		Number    hexutil.Uint64  `json:"number"`
+		Hash      ethcommon.Hash  `json:"hash"`
+		Timestamp *hexutil.Uint64 `json:"timestamp"`
+	}
+	if err := c.client.Client().CallContext(reqCtx, &block, "eth_getBlockByHash", hash, false); err != nil {
+		return 0, err
+	}
+	if block == nil {
+		return 0, fmt.Errorf("block %d (%s) not found", number, hash)
+	}
+	if block.Hash != hash || uint64(block.Number) != number {
+		return 0, fmt.Errorf("EL returned block %d (%s) for block %d (%s)", block.Number, block.Hash, number, hash)
+	}
+	// A response without a timestamp must not read as timestamp 0, which is before every fork.
+	if block.Timestamp == nil {
+		return 0, fmt.Errorf("EL returned block %d (%s) without a timestamp", number, hash)
+	}
+	return uint64(*block.Timestamp), nil
 }

@@ -59,7 +59,11 @@ type SSV struct {
 	// TotalEthereumValidators value needs to be maintained — consider getting it from external API
 	// with default or per-network value(s) as fallback
 	TotalEthereumValidators int
-	Forks                   SSVForks
+	// ChainID is the execution-layer chain ID of the network. The share proof of possession signs it,
+	// so it must be the same on every node; the node checks it against eth_chainId at startup.
+	// Zero means unset, which is only allowed while the Glamsterdam fork is unscheduled.
+	ChainID uint64
+	Forks   SSVForks
 	// GasLimitSchedule is the network's gas-limit schedule (EIP-8261 GAS_LIMIT_SCHEDULE), sorted by epoch: the
 	// default target gas limit of proposer preferences (ScheduledGasLimit). It is the only source of that default,
 	// never read from the beacon node, so every operator on the network signs the same value whichever beacon
@@ -71,6 +75,25 @@ type SSV struct {
 // SSVForks holds the resolved fork schedule; serialization goes through marshaledForks.
 type SSVForks struct {
 	Boole phase0.Epoch
+	// Glamsterdam is the SSV protocol changes that activate at the same epoch as Ethereum's
+	// Glamsterdam (Gloas) fork: the share proof of possession (placed by the event's block
+	// timestamp) and the gossip message id v2 (placed by the wall-clock epoch). It is a separate
+	// config value from the beacon Gloas fork epoch, which the node reads from the beacon node; nil
+	// means unscheduled. A pointer so that the zero value of SSVForks stays unscheduled.
+	Glamsterdam *GlamsterdamFork
+}
+
+// GlamsterdamFork is the single SSV-side activation epoch shared by the rules below. Each rule places
+// its input on one side of Epoch in its own way:
+//   - share proof of possession: a ValidatorAdded event is placed by the timestamp of the block its
+//     log is in, never by the wall clock or the node version, so that every node, including one that
+//     resyncs later, reaches the same verdict. In a block before the start of Epoch only the legacy
+//     layout is valid (the PoP layout is malformed); at or after it only the PoP layout is valid, and
+//     the proofs must verify (Network.SharePoPAtBlockTime).
+//   - gossip message id v2: gossip has no block to key on, so the node's wall-clock epoch decides
+//     (Network.GossipMsgIDV2).
+type GlamsterdamFork struct {
+	Epoch phase0.Epoch
 }
 
 func (s *SSV) String() string {
@@ -91,6 +114,7 @@ type marshaledConfig struct {
 	Bootnodes               []string          `json:"bootnodes,omitempty" yaml:"Bootnodes,omitempty"`
 	DiscoveryProtocolID     hexutil.Bytes     `json:"discovery_protocol_id,omitempty" yaml:"DiscoveryProtocolID,omitempty"`
 	TotalEthereumValidators int               `json:"total_ethereum_validators,omitempty" yaml:"TotalEthereumValidators,omitempty"`
+	ChainID                 uint64            `json:"chain_id,omitempty" yaml:"ChainID,omitempty"`
 	// Forks is a pointer so unmarshaling can distinguish "forks block absent" (nil) from
 	// "forks block present" (non-nil); marshaledForks then distinguishes per-fork fields.
 	Forks            *marshaledForks         `json:"forks,omitempty" yaml:"Forks,omitempty"`
@@ -101,7 +125,8 @@ type marshaledConfig struct {
 // can distinguish "field omitted" (nil, defaults to never-activates) from an explicit epoch —
 // otherwise an empty forks block (Forks: {}) would zero-value Boole to epoch 0 (fork-at-genesis).
 type marshaledForks struct {
-	Boole *phase0.Epoch `json:"boole,omitempty" yaml:"Boole,omitempty"`
+	Boole       *phase0.Epoch `json:"boole,omitempty" yaml:"Boole,omitempty"`
+	Glamsterdam *phase0.Epoch `json:"glamsterdam,omitempty" yaml:"Glamsterdam,omitempty"`
 }
 
 // Helper method to avoid duplication between MarshalJSON and MarshalYAML
@@ -113,6 +138,10 @@ func (s *SSV) marshal() *marshaledConfig {
 		boole := s.Forks.Boole
 		forks.Boole = &boole
 	}
+	if s.Forks.Glamsterdam != nil {
+		epoch := s.Forks.Glamsterdam.Epoch
+		forks.Glamsterdam = &epoch
+	}
 	return &marshaledConfig{
 		Name:                    s.Name,
 		DomainType:              s.DomainType[:],
@@ -122,6 +151,7 @@ func (s *SSV) marshal() *marshaledConfig {
 		Bootnodes:               s.Bootnodes,
 		DiscoveryProtocolID:     s.DiscoveryProtocolID[:],
 		TotalEthereumValidators: s.TotalEthereumValidators,
+		ChainID:                 s.ChainID,
 		Forks:                   forks,
 		GasLimitSchedule:        s.GasLimitSchedule,
 	}
@@ -159,8 +189,13 @@ func (s *SSV) unmarshalFromConfig(aux marshaledConfig) error {
 	// This protects custom-network operators from silently jumping to post-fork behavior
 	// when they haven't opted in.
 	forks := SSVForks{Boole: math.MaxUint64}
-	if aux.Forks != nil && aux.Forks.Boole != nil {
-		forks.Boole = *aux.Forks.Boole
+	if aux.Forks != nil {
+		if aux.Forks.Boole != nil {
+			forks.Boole = *aux.Forks.Boole
+		}
+		if aux.Forks.Glamsterdam != nil {
+			forks.Glamsterdam = &GlamsterdamFork{Epoch: *aux.Forks.Glamsterdam}
+		}
 	}
 
 	gasLimitSchedule, err := NewGasLimitSchedule(aux.GasLimitSchedule)
@@ -177,6 +212,7 @@ func (s *SSV) unmarshalFromConfig(aux marshaledConfig) error {
 		Bootnodes:               aux.Bootnodes,
 		DiscoveryProtocolID:     [6]byte(aux.DiscoveryProtocolID),
 		TotalEthereumValidators: aux.TotalEthereumValidators,
+		ChainID:                 aux.ChainID,
 		Forks:                   forks,
 		GasLimitSchedule:        gasLimitSchedule,
 	}

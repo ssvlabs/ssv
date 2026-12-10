@@ -18,6 +18,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner"
 
 	"github.com/ssvlabs/ssv/eth/contract"
+	"github.com/ssvlabs/ssv/eth/sharepop"
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/operator/duties"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
@@ -25,8 +26,8 @@ import (
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
-// b64 encrypted key length is 256
-const encryptedKeyLength = 256
+// encryptedKeyLength is the width of one share ciphertext (RSA-2048) in sharesData.
+const encryptedKeyLength = sharepop.EncryptedKeyLength
 
 // contractParticipationDelay is the number of epochs after contract registration or reactivation
 // in which the validator can start participating.
@@ -41,6 +42,8 @@ var (
 	ErrShareBelongsToDifferentOwner = fmt.Errorf("share already exists and belongs to different owner")
 	ErrValidatorShareNotFound       = fmt.Errorf("validator share not found")
 	ErrSharePubKeyInUse             = fmt.Errorf("share public key is already used by another validator")
+	ErrSharePoPRequired             = fmt.Errorf("share proof of possession is required")
+	ErrSharePoPVerification         = fmt.Errorf("share proof of possession verification failed")
 )
 
 // TODO: make sure all handlers are tested properly:
@@ -137,6 +140,7 @@ func (eh *EventHandler) handleValidatorAdded(
 	ctx context.Context,
 	txn basedb.Txn,
 	event *contract.ContractValidatorAdded,
+	popActive bool,
 ) (ownShare *ssvtypes.SSVShare, err error) {
 	logger := eh.logger.With(
 		fields.EventName(ValidatorAdded),
@@ -162,23 +166,47 @@ func (eh *EventHandler) handleValidatorAdded(
 		return nil, &MalformedEventError{Err: err}
 	}
 
-	// Calculate the expected length of constructed shares based on the number of operator IDs,
-	// signature length, public key length, and encrypted key length.
+	// The layout follows from the length. Which layout the event may use follows from the share PoP
+	// fork rule at the event's block (popActive, resolved per block by processBlockEvents before it
+	// opens txn), never from the wall clock.
 	operatorCount := len(event.OperatorIds)
-	signatureOffset := phase0.SignatureLength
-	pubKeysOffset := phase0.PublicKeyLength*operatorCount + signatureOffset
-	sharesExpectedLength := encryptedKeyLength*operatorCount + pubKeysOffset
-
-	if sharesExpectedLength != len(event.Shares) {
+	sharesData, err := sharepop.Parse(event.Shares, operatorCount)
+	if err != nil {
 		logger.Warn("malformed event: event shares length is not correct",
-			zap.Int("expected", sharesExpectedLength),
+			zap.Int("expected_legacy", sharepop.LegacyLength(operatorCount)),
+			zap.Int("expected_pop", sharepop.PoPLength(operatorCount)),
 			zap.Int("got", len(event.Shares)))
 		return nil, &MalformedEventError{Err: ErrIncorrectSharesLength}
 	}
 
-	signature := event.Shares[:signatureOffset]
-	sharePublicKeys := splitBytes(event.Shares[signatureOffset:pubKeysOffset], phase0.PublicKeyLength)
-	encryptedKeys := splitBytes(event.Shares[pubKeysOffset:], len(event.Shares[pubKeysOffset:])/operatorCount)
+	switch {
+	case sharesData.Layout == sharepop.LayoutPoP && !popActive:
+		// Before the fork the PoP layout has the wrong length, exactly as on a node without PoP.
+		logger.Warn("malformed event: event shares length is not correct",
+			zap.Int("expected", sharepop.LegacyLength(operatorCount)),
+			zap.Int("got", len(event.Shares)),
+			zap.Bool("share_pop_active", popActive))
+		return nil, &MalformedEventError{Err: ErrIncorrectSharesLength}
+	case sharesData.Layout == sharepop.LayoutLegacy && popActive:
+		logger.Warn("malformed event: share proof of possession is required",
+			zap.Int("expected", sharepop.PoPLength(operatorCount)),
+			zap.Int("got", len(event.Shares)),
+			zap.Bool("share_pop_active", popActive))
+		return nil, &MalformedEventError{Err: ErrSharePoPRequired}
+	}
+
+	// The PoP layout gets encoding checks (canonical, not the identity, in the subgroup) before any
+	// pairing. The legacy layout keeps today's checks unchanged.
+	if sharesData.Layout == sharepop.LayoutPoP {
+		if err := sharepop.CheckEncodings(event.PublicKey, sharesData); err != nil {
+			logger.Warn("malformed event: invalid share PoP encoding", zap.Error(err))
+			return nil, &MalformedEventError{Err: fmt.Errorf("%w: %w", ErrSharePoPVerification, err)}
+		}
+	}
+
+	signature := sharesData.Signature
+	sharePublicKeys := sharesData.SharePublicKeys
+	encryptedKeys := sharesData.EncryptedKeys
 
 	// verify sig
 	if err := verifySignature(signature, event.Owner, event.PublicKey, nonce); err != nil {
@@ -196,6 +224,24 @@ func (eh *EventHandler) handleValidatorAdded(
 		ownValidator := selfOperatorID != 0 && slices.Contains(event.OperatorIds, selfOperatorID)
 		logger.Warn("malformed event: invalid share public keys", zap.Bool("own_validator", ownValidator), zap.Error(err))
 		return nil, &MalformedEventError{Err: err}
+	}
+
+	// Every share key signed this registration. Checked before decryption and the key manager.
+	if sharesData.Layout == sharepop.LayoutPoP {
+		registration := sharepop.Registration{
+			ChainID:         eh.networkConfig.ChainID,
+			Contract:        eh.networkConfig.RegistryContractAddr,
+			Owner:           event.Owner,
+			Nonce:           uint16(nonce),
+			ValidatorPubKey: event.PublicKey,
+		}
+		if err := sharepop.VerifyProofs(registration, event.OperatorIds, sharesData); err != nil {
+			logger.Warn("malformed event: share proof of possession failed",
+				zap.Uint16("expected_nonce", uint16(nonce)),
+				zap.Error(err))
+			return nil, &MalformedEventError{Err: fmt.Errorf("%w: %w", ErrSharePoPVerification, err)}
+		}
+		logger.Debug("share proof of possession verified")
 	}
 
 	validatorShare, exists := eh.nodeStorage.Shares().Get(txn, event.PublicKey)
@@ -640,19 +686,6 @@ func (eh *EventHandler) handleValidatorExited(txn basedb.Txn, event *contract.Co
 	}
 
 	return ed, nil
-}
-
-func splitBytes(buf []byte, lim int) [][]byte {
-	var chunk []byte
-	chunks := make([][]byte, 0, len(buf)/lim+1)
-	for len(buf) >= lim {
-		chunk, buf = buf[:lim], buf[lim:]
-		chunks = append(chunks, chunk)
-	}
-	if len(buf) > 0 {
-		chunks = append(chunks, buf[:])
-	}
-	return chunks
 }
 
 // processClusterEvent handles registry contract event for cluster

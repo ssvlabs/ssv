@@ -159,7 +159,7 @@ func (mv *messageValidator) Validate(ctx context.Context, peerID peer.ID, pmsg *
 	}
 
 	if err := ctx.Err(); err != nil {
-		return mv.handleValidationError(ctx, peerID, pmsg.GetTopic(), nil, err)
+		return mv.handleValidationError(ctx, peerID, pmsg.GetTopic(), nil, err, time.Now())
 	}
 
 	validationStart := time.Now()
@@ -170,9 +170,9 @@ func (mv *messageValidator) Validate(ctx context.Context, peerID peer.ID, pmsg *
 		recordMessageDuration(ctx, messageRole(decodedMessage), time.Since(validationStart))
 	}()
 
-	decodedMessage, err := mv.handlePubsubMessage(ctx, pmsg, time.Now())
+	decodedMessage, err := mv.handlePubsubMessage(ctx, pmsg, validationStart)
 	if err != nil {
-		return mv.handleValidationError(ctx, peerID, pmsg.GetTopic(), decodedMessage, err)
+		return mv.handleValidationError(ctx, peerID, pmsg.GetTopic(), decodedMessage, err, validationStart)
 	}
 
 	pmsg.ValidatorData = decodedMessage

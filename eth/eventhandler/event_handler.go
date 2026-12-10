@@ -70,6 +70,11 @@ type EventHandler struct {
 	keyManager          ekm.KeyManager
 	doppelgangerHandler DoppelgangerProvider
 
+	// blockTimeSource and forkBounds place blocks relative to the share PoP fork when their logs carry
+	// no timestamp.
+	blockTimeSource BlockTimeSource
+	forkBounds      forkBounds
+
 	fullNode bool
 	logger   *zap.Logger
 
@@ -153,6 +158,15 @@ func (eh *EventHandler) HandleBlockEventsStream(
 }
 
 func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionclient.BlockLogs) ([]Task, error) {
+	// Resolved before the transaction is opened: it may need the EL, with retries for minutes, and a
+	// read-write transaction must not stay open that long. Every log of block is in the same block.
+	popActive, err := eh.sharePoPActiveInBlock(ctx, block)
+	if err != nil {
+		// Not malformed: the verdict needs the block's timestamp, and guessing it could differ from
+		// other nodes. The error stops event sync at this block (see blockTimestamp for the retries).
+		return nil, fmt.Errorf("share PoP fork at block %d: %w", block.BlockNumber, err)
+	}
+
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
 
@@ -180,7 +194,7 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 		if log.BlockTimestamp == 0 {
 			log.BlockTimestamp = block.Timestamp
 		}
-		task, err := eh.processEvent(ctx, txn, log)
+		task, err := eh.processEvent(ctx, txn, log, popActive)
 		if err != nil {
 			return nil, err
 		}
@@ -197,6 +211,11 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 	if err := eh.nodeStorage.SaveLastProcessedBlock(txn, new(big.Int).SetUint64(block.BlockNumber)); err != nil {
 		return nil, fmt.Errorf("set last processed block: %w", err)
 	}
+	// With the last processed block: a version without this record would advance only the latter,
+	// which tells the node at startup that blocks were processed without the share PoP rule.
+	if err := eh.nodeStorage.SaveRegistryForkSchedule(txn, nodestorage.NewRegistryForkSchedule(eh.networkConfig, block.BlockNumber)); err != nil {
+		return nil, fmt.Errorf("set registry fork schedule: %w", err)
+	}
 
 	if err := txn.Commit(); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
@@ -212,7 +231,9 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 	return tasks, nil
 }
 
-func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event ethtypes.Log) (Task, error) {
+// processEvent handles one log of a block. popActive is whether the share PoP fork is active for the
+// block (see sharePoPActiveInBlock).
+func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event ethtypes.Log, popActive bool) (Task, error) {
 	abiEvent, err := eh.eventParser.EventByID(event.Topics[0])
 	if err != nil {
 		eh.logger.Error("failed to find event by ID", zap.String("hash", event.Topics[0].String()))
@@ -280,7 +301,7 @@ func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event 
 			return nil, nil
 		}
 
-		share, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent)
+		share, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent, popActive)
 		if err != nil {
 			recordEventProcessFailure(ctx, abiEvent.Name)
 
@@ -509,7 +530,8 @@ func (eh *EventHandler) processLocalEvent(ctx context.Context, txn basedb.Txn, e
 		return nil
 	case ValidatorAdded:
 		data := event.Data.(contract.ContractValidatorAdded)
-		if _, err := eh.handleValidatorAdded(ctx, txn, &data); err != nil {
+		// A local event has no block, so it is placed before the share PoP fork.
+		if _, err := eh.handleValidatorAdded(ctx, txn, &data, false); err != nil {
 			return fmt.Errorf("handle ValidatorAdded: %w", err)
 		}
 		return nil

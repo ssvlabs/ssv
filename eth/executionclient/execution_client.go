@@ -29,6 +29,9 @@ type Provider interface {
 	StreamLogs(ctx context.Context, fromBlock uint64) (logsCh chan BlockLogs)
 	Filterer() (*contract.ContractFilterer, error)
 	HeaderByNumber(ctx context.Context, blockNumber *big.Int) (*ethtypes.Header, error)
+	// BlockTimestamp returns the timestamp of the block with the given number and hash. It errors
+	// unless the EL returns that very block.
+	BlockTimestamp(ctx context.Context, number uint64, hash ethcommon.Hash) (uint64, error)
 	ChainID(ctx context.Context) (*big.Int, error)
 	Healthy(ctx context.Context) error
 	SubscribeFilterLogs(ctx context.Context, q ethereum.FilterQuery, ch chan<- ethtypes.Log) (ethereum.Subscription, error)
@@ -413,6 +416,17 @@ func (ec *ExecutionClient) headerByHash(ctx context.Context, hash ethcommon.Hash
 		return nil, ec.errSingleClient(fmt.Errorf("get header by block hash %s: %w", hash.Hex(), err), "eth_getBlockByHash")
 	}
 	return h, nil
+}
+
+// BlockTimestamp returns the timestamp of the block with the given number and hash.
+func (ec *ExecutionClient) BlockTimestamp(ctx context.Context, number uint64, hash ethcommon.Hash) (uint64, error) {
+	start := time.Now()
+	ts, err := ec.client.BlockTimestamp(ctx, number, hash)
+	recordRequest(ctx, ec.logger, "BlockTimestamp", ec, time.Since(start), err)
+	if err != nil {
+		return 0, ec.errSingleClient(fmt.Errorf("fetch block timestamp: %w", err), "eth_getBlockByHash")
+	}
+	return ts, nil
 }
 
 func (ec *ExecutionClient) SubscribeFilterLogs(ctx context.Context, q ethereum.FilterQuery, ch chan<- ethtypes.Log) (ethereum.Subscription, error) {

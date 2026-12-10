@@ -21,8 +21,11 @@ var HoodiSSV = &SSV{
 		"enr:-Ja4QIKlyNFuFtTOnVoavqwmpgSJXfhSmhpdSDOUhf5-FBr7bBxQRvG6VrpUvlkr8MtpNNuMAkM33AseduSaOhd9IeWGAZWjRbnvgmlkgnY0gmlwhCNVVTCJc2VjcDI1NmsxoQNTTyiJPoZh502xOZpHSHAfR-94NaXLvi5J4CNHMh2tjoNzc3YBg3RjcIITioN1ZHCCD6I",
 	},
 	TotalEthereumValidators: 1107955, // active_validators from https://hoodi.beaconcha.in/index/data on Apr 18, 2025
+	ChainID:                 560048,
 	Forks: SSVForks{
 		Boole: math.MaxUint64,
+		// Hoodi's Gloas fork epoch (GLOAS_FORK_EPOCH), 2026-12-15 19:12:24 UTC.
+		Glamsterdam: &GlamsterdamFork{Epoch: 143616},
 	},
 	GasLimitSchedule: HoodiGasLimitSchedule,
 }

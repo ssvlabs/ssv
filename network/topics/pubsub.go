@@ -183,7 +183,7 @@ func NewPubSub(
 			pubsub.WithPeerScoreInspect(inspector, inspectInterval))
 	}
 
-	psOpts = append(psOpts, pubsub.WithMessageIdFn(PubsubMsgID))
+	psOpts = append(psOpts, pubsub.WithMessageIdFn(NewPubsubMsgIDFn(cfg.NetworkConfig)))
 
 	if len(cfg.StaticPeers) > 0 {
 		psOpts = append(psOpts, pubsub.WithDirectPeers(cfg.StaticPeers))
@@ -198,7 +198,7 @@ func NewPubSub(
 		return nil, nil, err
 	}
 
-	ctrl := NewTopicsController(ctx, logger, cfg.MsgHandler, cfg.MsgValidator, sf, ps, topicScoreFactory)
+	ctrl := NewTopicsController(ctx, logger, cfg.NetworkConfig, cfg.MsgHandler, cfg.MsgValidator, sf, ps, topicScoreFactory)
 
 	return ps, ctrl, nil
 }

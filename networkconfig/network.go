@@ -83,6 +83,72 @@ func (n Network) BooleForkScheduled() bool {
 	return n.SSV.Forks.Boole != math.MaxUint64
 }
 
+// GlamsterdamForkScheduled reports whether the SSV Glamsterdam fork (Forks.Glamsterdam) is scheduled.
+func (n Network) GlamsterdamForkScheduled() bool {
+	return n.SSV.Forks.Glamsterdam != nil
+}
+
+// SharePoPForkScheduled reports whether the share PoP rule is scheduled. It is part of the
+// Glamsterdam fork, so this is GlamsterdamForkScheduled.
+func (n Network) SharePoPForkScheduled() bool {
+	return n.GlamsterdamForkScheduled()
+}
+
+// SharePoPAtBlockTime reports whether the share PoP fork is active for an event in a block with the
+// given timestamp (seconds since the Unix epoch): the block's timestamp is at or after the start of the
+// Glamsterdam fork epoch. It depends on the event's block only.
+func (n Network) SharePoPAtBlockTime(blockTimestamp uint64) bool {
+	fork := n.SSV.Forks.Glamsterdam
+	if fork == nil {
+		return false
+	}
+	start := n.EpochStartTime(fork.Epoch).Unix()
+	// #nosec G115 -- a negative start (pre-1970 genesis) is reached by any block
+	return start <= 0 || blockTimestamp >= uint64(start)
+}
+
+// GossipMsgIDV2AtEpoch reports whether the gossip message id v2 is in use at the given epoch: the
+// Glamsterdam fork is scheduled and the epoch is at or after it.
+func (n Network) GossipMsgIDV2AtEpoch(epoch phase0.Epoch) bool {
+	fork := n.SSV.Forks.Glamsterdam
+	return fork != nil && epoch >= fork.Epoch
+}
+
+// GossipMsgIDV2AtTime reports whether the gossip message id v2 is in use at the given wall-clock time.
+// Before genesis the epoch is taken as 0, so a fork at genesis uses v2 from the start and never
+// switches, and the call never panics (unlike EstimatedSlotAtTime).
+func (n Network) GossipMsgIDV2AtTime(t time.Time) bool {
+	if n.SSV.Forks.Glamsterdam == nil {
+		return false
+	}
+	epoch := phase0.Epoch(0)
+	if !t.Before(n.GenesisTime) {
+		epoch = n.EstimatedEpochAtSlot(n.EstimatedSlotAtTime(t))
+	}
+	return n.GossipMsgIDV2AtEpoch(epoch)
+}
+
+// GossipMsgIDSwitchGraceAtTime reports whether the given wall-clock time is in the Glamsterdam fork
+// epoch: the time after this node switched to the gossip message id v2, during which a peer
+// can deliver once more a message it delivered before the switch (see topics.NewPubsubMsgIDFn). The
+// node asks for such a message again within a few heartbeats of its switch, but nothing bounds when
+// the reply arrives (a slow link, a full queue, a stalled event loop), so the grace is the whole
+// epoch and not its first slot. False while the fork is unscheduled.
+func (n Network) GossipMsgIDSwitchGraceAtTime(t time.Time) bool {
+	fork := n.SSV.Forks.Glamsterdam
+	if fork == nil {
+		return false
+	}
+	start := n.EpochStartTime(fork.Epoch)
+	return !t.Before(start) && t.Before(start.Add(n.EpochDuration()))
+}
+
+// GossipMsgIDV2 reports whether the gossip message id v2 is in use now, by the node's wall clock: like
+// the Boole domain switch, gossip has no block to key on.
+func (n Network) GossipMsgIDV2() bool {
+	return n.GossipMsgIDV2AtTime(time.Now())
+}
+
 func (n Network) BooleForkAtSlot(slot phase0.Slot) bool {
 	return n.BooleForkAtEpoch(n.EstimatedEpochAtSlot(slot))
 }
@@ -119,6 +185,20 @@ func (n Network) Validate() error {
 				"boole fork is scheduled at epoch %d but NextDomainType equals DomainType: the fork would activate with no observable domain change",
 				n.SSV.Forks.Boole,
 			)
+		}
+	}
+
+	if fork := n.SSV.Forks.Glamsterdam; fork != nil {
+		// EpochStartTime must not overflow for the fork epoch (SharePoPAtBlockTime relies on it).
+		if fork.Epoch > n.maxEpochConvertibleToSlot() {
+			return fmt.Errorf("glamsterdam fork: epoch %d overflows slot conversion", fork.Epoch)
+		}
+		if _, ok := n.slotsDuration(uint64(fork.Epoch) * n.SlotsPerEpoch); !ok {
+			return fmt.Errorf("glamsterdam fork: epoch %d overflows time conversion", fork.Epoch)
+		}
+		// The share proofs sign the chain ID, so a scheduled fork without one would reject every PoP event.
+		if n.ChainID == 0 {
+			return fmt.Errorf("glamsterdam fork (share PoP) is scheduled but ChainID is not set")
 		}
 	}
 
