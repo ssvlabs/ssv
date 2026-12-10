@@ -87,6 +87,19 @@ func (b *BaseRunner) currentDutySlot() (phase0.Slot, error) {
 	}
 }
 
+// runningDutySlot is the slot of the duty the runner last started, finished or not, or 0 before its first duty (or on a
+// nil runner). Value checks pin values to it, and skip the pin on 0.
+func (b *BaseRunner) runningDutySlot() phase0.Slot {
+	if b == nil {
+		return 0
+	}
+	slot, err := b.currentDutySlot()
+	if err != nil {
+		return 0
+	}
+	return slot
+}
+
 // decidedAttestationVote extracts the committee runner's decided consensus value: the head block root and FFG
 // checkpoints both forks' votes carry, as a PreGloasBeaconVote, plus on Gloas-and-later slots the payload-status
 // index (SIP #94 §2). The concrete type — fixed by the caller's decode prototype — selects the fork: a

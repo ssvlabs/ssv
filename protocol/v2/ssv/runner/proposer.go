@@ -993,18 +993,12 @@ func (r *ProposerRunner) awaitingEnvelope() bool {
 	return !hasQuorum
 }
 
-// RunningDutySlot is the slot of the duty this runner last started, finished or not, or 0 before its first
-// duty (or on a nil runner). It feeds the value check's running-slot check, which skips on 0; like
-// ssv-spec's, it keeps a finished duty's slot.
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
 func (r *ProposerRunner) RunningDutySlot() phase0.Slot {
-	if r == nil || r.BaseRunner == nil {
+	if r == nil {
 		return 0
 	}
-	slot, err := r.currentDutySlot()
-	if err != nil {
-		return 0
-	}
-	return slot
+	return r.runningDutySlot()
 }
 
 // AwaitingPostConsensus implements PostConsensusAwaiter: the finished duty's slot while awaitingEnvelope

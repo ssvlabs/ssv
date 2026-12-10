@@ -214,7 +214,7 @@ func valueChecker(
 	case spectypes.RoleProposer:
 		return ssv.NewProposerChecker(signer, beaconConfig, validatorPK, validatorIndex, sharePubKey, nil, &mocks.FeeRecipientProvider{})
 	case ssvtypes.RoleAggregator:
-		return ssv.NewAggregatorChecker(beaconConfig, validatorPK, validatorIndex)
+		return ssv.NewAggregatorChecker(beaconConfig, validatorPK, validatorIndex, nil)
 	case ssvtypes.RoleSyncCommitteeContribution:
 		return ssv.NewSyncCommitteeContributionChecker(beaconConfig, validatorPK, validatorIndex)
 	default:

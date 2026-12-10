@@ -105,17 +105,12 @@ func NewAggregatorCommitteeRunner(
 	return r, nil
 }
 
-// RunningDutySlot is the slot of the duty this runner last started, or 0 before its first duty (or on a nil
-// runner). The value check pins the value's Version to its fork.
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
 func (r *AggregatorCommitteeRunner) RunningDutySlot() phase0.Slot {
-	if r == nil || r.BaseRunner == nil {
+	if r == nil {
 		return 0
 	}
-	slot, err := r.currentDutySlot()
-	if err != nil {
-		return 0
-	}
-	return slot
+	return r.runningDutySlot()
 }
 
 func (r *AggregatorCommitteeRunner) StartNewDuty(

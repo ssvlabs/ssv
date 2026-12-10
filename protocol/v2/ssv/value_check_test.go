@@ -2,6 +2,7 @@ package ssv
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec"
@@ -156,6 +157,154 @@ func TestValidateNoDuplicateAggregatorCommittee(t *testing.T) {
 		}
 		require.ErrorContains(t, validateNoDuplicateAggregatorCommittee(cd), "duplicate contributor")
 	})
+}
+
+// --- legacy (per-validator) aggregator checker ---
+
+const aggregatorValidatorIndex = phase0.ValidatorIndex(7)
+
+var aggregatorValidatorPK = phase0.BLSPubKey{0x42}
+
+// aggregatorTestNetwork schedules Gloas at epoch 10 on the test network, and returns it with the last Deneb slot, the
+// last Fulu slot and the first Gloas slot: the edges of the forks that change the aggregate-and-proof container.
+func aggregatorTestNetwork() (cfg *networkconfig.Beacon, denebSlot, fuluSlot, gloasSlot phase0.Slot) {
+	const gloasEpoch = 10
+	cfg = networkconfig.TestNetworkWithGloas(gloasEpoch).Beacon
+	electra, _ := cfg.ForkAtVersion(spec.DataVersionElectra)
+	gloasSlot = cfg.FirstSlotAtEpoch(gloasEpoch)
+	return cfg, cfg.FirstSlotAtEpoch(electra.Epoch) - 1, gloasSlot - 1, gloasSlot
+}
+
+// aggregatorValue is an aggregator value for the validator's duty at slot, labeled version, whose aggregate-and-proof
+// names aggregatorIndex and aggregates an attestation of attestationSlot.
+func aggregatorValue(t *testing.T, slot phase0.Slot, version spec.DataVersion, aggregatorIndex phase0.ValidatorIndex, attestationSlot phase0.Slot) []byte {
+	t.Helper()
+	var dataSSZ []byte
+	var err error
+	switch {
+	case version >= spec.DataVersionGloas:
+		aggregateAndProof := ssvtestingutils.TestingGloasAggregateAndProofV(aggregatorIndex, version)
+		aggregateAndProof.Aggregate.Data.Slot = attestationSlot
+		dataSSZ, err = aggregateAndProof.MarshalSSZ()
+	case version >= spec.DataVersionElectra:
+		aggregateAndProof := ssvtestingutils.TestingElectraAggregateAndProofV(aggregatorIndex, version)
+		aggregateAndProof.Aggregate.Data.Slot = attestationSlot
+		dataSSZ, err = aggregateAndProof.MarshalSSZ()
+	default:
+		aggregateAndProof := ssvtestingutils.TestingPhase0AggregateAndProof(aggregatorIndex)
+		aggregateAndProof.Aggregate.Data.Slot = attestationSlot
+		dataSSZ, err = aggregateAndProof.MarshalSSZ()
+	}
+	require.NoError(t, err)
+	cd := &spectypes.ProposerConsensusData{
+		Duty: spectypes.ValidatorDuty{
+			Type:           spectypes.BNRoleAggregator,
+			PubKey:         aggregatorValidatorPK,
+			ValidatorIndex: aggregatorValidatorIndex,
+			Slot:           slot,
+		},
+		Version: version,
+		DataSSZ: dataSSZ,
+	}
+	value, err := cd.Encode()
+	require.NoError(t, err)
+	return value
+}
+
+// honestAggregatorValue is aggregatorValue naming the duty's validator and slot, as an honest leader's value does.
+func honestAggregatorValue(t *testing.T, slot phase0.Slot, version spec.DataVersion) []byte {
+	t.Helper()
+	return aggregatorValue(t, slot, version, aggregatorValidatorIndex, slot)
+}
+
+func newAggregatorChecker(cfg *networkconfig.Beacon, runningDutySlot func() phase0.Slot) ValueChecker {
+	return NewAggregatorChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex, runningDutySlot)
+}
+
+func requireValueInvalid(t *testing.T, err error, contains string, msgAndArgs ...any) {
+	t.Helper()
+	var specErr *spectypes.Error
+	require.ErrorAs(t, err, &specErr, msgAndArgs...)
+	require.Equal(t, spectypes.QBFTValueInvalidErrorCode, specErr.Code, msgAndArgs...)
+	require.ErrorContains(t, specErr, contains, msgAndArgs...)
+}
+
+// The value must be for the duty the runner is running, at any fork: another slot's value is rejected, and an
+// unknown running slot (nil, or 0 before the first duty) skips the check.
+func TestAggregatorChecker_RunningDutySlot(t *testing.T) {
+	cfg, denebSlot, fuluSlot, gloasSlot := aggregatorTestNetwork()
+	for _, tc := range []struct {
+		slot    phase0.Slot
+		version spec.DataVersion
+	}{
+		{denebSlot, spec.DataVersionDeneb},
+		{fuluSlot, spec.DataVersionFulu},
+		{gloasSlot, spec.DataVersionGloas},
+	} {
+		value := honestAggregatorValue(t, tc.slot, tc.version)
+		check := func(running func() phase0.Slot) error {
+			return newAggregatorChecker(cfg, running).CheckValue(value)
+		}
+
+		require.NoError(t, check(func() phase0.Slot { return tc.slot }), "slot %d", tc.slot)
+		require.NoError(t, check(func() phase0.Slot { return 0 }), "slot %d", tc.slot)
+		require.NoError(t, check(nil), "slot %d", tc.slot)
+		for _, running := range []phase0.Slot{tc.slot - 1, tc.slot + 1} {
+			requireValueInvalid(t, check(func() phase0.Slot { return running }), "does not match running duty slot",
+				"slot %d, running slot %d", tc.slot, running)
+		}
+	}
+}
+
+// The value's Version must decode the aggregate-and-proof as the container of the slot's fork (the Gloas one at Gloas
+// slots, SIP #94 §2), as under any other the operators would sign a root the chain rejects. Versions sharing it pass.
+func TestAggregatorChecker_Version(t *testing.T) {
+	cfg, denebSlot, fuluSlot, gloasSlot := aggregatorTestNetwork()
+	checker := newAggregatorChecker(cfg, nil)
+	for _, tc := range []struct {
+		slot   phase0.Slot
+		passes []spec.DataVersion
+	}{
+		{denebSlot, []spec.DataVersion{spec.DataVersionDeneb}},
+		{denebSlot + 1, []spec.DataVersion{spec.DataVersionElectra, spec.DataVersionFulu}},
+		{fuluSlot, []spec.DataVersion{spec.DataVersionElectra, spec.DataVersionFulu}},
+		{gloasSlot, []spec.DataVersion{spec.DataVersionGloas}},
+		{gloasSlot + 1, []spec.DataVersion{spec.DataVersionGloas}},
+	} {
+		for _, version := range []spec.DataVersion{spec.DataVersionDeneb, spec.DataVersionElectra, spec.DataVersionFulu, spec.DataVersionGloas} {
+			err := checker.CheckValue(honestAggregatorValue(t, tc.slot, version))
+			if slices.Contains(tc.passes, version) {
+				require.NoError(t, err, "slot %d, version %s", tc.slot, version)
+			} else {
+				requireValueInvalid(t, err, "does not match slot fork", "slot %d, version %s", tc.slot, version)
+			}
+		}
+	}
+}
+
+// At any fork, the aggregate-and-proof's aggregator must be the duty's validator (SIP #94 §2), and its attestation
+// must be of the duty's slot.
+func TestAggregatorChecker_AggregateAndProofDuty(t *testing.T) {
+	cfg, denebSlot, fuluSlot, gloasSlot := aggregatorTestNetwork()
+	checker := newAggregatorChecker(cfg, nil)
+	for _, tc := range []struct {
+		slot    phase0.Slot
+		version spec.DataVersion
+	}{
+		{denebSlot, spec.DataVersionDeneb},
+		{fuluSlot, spec.DataVersionFulu},
+		{gloasSlot, spec.DataVersionGloas},
+	} {
+		require.NoError(t, checker.CheckValue(honestAggregatorValue(t, tc.slot, tc.version)), "slot %d", tc.slot)
+		for _, index := range []phase0.ValidatorIndex{aggregatorValidatorIndex - 1, aggregatorValidatorIndex + 1} {
+			requireValueInvalid(t, checker.CheckValue(aggregatorValue(t, tc.slot, tc.version, index, tc.slot)),
+				"aggregator index does not match", "slot %d, aggregator index %d", tc.slot, index)
+		}
+		for _, attestationSlot := range []phase0.Slot{tc.slot - 1, tc.slot + 1} {
+			requireValueInvalid(t, checker.CheckValue(aggregatorValue(t, tc.slot, tc.version, aggregatorValidatorIndex, attestationSlot)),
+				"aggregate slot does not match", "slot %d, attestation slot %d", tc.slot, attestationSlot)
+		}
+	}
 }
 
 // fakeSlashingSigner implements ekm.BeaconSigner for value-check tests. Only IsAttestationSlashable is
