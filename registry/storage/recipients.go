@@ -38,9 +38,9 @@ type Nonce uint16
 //
 // The fee recipient is read as of a cutoff, the start of the epoch MIN_SEED_LOOKAHEAD before the proposal
 // epoch (SIP-94 §5), and the readers come within a slot of MIN_SEED_LOOKAHEAD + 1 epochs after it: the
-// preferences of an epoch's last slot are collected until that slot. A cutoff older than the oldest kept
-// entry fails the read, so the window must be longer than that with a margin: MIN_SEED_LOOKAHEAD + 2 epochs
-// are about 19 minutes on mainnet.
+// preferences of an epoch's last slot are collected until that slot, and the proposer value check reads it in
+// that slot (SIP-94 §4). A cutoff older than the oldest kept entry fails the read, so the window must be longer
+// than that with a margin: MIN_SEED_LOOKAHEAD + 2 epochs are about 19 minutes on mainnet.
 const feeRecipientHistoryRetention = 30 * time.Minute
 
 // maxPrunedFeeRecipientChanges bounds the history entries one owner's changes in a block delete. An owner gains

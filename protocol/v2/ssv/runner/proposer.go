@@ -238,7 +238,7 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 	// we are always fetching Ethereum block here just in case we need to propose it).
 	var input *spectypes.ProposerConsensusData
 	if r.NetworkConfig.IsGloasAtSlot(duty.Slot) {
-		input, err = r.gloasProposalInput(ctx, logger, duty, fullSig)
+		input, err = r.gloasProposalInput(ctx, logger, duty, fullSig, r.gloasBuilderConfig(ctx, duty.Slot))
 		if err != nil {
 			return err
 		}
@@ -295,22 +295,39 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 	}
 
 	r.measurements.StartConsensus()
-	if err := r.decide(ctx, logger, duty.Slot, input, r.ValCheck); err != nil {
+	err = r.decide(ctx, logger, duty.Slot, input, r.ValCheck)
+	if errors.Is(err, ssv.ErrBidFeeRecipient) {
+		// The block's external bid doesn't pay the proposer preferences' fee recipient, or this operator can't read
+		// that one. Rather than start no instance, and so vote on no proposal for the slot, it proposes a self-build,
+		// which the check passes: a self-build pays nothing.
+		logger.Warn("gloas bid fails the fee recipient check, falling back to a self-build", zap.Error(err))
+		if input, err = r.gloasProposalInput(ctx, logger, duty, fullSig, gloas.SelfBuildProduceConfig()); err != nil {
+			return fmt.Errorf("self-build fallback: %w", err)
+		}
+		r.measurements.StartConsensus()
+		err = r.decide(ctx, logger, duty.Slot, input, r.ValCheck)
+	}
+	if err != nil {
 		return fmt.Errorf("qbft-decide: %w", err)
 	}
 
 	return nil
 }
 
-// gloasProposalInput fetches the Gloas (ePBS) block this operator would propose and wraps it as the QBFT
-// consensus value: GloasProposalData, the block plus the self-build payload_root (SIP #94 §4). The block
-// carries only the execution-payload bid, so unlike the pre-Gloas path there is no blinding; the
-// payload_root — hash_tree_root(envelope.payload), the one envelope field the block does not commit to —
-// lets every operator derive and sign the §6 envelope in the block's post-consensus round. Zero for an
-// external bid.
-func (r *ProposerRunner) gloasProposalInput(ctx context.Context, logger *zap.Logger, duty *spectypes.ValidatorDuty, randaoReveal []byte) (*spectypes.ProposerConsensusData, error) {
+// gloasProposalInput fetches the Gloas (ePBS) block this operator would propose, sending builderConfig as the
+// produceBlockV4 POST body, and wraps it as the QBFT consensus value: GloasProposalData, the block plus the
+// self-build payload_root (SIP #94 §4). The block carries only the execution-payload bid, so unlike the pre-Gloas
+// path there is no blinding; the payload_root — hash_tree_root(envelope.payload), the one envelope field the block
+// does not commit to — lets every operator derive and sign the §6 envelope in the block's post-consensus round.
+// Zero for an external bid.
+func (r *ProposerRunner) gloasProposalInput(
+	ctx context.Context,
+	logger *zap.Logger,
+	duty *spectypes.ValidatorDuty,
+	randaoReveal []byte,
+	builderConfig *gloas.ProduceBuilderConfig,
+) (*spectypes.ProposerConsensusData, error) {
 	start := time.Now()
-	builderConfig := r.gloasBuilderConfig(ctx, duty.Slot)
 	produced, err := r.GetBeaconNode().GetGloasBeaconBlock(ctx, duty.Slot, r.graffiti, randaoReveal, builderConfig)
 	if err != nil {
 		return nil, fmt.Errorf("get gloas beacon block: %w", err)

@@ -1,6 +1,7 @@
 package gloas
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -53,4 +54,12 @@ func TestNeutralProduceBuilderConfig(t *testing.T) {
 	require.Equal(t, uint64(defaultBuilderBoostFactor), c.BuilderBoostFactor)
 	require.Zero(t, c.MinBid)
 	require.Empty(t, c.Builders)
+}
+
+func TestSelfBuildProduceConfig(t *testing.T) {
+	// No builders and a boost factor of 0, which weighs every bid at nothing against the local build. Checked as
+	// JSON, where the 0 must not be omitted.
+	b, err := json.Marshal(SelfBuildProduceConfig())
+	require.NoError(t, err)
+	require.JSONEq(t, `{"min_bid":"0","builder_boost_factor":"0","builders":[]}`, string(b))
 }

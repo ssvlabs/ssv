@@ -26,15 +26,14 @@ import (
 
 type errFeeRecipientProvider struct{}
 
-func (errFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
+func (errFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 }
 
-// fixedFeeRecipientProvider returns the same fee recipient for every validator, so every "operator"
-// in a test freezes byte-identical preferences.
+// fixedFeeRecipientProvider always returns addr, so every "operator" in a test freezes byte-identical preferences.
 type fixedFeeRecipientProvider struct{ addr bellatrix.ExecutionAddress }
 
-func (p fixedFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
+func (p fixedFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	return p.addr, nil
 }
 
@@ -416,7 +415,7 @@ type switchableFeeRecipientProvider struct {
 	fail bool
 }
 
-func (p *switchableFeeRecipientProvider) GetFeeRecipientAt(spectypes.ValidatorPK, uint64) (bellatrix.ExecutionAddress, error) {
+func (p *switchableFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	if p.fail {
 		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 	}
@@ -598,7 +597,7 @@ type cutoffRecordingFeeRecipientProvider struct {
 	asked    []uint64
 }
 
-func (p *cutoffRecordingFeeRecipientProvider) GetFeeRecipientAt(_ spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+func (p *cutoffRecordingFeeRecipientProvider) GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error) {
 	p.asked = append(p.asked, cutoff)
 	if p.err != nil {
 		return bellatrix.ExecutionAddress{}, p.err

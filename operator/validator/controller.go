@@ -1306,6 +1306,8 @@ func SetupRunners(
 	// reads the slot's auths into the produceBlockV4 POST body.
 	requestAuthCache := ssv.NewRequestAuthCache(options.NetworkConfig.EstimatedCurrentSlot)
 
+	feeRecipients := cutoffFeeRecipients{owner: share.OwnerAddress, recipients: options.FeeRecipients}
+
 	runners := runner.ValidatorDutyRunners{}
 	var err error
 	for _, role := range runnersType {
@@ -1315,7 +1317,7 @@ func SetupRunners(
 			// closure resolves the runner once it exists.
 			var proposerRunner *runner.ProposerRunner
 			proposedValueCheck := ssv.NewProposerChecker(options.Signer, options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex, phase0.BLSPubKey(share.SharePubKey),
-				func() phase0.Slot { return proposerRunner.RunningDutySlot() })
+				func() phase0.Slot { return proposerRunner.RunningDutySlot() }, feeRecipients)
 			runners[role], err = runner.NewProposerRunner(runner.ProposerRunnerOptions{
 				BaseRunnerOptions:   baseOpts,
 				QBFTController:      buildController(spectypes.RoleProposer),
@@ -1398,7 +1400,7 @@ func SetupRunners(
 		case spectypes.RoleProposerPreferences:
 			runners[role], err = runner.NewProposerPreferencesRunner(runner.ProposerPreferencesRunnerOptions{
 				BaseRunnerOptions:    baseOpts,
-				FeeRecipientProvider: cutoffFeeRecipients{owner: share.OwnerAddress, recipients: options.FeeRecipients},
+				FeeRecipientProvider: feeRecipients,
 				GasLimit:             options.GasLimit,
 				Builders:             options.Builders,
 				RequestAuthCache:     requestAuthCache,
@@ -1413,14 +1415,14 @@ func SetupRunners(
 	return runners, nil
 }
 
-// cutoffFeeRecipients gives the proposer-preferences runner of one validator its owner's fee recipient as of
-// a cutoff (SIP #94 §5). A validator's owner never changes.
+// cutoffFeeRecipients gives one validator's proposer preferences and proposer value check the owner's fee
+// recipient as of a cutoff (SIP #94 §5). A validator's owner never changes.
 type cutoffFeeRecipients struct {
 	owner      common.Address
 	recipients validator.OwnerFeeRecipients
 }
 
-func (c cutoffFeeRecipients) GetFeeRecipientAt(_ spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+func (c cutoffFeeRecipients) GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error) {
 	if c.recipients == nil {
 		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient storage")
 	}

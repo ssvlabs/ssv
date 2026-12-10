@@ -212,7 +212,7 @@ func valueChecker(
 	beaconConfig := networkconfig.TestNetwork.Beacon
 	switch role {
 	case spectypes.RoleProposer:
-		return ssv.NewProposerChecker(signer, beaconConfig, validatorPK, validatorIndex, sharePubKey, nil)
+		return ssv.NewProposerChecker(signer, beaconConfig, validatorPK, validatorIndex, sharePubKey, nil, &mocks.FeeRecipientProvider{})
 	case ssvtypes.RoleAggregator:
 		return ssv.NewAggregatorChecker(beaconConfig, validatorPK, validatorIndex, nil)
 	case ssvtypes.RoleSyncCommitteeContribution:

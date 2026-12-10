@@ -14,6 +14,6 @@ func (m *FeeRecipientProvider) GetFeeRecipient(validatorPK spectypes.ValidatorPK
 }
 
 // GetFeeRecipientAt returns the same fee recipient at every cutoff.
-func (m *FeeRecipientProvider) GetFeeRecipientAt(validatorPK spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+func (m *FeeRecipientProvider) GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error) {
 	return spectestingutils.TestingFeeRecipient, nil
 }

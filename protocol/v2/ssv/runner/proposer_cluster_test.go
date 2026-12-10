@@ -106,7 +106,8 @@ func newClusterBeacon(t *testing.T, seed byte) *clusterBeacon {
 	}
 }
 
-// newClusterExternalBidBeacon is a beacon node whose produce is an external builder's bid: no envelope.
+// newClusterExternalBidBeacon is a beacon node whose produce is an external builder's bid: no envelope. The bid
+// pays the zero address, the fee recipient newProposerCluster's value check expects.
 func newClusterExternalBidBeacon(seed byte) *clusterBeacon {
 	block := gloas.TestingBeaconBlock(clusterSlot)
 	block.Body.Graffiti[0] = seed
@@ -210,7 +211,7 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon, remote ...specty
 			QBFTController:      controller,
 			DoppelgangerHandler: clusterDoppelganger{},
 			ValCheck: ssv.NewProposerChecker(km, cfg.Beacon, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
-				spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey), nil),
+				spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey), nil, fixedFeeRecipientProvider{}),
 			Graffiti: []byte("graffiti"),
 		})
 		require.NoError(t, err)
@@ -233,7 +234,7 @@ func (c *proposerCluster) startAndProduce(t *testing.T) {
 	duty := clusterDuty()
 	for _, o := range c.operators {
 		require.NoError(t, o.runner.StartNewDuty(t.Context(), o.logger, duty, c.keySet.Threshold))
-		input, err := o.runner.gloasProposalInput(t.Context(), o.logger, duty, []byte("randao"))
+		input, err := o.runner.gloasProposalInput(t.Context(), o.logger, duty, []byte("randao"), nil)
 		require.NoError(t, err)
 		o.produced, err = gloas.DecodeGloasProposalData(input.DataSSZ)
 		require.NoError(t, err)
