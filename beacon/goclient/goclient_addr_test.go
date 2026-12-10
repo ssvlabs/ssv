@@ -76,7 +76,7 @@ func TestNew_MalformedAddressOmitsCredentials(t *testing.T) {
 // A scheme-less address that starts with "http" reaches go-eth2-client with http://, which it adds only to an
 // address that doesn't start with "http".
 func TestNew_NormalizesBeaconAddr(t *testing.T) {
-	node := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
+	node := newFakeNode(t, produceRoute, produceResponse(t, testGloasContents(t), true))
 	addr := "httpuser@" + strings.TrimPrefix(node.srv.URL, "http://") // no scheme, but starts with "http"
 
 	client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: addr, CommonTimeout: time.Second, LongTimeout: time.Second})

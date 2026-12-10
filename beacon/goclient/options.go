@@ -68,9 +68,9 @@ func NewOptions(base Options, proposerDelay time.Duration) (Options, error) {
 		options.ProposalSoftTimeout = minProposalSoftTimeout
 	}
 
-	// Note: There is no hard timeout for proposals. The parent context from the
-	// duty runner (bounded by slot timing) serves as the ultimate deadline.
-	// This ensures we never give up early on getting a block proposal.
+	// Note: Proposals have no hard timeout of their own, so that we never give up early on
+	// getting a block. Each beacon client's request is bounded by CommonTimeout; the proposer
+	// runner's context carries no deadline.
 
 	return options, nil
 }

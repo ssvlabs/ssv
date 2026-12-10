@@ -155,8 +155,8 @@ func (gc *GoClient) GetBeaconBlock(
 // it sees.
 //
 // This minimizes latency for time-critical block proposals, while still affording
-// some time for selecting maximally profitable proposals. Remaining requests are
-// canceled immediately to reduce load.
+// some time for selecting maximally profitable proposals. The requests still pending
+// when it returns are not canceled.
 //
 // Note: We used to prioritize speed over fee recipient validation - returning
 // the first response rather than waiting to compare fee recipients, as missing
@@ -164,9 +164,11 @@ func (gc *GoClient) GetBeaconBlock(
 // However, it has been observed that the first proposal is usually not the most
 // profitable, so we added a little slack time to collect proposals.
 //
-// The parent context (from duty runner, bounded by slot timing) serves as the hard
-// deadline. We never give up early on getting a block proposal - missing a proposal
-// is catastrophic, so we wait as long as the slot allows.
+// We never give up early on getting a block proposal - missing a proposal is
+// catastrophic - so past the collection period we wait for as long as a request is
+// still pending. Each request is bounded by its beacon client's timeout
+// (CommonTimeout), not by slot timing: the proposer runner's context carries no
+// duty deadline.
 func (gc *GoClient) getProposalParallel(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -180,9 +182,8 @@ func (gc *GoClient) getProposalParallel(
 	softCtx, cancelSoft := context.WithTimeout(ctx, gc.proposalSoftTimeout)
 	defer cancelSoft()
 
-	// Note: We use the parent context (ctx) as the hard deadline, not a separate timeout.
-	// The parent context is bounded by the duty runner's slot timing, ensuring we never
-	// give up prematurely on getting a block proposal.
+	// Note: The requests run on the parent context (ctx), with no timeout of our own on top:
+	// see above for what bounds them.
 
 	type result struct {
 		proposal *api.VersionedProposal
@@ -288,7 +289,7 @@ collect:
 				continue
 			}
 
-			// Got a successful response, cancel other requests and return.
+			// Got a successful response: return it, leaving the other requests to finish.
 			proposalScore := gc.scoreProposal(res.proposal)
 			logger.Debug("received proposal; selected first proposal",
 				zap.String("client", res.client),
@@ -301,7 +302,7 @@ collect:
 			return res.proposal, nil
 
 		case <-ctx.Done():
-			// Parent context canceled (duty deadline reached)
+			// Parent context canceled
 			return nil, ctx.Err()
 		}
 	}

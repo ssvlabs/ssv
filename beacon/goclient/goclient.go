@@ -387,9 +387,25 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 	return nil
 }
 
-// firstClientResult runs fn against each beacon client in turn, each under its own common-timeout
-// budget, and returns the first success. When every client fails it returns their joined errors; with no
-// clients it fails outright. Each attempt is recorded as one request under httpMethod.
+// tryClient runs fn against one beacon client under its own common-timeout budget and records the attempt
+// as one request under httpMethod. A failure comes back naming the client and the route.
+func tryClient[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, client Client, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
+	defer cancel()
+	start := time.Now()
+	res, err := fn(ctx, client)
+	recordRequest(ctx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+	if err != nil {
+		return res, errSingleClient(err, client.Address(), routeName)
+	}
+	return res, nil
+}
+
+// firstClientResult tries each beacon client in turn (see tryClient) and returns the first success. When
+// every client fails it returns their joined errors; with no clients it fails outright.
+//
+// A slow or hung client holds back the ones behind it for its whole response time, up to the common
+// timeout: a route that can't wait that long uses fastestClientResult.
 func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
 	var zero T
 	if len(gc.clients) == 0 {
@@ -398,19 +414,61 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 	}
 	var errs error
 	for _, client := range gc.clients {
-		// Per-client timeout so a hung primary doesn't starve the fallbacks.
-		clientCtx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
-		start := time.Now()
-		res, err := fn(clientCtx, client)
-		recordRequest(clientCtx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
-		cancel()
-		if err != nil {
-			errs = errors.Join(errs, errSingleClient(err, client.Address(), routeName))
-			continue
+		res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
+		if err == nil {
+			return res, nil
 		}
-		return res, nil
+		errs = errors.Join(errs, err)
 	}
 	return zero, errs
+}
+
+// fastestClientResult tries every beacon client at once (see tryClient) and returns the first success,
+// canceling the attempts still in flight. It is for a time-critical route such as block production: a slow
+// or hung client delays the result only when no other one answers. The client the result came from is
+// logged, since the configured order doesn't tell. When every client fails it returns their errors, joined in
+// the clients' configured order; with no clients it fails outright.
+//
+// Each attempt is bounded by the common timeout, so ctx need not carry a deadline. A canceled attempt may
+// still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
+func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	var zero T
+	if len(gc.clients) == 0 {
+		// Without this, the loop below would return the zero result with a nil error, read as a success.
+		return zero, errMultiClient(errors.New("no clients available"), routeName)
+	}
+
+	// Canceled on return: once a client has succeeded, that stops the attempts still in flight.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type clientResult struct {
+		clientIdx int
+		res       T
+		err       error
+	}
+	// Buffered for every client, so an attempt that ends after the winner's doesn't block on its send.
+	results := make(chan clientResult, len(gc.clients))
+	for i, client := range gc.clients {
+		go func() {
+			res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
+			results <- clientResult{clientIdx: i, res: res, err: err}
+		}()
+	}
+
+	clientErrs := make([]error, len(gc.clients))
+	for range gc.clients {
+		r := <-results
+		if r.err == nil {
+			gc.log.Debug("fastest client result",
+				zap.String("route_name", routeName),
+				zap.String("client_addr", gc.clients[r.clientIdx].Address()),
+			)
+			return r.res, nil
+		}
+		clientErrs[r.clientIdx] = r.err
+	}
+	return zero, errors.Join(clientErrs...)
 }
 
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping

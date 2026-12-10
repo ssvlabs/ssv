@@ -13,20 +13,25 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
-// GetGloasBeaconBlock produces a Gloas (ePBS) block through go-eth2-client's EPBSProposal (produceBlockV4),
-// from the first beacon node that succeeds, each asked in turn with its own timeout. It asks for the payload
-// (include_payload, SIP #94 §6), so a self-build comes back with the envelope, blobs and KZG proofs the
-// operator reveals in §6, and the reveal never depends on which beacon node built the block; a builder's bid
-// comes back as the bare block. builderConfig is the request body (beacon-APIs#630): the direct-builder
-// overlay when configured, else a neutral local-build config.
+// GetGloasBeaconBlock produces a Gloas (ePBS) block through go-eth2-client's EPBSProposal (produceBlockV4).
+// builderConfig is the request body (beacon-APIs#630): the direct-builder overlay when configured, else a
+// neutral local-build config. The payload is asked for (include_payload, SIP #94 §6), so a self-build comes
+// back with the envelope, blobs and KZG proofs the operator reveals in §6, and the reveal never depends on
+// which beacon node built the block; a builder's bid comes back as the bare block.
 //
-// go-eth2-client refuses a block that doesn't match the request (its slot or RANDAO reveal), one inconsistent
-// with itself (an envelope for another block, a self-build whose bid carries a value), and a malformed response
-// (a required header missing, a value header that isn't a decimal integer); the next beacon node is then asked.
-// Asking them in turn rather than through the multi client keeps such a refusal from penalizing the beacon
-// node for the node's other calls. go-eth2-client's checks of a bid against the builder config are skipped:
-// the beacon node applies that config when it picks a bid, and the node takes the first block it gets without
-// comparing values, so a refused bid could only cost the proposal.
+// Every beacon node is asked at once, each with its own timeout, and the first usable block is returned: a
+// slow or hung beacon node delays the proposal only when no other one answers. Unlike GetBeaconBlock,
+// nothing waits to compare the blocks: neither their value nor the configured order decides which one is
+// used, so a self-build can win over another beacon node's builder bid (#3227).
+//
+// A block is unusable, and its beacon node counts as failed, when it is a self-build without its payload or
+// go-eth2-client refuses it: a block that doesn't match the request (its slot or RANDAO reveal), one
+// inconsistent with itself (an envelope for another block, a self-build whose bid carries a value), or a
+// malformed response (a required header missing, a value header that isn't a decimal integer). Each beacon
+// client is asked directly rather than through the multi client, so that a refusal doesn't penalize the
+// beacon node for the node's other calls. go-eth2-client's checks of a bid against the builder config are
+// skipped: the beacon node applies that config when it picks a bid, and the blocks aren't compared by value,
+// so a refused bid could only cost the proposal.
 func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
 	if builderConfig == nil {
 		builderConfig = gloas.NeutralProduceBuilderConfig()
@@ -41,7 +46,8 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 	copy(opts.RandaoReveal[:], randao)
 	copy(opts.Graffiti[:], graffiti)
 
-	return firstClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
+	// The requests share opts, which EPBSProposal only reads.
+	return fastestClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
 		resp, err := client.EPBSProposal(ctx, opts)
 		if err != nil {
 			return nil, err
@@ -76,16 +82,23 @@ func (gc *GoClient) SubmitGloasBeaconBlock(ctx context.Context, block *gloas.Sig
 }
 
 // producedBlock reads an EPBSProposal response: the block, with the envelope contents when the payload is
-// included, and the winning builder's Eth-Builder-Url, empty for a self-build or a p2p bid.
+// included, and the winning builder's Eth-Builder-Url, empty for a self-build or a p2p bid. It fails on a
+// self-build that came without its payload, which the proposer runner can't propose.
 func producedBlock(resp *api.Response[*api.VersionedEPBSProposal]) (*gloas.ProducedBlock, error) {
 	if resp == nil || resp.Data == nil {
 		return nil, errors.New("no gloas proposal in response")
 	}
 	proposal := resp.Data
 	produced := &gloas.ProducedBlock{BuilderURL: responseHeader(resp.Metadata, "Eth-Builder-Url")}
-	// go-eth2-client fills the one arm Eth-Execution-Payload-Included selects: Gloas or GloasContents.
+	// go-eth2-client fills the one arm Eth-Execution-Payload-Included selects, Gloas or GloasContents, and has
+	// checked that the block carries a bid.
 	if !proposal.ExecutionPayloadIncluded {
 		produced.Block = proposal.Gloas
+		// The payload was asked for, and go-eth2-client doesn't check that it came: only a builder's bid comes
+		// without one.
+		if produced.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex == gloas.BuilderIndexSelfBuild {
+			return nil, errors.New("self-build block without its payload")
+		}
 		return produced, nil
 	}
 	contents := proposal.GloasContents

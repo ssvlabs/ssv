@@ -77,16 +77,27 @@ gossip any. A cluster that prefers its own local build instead sets a knobs-only
 
 Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse v8.3.0, Prysm v7.2.0, Teku
 26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
-404/405, and the node moves on to its next beacon node.
+404/405 and produces no block.
 
 The node requests the block through go-eth2-client, which refuses a block that doesn't match the request (its
 slot or RANDAO reveal), one inconsistent with itself (a payload envelope for another block, a self-built block
 whose bid carries a value) and a malformed response (a required header missing, a value header that isn't a
-decimal integer), so the node moves on to its next beacon node as well. Neither the node nor go-eth2-client
-checks the bid against this config. The beacon node applies `MinBid`, `MaxExecutionPayment` and
-`BuilderBoostFactor` when it picks a bid, and the node proposes the block it returns, so a bid below its
-`MinBid` can still be proposed: Lighthouse returns one when its own build fails and no bid reaches the
-minimum.
+decimal integer). Neither the node nor go-eth2-client checks the bid against this config. The beacon node
+applies `MinBid`, `MaxExecutionPayment` and `BuilderBoostFactor` when it picks a bid, and the node proposes
+the block it returns, so a bid below its `MinBid` can still be proposed: Lighthouse returns one when its own
+build fails and no bid reaches the minimum.
+
+An operator with several beacon nodes sends the request to all of them at once and uses the first block that
+passes these checks and, if self-built, comes with its payload, so a beacon node that is slow, down, too old
+for the POST or returning a refused block doesn't delay the proposal. The order of the beacon nodes plays no
+part and the blocks aren't compared: a self-built block that arrives first is used, even when another beacon
+node would have returned a builder's bid ([issue #3227](https://github.com/ssvlabs/ssv/issues/3227)).
+
+With `Builders` configured, each of those beacon nodes contacts the builders, with the same per-slot auth. A
+beacon node that gets no bid, because it can't reach a builder or the builder turns down the repeated
+request, self-builds and can answer first. So for a builder's bids to be used, every one of the operator's
+beacon nodes has to be able to get them. The `fastest client result` debug log names the beacon node whose
+block was used.
 
 ### MEV-Boost and commit-boost after Gloas
 
