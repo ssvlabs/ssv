@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
@@ -46,6 +47,13 @@ func (c *ethClient) HeaderByNumber(ctx context.Context, blockNumber *big.Int) (*
 	defer cancel()
 
 	return c.client.HeaderByNumber(reqCtx, blockNumber)
+}
+
+func (c *ethClient) HeaderByHash(ctx context.Context, hash ethcommon.Hash) (*ethtypes.Header, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.reqTimeout)
+	defer cancel()
+
+	return c.client.HeaderByHash(reqCtx, hash)
 }
 
 func (c *ethClient) SubscribeFilterLogs(ctx context.Context, q ethereum.FilterQuery, ch chan<- ethtypes.Log) (ethereum.Subscription, error) {

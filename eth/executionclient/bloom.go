@@ -21,13 +21,17 @@ import (
 // This is a block-level check only — it assumes all-or-nothing drops (an entire block's
 // logs are missing). Partial drops (some logs present, some missing within the same block)
 // have not been observed and are not handled here.
-func (ec *ExecutionClient) verifyLogsWithBloom(ctx context.Context, logs []ethtypes.Log, fromBlock, toBlock uint64) ([]ethtypes.Log, error) {
+//
+// It also returns the timestamp of every block it fetched the header of, which is every block in the range
+// that came back without logs.
+func (ec *ExecutionClient) verifyLogsWithBloom(ctx context.Context, logs []ethtypes.Log, fromBlock, toBlock uint64) ([]ethtypes.Log, map[uint64]uint64, error) {
 	// Build a set of blocks that already have logs in the result.
 	blocksWithLogs := make(map[uint64]bool)
 	for i := range logs {
 		blocksWithLogs[logs[i].BlockNumber] = true
 	}
 
+	timestamps := make(map[uint64]uint64)
 	recovered := false
 	for blockNum := fromBlock; blockNum <= toBlock; blockNum++ {
 		if blocksWithLogs[blockNum] {
@@ -36,8 +40,9 @@ func (ec *ExecutionClient) verifyLogsWithBloom(ctx context.Context, logs []ethty
 
 		header, err := ec.HeaderByNumber(ctx, new(big.Int).SetUint64(blockNum))
 		if err != nil {
-			return nil, fmt.Errorf("bloom check: fetch header for block %d: %w", blockNum, err)
+			return nil, nil, fmt.Errorf("bloom check: fetch header for block %d: %w", blockNum, err)
 		}
+		timestamps[blockNum] = header.Time
 
 		if !header.Bloom.Test(ec.contractAddress.Bytes()) {
 			continue // bloom says no SSV events in this block — genuine empty
@@ -56,7 +61,7 @@ func (ec *ExecutionClient) verifyLogsWithBloom(ctx context.Context, logs []ethty
 
 		blockLogs, err := ec.retryBlockLogs(ctx, blockNum)
 		if err != nil {
-			return nil, fmt.Errorf("bloom check: retry block %d logs: %w", blockNum, err)
+			return nil, nil, fmt.Errorf("bloom check: retry block %d logs: %w", blockNum, err)
 		}
 
 		if len(blockLogs) > 0 {
@@ -85,7 +90,7 @@ func (ec *ExecutionClient) verifyLogsWithBloom(ctx context.Context, logs []ethty
 		sortLogsCanonical(logs)
 	}
 
-	return logs, nil
+	return logs, timestamps, nil
 }
 
 // retryBlockLogs retries FilterLogs for a single block up to DefaultBloomRetryAttempts times

@@ -580,8 +580,15 @@ func (eh *EventHandler) handleFeeRecipientAddressUpdated(txn basedb.Txn, event *
 
 	feeRecipient := bellatrix.ExecutionAddress(event.RecipientAddress)
 
-	// Save or update fee recipient (handles all logic internally)
-	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient)
+	// The block's timestamp decides which proposer preferences the change applies to (SIP-94 §5), so operators
+	// must agree on it. The execution client fills it in with the logs of recent blocks. An event that comes
+	// without one (from an older block, or a local event) is recorded at the time of the owner's last recorded
+	// change (see registrystorage.EventBlock), which gives the same answers for the cutoffs in use.
+	block := registrystorage.EventBlock{Number: event.Raw.BlockNumber, Timestamp: event.Raw.BlockTimestamp}
+
+	// Save or update fee recipient. Within the block's transaction the change is written once per owner, when
+	// the block is done (see processBlockEvents).
+	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient, block)
 	if err != nil {
 		return false, fmt.Errorf("could not save recipient data: %w", err)
 	}

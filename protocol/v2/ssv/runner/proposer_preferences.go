@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"go.uber.org/zap"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
@@ -66,7 +69,7 @@ const maxPendingRootsPerSigner = gloas.MaxProposerPreferencesDistinctRoots + glo
 type ProposerPreferencesRunnerOptions struct {
 	BaseRunnerOptions
 
-	FeeRecipientProvider feeRecipientProvider
+	FeeRecipientProvider cutoffFeeRecipientProvider
 	GasLimit             uint64
 
 	// Builders is the cluster's direct-builder config (validated at startup): for each entry the slot
@@ -364,7 +367,7 @@ type proposerPreferencesSlotRunner struct {
 	network              protocolp2p.Network
 	signer               ekm.BeaconSigner
 	operatorSigner       ssvtypes.OperatorSigner
-	feeRecipientProvider feeRecipientProvider
+	feeRecipientProvider cutoffFeeRecipientProvider
 	gasLimit             uint64
 
 	// proposerPreferences is the operator's frozen observation for this proposal slot: the preference
@@ -547,6 +550,23 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 		logger.Warn("proposer preferences: could not rebuild preferences, keeping the one already broadcast",
 			fields.Slot(proposalSlot), zap.Error(err))
 		preferences = r.broadcastPreferences
+	case errors.Is(err, registrystorage.ErrFeeRecipientEventsNotCovered):
+		// Not a failure: this operator's contract events lag the cutoff, so it can't tell yet which fee
+		// recipient its peers sign. The scheduler emits the slot again once the events are past the cutoff,
+		// and that emission takes the slot over and signs. Until then the duty stays open with no preference
+		// frozen: the request-auth round above went out, and peers' preference partials wait in the stash.
+		logger.Info("proposer preferences not signed yet: contract events are not processed past the fee recipient cutoff",
+			fields.Slot(proposalSlot), zap.Error(err))
+		return nil
+	case errors.Is(err, registrystorage.ErrFeeRecipientUnknown):
+		// Not a failure either: the fee recipient history was rebuilt after a version that kept none processed
+		// blocks, and the owner's value as of this cutoff is unknown. This operator abstains rather than sign a
+		// value its peers may not. No later emission can change that, so the duty concludes; the request-auth
+		// round above is unaffected.
+		logger.Info("proposer preferences not signed: the fee recipient as of the cutoff is unknown after the history was rebuilt",
+			fields.Slot(proposalSlot), zap.Error(err))
+		r.markDutyNotRequired()
+		return nil
 	default:
 		// Building hits the beacon node (dependent-root fetch) and validator config (fee recipient);
 		// a failure there is operational, so record a failed duty to surface it in metrics.
@@ -599,19 +619,32 @@ func (r *proposerPreferencesSlotRunner) executeDuty(ctx context.Context, logger 
 }
 
 // buildProposerPreferences assembles the preference for the proposal slot from this operator's own
-// view: fee recipient from validator config, target gas limit per proposerPreferencesGasLimit,
-// and the dependent_root of the proposer duties for the proposal slot's epoch — the seed that fixed
-// this proposal assignment (SIP #94 §5), fetched per-operator so convergence is over identical roots.
+// view: the target gas limit per proposerPreferencesGasLimit, the owner's fee recipient as of the proposal
+// epoch's cutoff, and the dependent_root of the proposer duties for the proposal slot's epoch — the seed that
+// fixed this proposal assignment (SIP #94 §5), fetched per-operator so convergence is over identical roots.
+//
+// The fee recipient is not the current one: operators process the contract's events at their own pace, so
+// around an update they would sign different preferences and miss quorum, and gossip keeps only the first
+// preference per (dependent_root, proposal_slot). The cutoff is a function of the proposal epoch, so every
+// operator, and every re-emission for the slot, reads the same value; an update after it applies from the
+// first epoch whose cutoff includes it. The read fails until the events are processed past the cutoff
+// (ErrFeeRecipientEventsNotCovered): the scheduler emits the epoch when it is due whether or not they are, and
+// once more when they are, so an operator that lags signs late rather than signing another value.
 func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Context, logger *zap.Logger, proposalSlot phase0.Slot) (*gloas.ProposerPreferences, error) {
 	validatorPubKey := r.GetShare().ValidatorPubKey
+	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
 
-	feeRecipient, err := r.feeRecipientProvider.GetFeeRecipient(validatorPubKey)
+	if r.feeRecipientProvider == nil {
+		return nil, fmt.Errorf("no fee recipient provider")
+	}
+	cutoff := r.NetworkConfig.ProposerPreferencesFeeRecipientCutoff(epoch)
+	feeRecipient, err := r.feeRecipientProvider.GetFeeRecipientAt(validatorPubKey, cutoff)
 	if err != nil {
-		return nil, fmt.Errorf("could not get fee recipient for validator %x: %w", validatorPubKey, err)
+		return nil, fmt.Errorf("could not get fee recipient for validator %x as of %d: %w", validatorPubKey, cutoff, err)
 	}
 
-	epoch := r.NetworkConfig.EstimatedEpochAtSlot(proposalSlot)
 	gasLimit := proposerPreferencesGasLimit(logger, r.NetworkConfig.SSV, r.gasLimit, epoch)
+
 	dependentRoot, err := r.beacon.ProposerDutiesDependentRoot(ctx, epoch)
 	if err != nil {
 		// The scheduler emitted this duty moments ago under a root it fetched through the same beacon
@@ -627,14 +660,14 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		dependentRoot = last
 	}
 
-	// KNOWN ISSUE (SIP-94 §5 publish-finality — pending): dependent_root/fee_recipient/target_gas_limit are
-	// read here at emit time and the preference is published once pre-consensus quorum is reached, with no
-	// guard holding publication until they are final. A reorg that changes dependent_root is handled — the
+	// The inputs are final when read here: the scheduler emits an epoch only once its dependent_root block has
+	// settled, the fee recipient read above succeeds only once the contract events are processed past the
+	// cutoff, and target_gas_limit is config. A later reorg that changes dependent_root is handled — the
 	// scheduler re-emits only on a real change and message validation admits the new signing root — but a
-	// preference already published under a soon-to-change root is not retracted. Low severity (reorg-gated,
-	// §5 is observational); add a finality hold only if it bites on devnet.
+	// preference already published under the old root is not retracted (it is a different gossip key, so it
+	// doesn't block the new one).
 	//
-	// Likewise, a re-emission that can't build its preference keeps the one already broadcast (executeDuty):
+	// A re-emission that can't build its preference keeps the one already broadcast (executeDuty):
 	// if a dependent_root change triggered it, that preference is stale, peers converge on the new root without
 	// this operator, and the duty is reported stuck at the proposal slot.
 	return &gloas.ProposerPreferences{
@@ -644,6 +677,13 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 		FeeRecipient:   feeRecipient,
 		TargetGasLimit: gasLimit,
 	}, nil
+}
+
+// cutoffFeeRecipientProvider gives a validator's fee recipient as of a cutoff (a Unix timestamp): the one its
+// owner had set by the last FeeRecipientAddressUpdated event at or before it. It fails, with
+// registrystorage.ErrFeeRecipientEventsNotCovered, while the contract events aren't processed past the cutoff.
+type cutoffFeeRecipientProvider interface {
+	GetFeeRecipientAt(validatorPK spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error)
 }
 
 // Where a proposer preference's target gas limit came from, for logs.

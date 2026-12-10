@@ -108,21 +108,28 @@ func New(logger *zap.Logger, opts Options, exporterOpts exporterconfig.Options, 
 			schedulerBeacon = duties.NewPrefetchingBeacon(logger, opts.BeaconNode, opts.NetworkConfig.Beacon, opts.ValidatorStore)
 		}
 
+		// Without the registry storage there are no contract events to wait for, so nothing is held back.
+		var feeRecipientEventCoverage func() uint64
+		if registryStorage := opts.ValidatorOptions.RegistryStorage; registryStorage != nil {
+			feeRecipientEventCoverage = registryStorage.FeeRecipientEventCoverage
+		}
+
 		dutyScheduler = duties.NewScheduler(logger, &duties.SchedulerOptions{
-			Ctx:                     opts.Context,
-			BeaconNode:              schedulerBeacon,
-			ExecutionClient:         opts.ExecutionClient,
-			NetworkConfig:           opts.NetworkConfig,
-			ValidatorProvider:       validatorProvider,
-			ValidatorController:     opts.ValidatorController,
-			DutyExecutor:            dutyExecutor,
-			IndicesChgCh:            opts.ValidatorController.IndicesChangeChan(),
-			ValidatorRegistrationCh: opts.ValidatorController.ValidatorRegistrationChan(),
-			ValidatorExitCh:         opts.ValidatorController.ValidatorExitChan(),
-			DutyStore:               opts.DutyStore,
-			SlotTickerProvider:      slotTickerProvider,
-			P2PNetwork:              opts.P2PNetwork,
-			ExporterMode:            exporterOpts.Enabled,
+			Ctx:                       opts.Context,
+			BeaconNode:                schedulerBeacon,
+			ExecutionClient:           opts.ExecutionClient,
+			NetworkConfig:             opts.NetworkConfig,
+			ValidatorProvider:         validatorProvider,
+			ValidatorController:       opts.ValidatorController,
+			DutyExecutor:              dutyExecutor,
+			FeeRecipientEventCoverage: feeRecipientEventCoverage,
+			IndicesChgCh:              opts.ValidatorController.IndicesChangeChan(),
+			ValidatorRegistrationCh:   opts.ValidatorController.ValidatorRegistrationChan(),
+			ValidatorExitCh:           opts.ValidatorController.ValidatorExitChan(),
+			DutyStore:                 opts.DutyStore,
+			SlotTickerProvider:        slotTickerProvider,
+			P2PNetwork:                opts.P2PNetwork,
+			ExporterMode:              exporterOpts.Enabled,
 		})
 	}
 

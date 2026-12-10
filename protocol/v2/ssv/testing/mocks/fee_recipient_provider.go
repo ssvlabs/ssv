@@ -12,3 +12,8 @@ type FeeRecipientProvider struct {
 func (m *FeeRecipientProvider) GetFeeRecipient(validatorPK spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
 	return spectestingutils.TestingFeeRecipient, nil
 }
+
+// GetFeeRecipientAt returns the same fee recipient at every cutoff.
+func (m *FeeRecipientProvider) GetFeeRecipientAt(validatorPK spectypes.ValidatorPK, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	return spectestingutils.TestingFeeRecipient, nil
+}

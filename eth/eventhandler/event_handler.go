@@ -72,6 +72,10 @@ type EventHandler struct {
 
 	fullNode bool
 	logger   *zap.Logger
+
+	// feeRecipientBackfillRetryDelay is how long BackfillFeeRecipientHistory waits for an execution client
+	// that is behind the last processed block before it tries again.
+	feeRecipientBackfillRetryDelay time.Duration
 }
 
 func New(
@@ -93,6 +97,8 @@ func New(
 		keyManager:          keyManager,
 		doppelgangerHandler: doppelgangerHandler,
 		logger:              zap.NewNop(),
+
+		feeRecipientBackfillRetryDelay: 5 * time.Second,
 	}
 
 	for _, opt := range opts {
@@ -171,6 +177,9 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 
 	var tasks []Task
 	for _, log := range block.Logs {
+		if log.BlockTimestamp == 0 {
+			log.BlockTimestamp = block.Timestamp
+		}
 		task, err := eh.processEvent(ctx, txn, log)
 		if err != nil {
 			return nil, err
@@ -180,12 +189,24 @@ func (eh *EventHandler) processBlockEvents(ctx context.Context, block executionc
 		}
 	}
 
+	// The block's fee recipient changes are written once per owner, however many events it has.
+	if err := eh.nodeStorage.FlushRecipientData(txn); err != nil {
+		return nil, fmt.Errorf("write fee recipients: %w", err)
+	}
+
 	if err := eh.nodeStorage.SaveLastProcessedBlock(txn, new(big.Int).SetUint64(block.BlockNumber)); err != nil {
 		return nil, fmt.Errorf("set last processed block: %w", err)
 	}
 
 	if err := txn.Commit(); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
+	}
+
+	// Blocks are processed in order, so every fee recipient event up to this block is now applied: proposer
+	// preferences whose fee recipient cutoff precedes its timestamp may be signed (SIP-94 §5). A block
+	// without a known timestamp leaves the coverage where it was.
+	if block.Timestamp != 0 {
+		eh.nodeStorage.SetFeeRecipientEventCoverage(block.Timestamp)
 	}
 
 	return tasks, nil
@@ -459,6 +480,10 @@ func (eh *EventHandler) HandleLocalEvents(ctx context.Context, localEvents []loc
 		if err := eh.processLocalEvent(ctx, txn, event); err != nil {
 			return fmt.Errorf("process local event: %w", err)
 		}
+	}
+
+	if err := eh.nodeStorage.FlushRecipientData(txn); err != nil {
+		return fmt.Errorf("write fee recipients: %w", err)
 	}
 
 	if err := txn.Commit(); err != nil {

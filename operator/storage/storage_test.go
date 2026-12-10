@@ -167,7 +167,7 @@ func TestDropRegistryData(t *testing.T) {
 	for _, owner := range recipientOwners {
 		var fr bellatrix.ExecutionAddress
 		copy(fr[:], append([]byte{1}, owner[:]...))
-		_, err := storage.SaveRecipientData(nil, owner, fr)
+		_, err := storage.SaveRecipientData(nil, owner, fr, registrystorage.EventBlock{})
 		require.NoError(t, err)
 	}
 
@@ -387,7 +387,7 @@ func Test_NonceBumping(t *testing.T) {
 	var fr bellatrix.ExecutionAddress
 	copy(fr[:], append([]byte{1}, owner[:]...))
 
-	_, err = operatorStorage.SaveRecipientData(nil, owner, fr)
+	_, err = operatorStorage.SaveRecipientData(nil, owner, fr, registrystorage.EventBlock{})
 	require.NoError(t, err)
 
 	// Check that fee recipient was saved
