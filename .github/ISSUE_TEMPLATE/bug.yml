@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         > [!WARNING]
-        > **Security vulnerability?** Do not open an issue. Report it privately through the [SSV Network bug bounty on Immunefi](https://immunefi.com/bug-bounty/ssvnetwork/).
+        > **Security vulnerability?** Do not open an issue. Follow [SECURITY.md](https://github.com/ssvlabs/.github/blob/main/SECURITY.md) to report it privately.
   - type: textarea
     id: what-happened
     attributes:

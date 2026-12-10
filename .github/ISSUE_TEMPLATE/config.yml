@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://immunefi.com/bug-bounty/ssvnetwork/
-    about: Do not open a public issue. Report it privately through the SSV Network bug bounty on Immunefi.
+    url: https://github.com/ssvlabs/.github/blob/main/SECURITY.md
+    about: Do not open a public issue. Read how to report a vulnerability privately.
