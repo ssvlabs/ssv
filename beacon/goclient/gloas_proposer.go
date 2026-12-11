@@ -5,11 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"go.uber.org/zap"
 
+	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
@@ -22,7 +25,8 @@ import (
 // Every beacon node is asked at once, each with its own timeout, and the first usable block is returned: a
 // slow or hung beacon node delays the proposal only when no other one answers. Unlike GetBeaconBlock,
 // nothing waits to compare the blocks: neither their value nor the configured order decides which one is
-// used, so a self-build can win over another beacon node's builder bid (#3227).
+// used, so a self-build can win over another beacon node's builder bid (#3227). The beacon node whose block is
+// used is logged at debug, to trace an unexpected self-build to its source.
 //
 // A block is unusable, and its beacon node counts as failed, when it is a self-build without its payload or
 // go-eth2-client refuses it: a block that doesn't match the request (its slot or RANDAO reveal), one
@@ -46,14 +50,28 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 	copy(opts.RandaoReveal[:], randao)
 	copy(opts.Graffiti[:], graffiti)
 
+	start := time.Now()
 	// The requests share opts, which EPBSProposal only reads.
-	return fastestClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
+	produced, client, err := fastestClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
 		resp, err := client.EPBSProposal(ctx, opts)
 		if err != nil {
 			return nil, err
 		}
 		return producedBlock(resp)
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	// go-eth2-client has checked that the block carries a bid.
+	selfBuild := produced.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex == gloas.BuilderIndexSelfBuild
+	gc.log.Debug("selected fastest gloas proposal",
+		fields.Slot(slot),
+		zap.String("client_addr", client.Address()),
+		zap.Bool("self_build", selfBuild),
+		fields.Took(time.Since(start)),
+	)
+	return produced, nil
 }
 
 // SubmitGloasBeaconBlock publishes a signed Gloas (ePBS) block to all configured beacon nodes concurrently,
