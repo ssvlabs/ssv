@@ -39,7 +39,7 @@ func TestRecordValidatorStatusCounts_ResetsStatusesThatDropToZero(t *testing.T) 
 	gauge, err := provider.Meter("test").Int64Gauge("test_validators_per_status")
 	require.NoError(t, err)
 
-	// First tick: 3 validators pending, 2 active, and every one of them counted as participating.
+	// First tick: 3 validators pending, 2 active, and the 2 active ones counted as participating.
 	recordValidatorStatusCounts(t.Context(), gauge, map[validatorStatus]uint32{
 		statusPending:       3,
 		statusActive:        2,
@@ -62,9 +62,8 @@ func TestRecordValidatorStatusCounts_ResetsStatusesThatDropToZero(t *testing.T) 
 	// Third tick: the operator has no validators left. Nothing may keep its old count.
 	recordValidatorStatusCounts(t.Context(), gauge, nil)
 	got = collectStatusGauge(t, reader, "test_validators_per_status")
-	for _, status := range allValidatorStatuses {
-		v, ok := got[string(status)]
-		require.True(t, ok, "status %q was not recorded", status)
-		require.Zero(t, v, "status %q", status)
-	}
+	require.Equal(t, map[string]int64{
+		"attesting": 0, "participating": 0, "not_found": 0, "active": 0, "slashed": 0,
+		"exiting": 0, "not_activated": 0, "pending": 0, "no_index": 0, "unknown": 0,
+	}, got)
 }
