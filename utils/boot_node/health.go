@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,9 +25,13 @@ const (
 	// bootHealthSamplePeriod is how often the routing table is sampled (see
 	// sample).
 	bootHealthSamplePeriod = time.Second
+
+	// bootHealthLogInterval rate-limits each health log line: /healthz is
+	// public, so its probe rate must not set the log volume.
+	bootHealthLogInterval = time.Minute
 )
 
-// nodeLister is the slice of discovery.Listener the health check needs.
+// nodeLister is the slice of discovery.Listener that /healthz and /p2p need.
 type nodeLister interface {
 	AllNodes() []*enode.Node
 }
@@ -54,6 +59,9 @@ type bootNodeHealth struct {
 	// Table state as of the last sample; written by sample, read by check.
 	tablePopulated atomic.Bool
 	lastNonEmpty   atomic.Int64 // unix nanos of the last sample with a non-empty table
+
+	unhealthyLog    logLimiter // handler's failed-probe warning
+	emptyDrainedLog logLimiter // check's empty-but-drained error
 }
 
 func newBootNodeHealth(logger *zap.Logger, lister nodeLister, socket socketDrainState) *bootNodeHealth {
@@ -108,10 +116,10 @@ func (h *bootNodeHealth) sample() {
 //   - undrained (never read, or read then gone stale): fail closed. Nothing
 //     arrives or the read path is dead, and a restart may recover it; this is
 //     the definitional boot-node failure (#2979).
-//   - drained: healthy, with an error log. Packets arrive and are read, yet
-//     none completes a handshake into the table: a config mismatch (e.g.
-//     DiscoveryProtocolID) a restart can't fix, and failing would crash-loop
-//     the pod and take /p2p down with it.
+//   - drained: healthy, with a rate-limited error log. Packets arrive and are
+//     read, yet none completes a handshake into the table: a config mismatch
+//     (e.g. DiscoveryProtocolID) a restart can't fix, and failing would
+//     crash-loop the pod and take /p2p down with it.
 //
 // Accepted blind spot: a table populated from persistent-DB seeds while the
 // socket has never been read. Revalidation normally ages such seeds out,
@@ -125,13 +133,16 @@ func (h *bootNodeHealth) check() error {
 		}
 		return nil
 	}
-	emptyFor := h.now().Sub(time.Unix(0, h.lastNonEmpty.Load()))
+	now := h.now()
+	emptyFor := now.Sub(time.Unix(0, h.lastNonEmpty.Load()))
 	if emptyFor <= h.emptyTableGrace {
 		return nil
 	}
 	if age, everRead := h.socket.ReadStaleness(); everRead && age <= h.readStaleGrace {
-		h.logger.Error("discv5 routing table empty past grace while socket is drained: a restart cannot fix this, check DiscoveryProtocolID/network config against the fleet",
-			zap.Duration("empty_for", emptyFor), zap.Duration("read_age", age))
+		if notLogged, ok := h.emptyDrainedLog.allow(now); ok {
+			h.logger.Error("discv5 routing table empty past grace while socket is drained: a restart cannot fix this, check DiscoveryProtocolID/network config against the fleet",
+				zap.Duration("empty_for", emptyFor), zap.Duration("read_age", age), zap.Uint64("probes_not_logged", notLogged))
+		}
 		return nil
 	}
 	return fmt.Errorf("discv5 routing table empty for >%s and socket undrained", h.emptyTableGrace)
@@ -139,14 +150,38 @@ func (h *bootNodeHealth) check() error {
 
 // handler serves /healthz. It is reachable on the ENR-advertised TCP port, so it
 // stays cheap and opaque: it reads sampled state only and returns a fixed body,
-// logging the reason instead.
+// logging the reason instead, at most once per bootHealthLogInterval.
 func (h *bootNodeHealth) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		if err := h.check(); err != nil {
-			h.logger.Warn("healthz check failed", zap.Error(err))
+			if notLogged, ok := h.unhealthyLog.allow(h.now()); ok {
+				h.logger.Warn("healthz check failed", zap.Error(err), zap.Uint64("probes_not_logged", notLogged))
+			}
 			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = w.Write([]byte("ok"))
 	}
+}
+
+// logLimiter lets a log line through at most once per bootHealthLogInterval,
+// counting the occurrences it holds back in between.
+type logLimiter struct {
+	mu        sync.Mutex
+	last      time.Time
+	notLogged uint64
+}
+
+// allow reports whether to log at now and, if so, how many occurrences were
+// held back since the previous line.
+func (l *logLimiter) allow(now time.Time) (notLogged uint64, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.last) < bootHealthLogInterval {
+		l.notLogged++
+		return 0, false
+	}
+	l.last = now
+	notLogged, l.notLogged = l.notLogged, 0
+	return notLogged, true
 }
