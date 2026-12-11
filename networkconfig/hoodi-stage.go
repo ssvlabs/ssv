@@ -26,7 +26,7 @@ var HoodiStageSSV = &SSV{
 		Boole: math.MaxUint64,
 		// Stage runs on the Hoodi chain, so it forks with Hoodi at its Gloas fork epoch
 		// (GLOAS_FORK_EPOCH), 2026-12-15 19:12:24 UTC.
-		Glamsterdam: &GlamsterdamFork{Epoch: 143616},
+		Glamsterdam: &GlamsterdamFork{Epoch: 142858},
 	},
 	GasLimitSchedule: HoodiGasLimitSchedule, // stage runs on the Hoodi chain
 }
