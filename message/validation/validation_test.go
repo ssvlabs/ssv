@@ -2383,21 +2383,26 @@ func Test_ValidateSSVMessage(t *testing.T) {
 	})
 
 	// A justification is embedded without full data (ssv-spec#673). One that carries it is ignored, not rejected,
-	// until all nodes enforce the rule, and only once every rejecting rule has passed: a message that breaks one is
-	// rejected as it would be without the full data.
+	// until all nodes enforce the rule, and only once every rejecting semantic rule has passed: a message that breaks
+	// one is rejected as it would be without the full data.
 	t.Run("justification with full data", func(t *testing.T) {
 		slot := netCfg.FirstSlotAtEpoch(1)
 
-		withFullData := func(msgType specqbft.MessageType) []byte {
+		encodeJustification := func(msgType specqbft.MessageType, withFullData bool) []byte {
 			justification := generateSignedMessage(ks, committeeIdentifier, slot, func(justMsg *specqbft.Message) {
 				justMsg.MsgType = msgType
 			})
+			if !withFullData {
+				justification.FullData = nil
+			}
 			encoded, err := justification.MarshalSSZ() // keeps the full data MarshalJustifications strips
 			require.NoError(t, err)
 			return encoded
 		}
-		prepare := withFullData(specqbft.PrepareMsgType)
-		roundChange := withFullData(specqbft.RoundChangeMsgType)
+		prepare := encodeJustification(specqbft.PrepareMsgType, true)
+		roundChange := encodeJustification(specqbft.RoundChangeMsgType, true)
+		cleanPrepare := encodeJustification(specqbft.PrepareMsgType, false)
+		cleanRoundChange := encodeJustification(specqbft.RoundChangeMsgType, false)
 		malformed := []byte{1}
 
 		tests := []struct {
@@ -2417,6 +2422,18 @@ func Test_ValidateSSVMessage(t *testing.T) {
 				name:                     "proposal with a round change justification",
 				msgType:                  specqbft.ProposalMsgType,
 				roundChangeJustification: [][]byte{roundChange},
+				want:                     ErrJustificationWithFullData,
+			},
+			{
+				name:                 "proposal with a prepare justification before a clean one",
+				msgType:              specqbft.ProposalMsgType,
+				prepareJustification: [][]byte{prepare, cleanPrepare},
+				want:                 ErrJustificationWithFullData,
+			},
+			{
+				name:                     "proposal with a round change justification before a clean one",
+				msgType:                  specqbft.ProposalMsgType,
+				roundChangeJustification: [][]byte{roundChange, cleanRoundChange},
 				want:                     ErrJustificationWithFullData,
 			},
 			{
