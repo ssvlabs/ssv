@@ -123,9 +123,9 @@ func (n *p2pNetwork) initCfg() error {
 	return nil
 }
 
-// IsBadPeer returns whether a peer is bad
+// IsBadPeer reports whether a peer is bad. A trusted peer never is, whatever its score.
 func (n *p2pNetwork) IsBadPeer(peerID peer.ID) bool {
-	if !n.isIdxSet.Load() {
+	if n.isTrustedPeer(peerID) || !n.isIdxSet.Load() {
 		return false
 	}
 	return n.idx.IsBad(peerID)
@@ -168,6 +168,10 @@ func (n *p2pNetwork) SetupHost() error {
 	}
 	n.host.Store(&h)
 	n.libConnManager = h.ConnManager()
+	// libp2p's connection manager trims connections on its own past its high watermark, skipping protected peers.
+	for id := range n.trustedPeers {
+		n.libConnManager.Protect(id, trustedPeerTag)
+	}
 
 	backoffFactory := libp2pdiscbackoff.NewExponentialDecorrelatedJitter(
 		backoffLow,
@@ -265,7 +269,7 @@ func (n *p2pNetwork) setupPeerServices() error {
 		networkFilter := connections.NetworkIDFilter(allowedDomains...)
 		return []connections.HandshakeFilter{
 			networkFilter,
-			connections.BadPeerFilter(n.idx),
+			connections.BadPeerFilter(n.IsBadPeer),
 		}
 	}
 
@@ -288,7 +292,7 @@ func (n *p2pNetwork) setupPeerServices() error {
 	h.SetStreamHandler(peers.NodeInfoProtocol, handshaker.Handler())
 	n.logger.Debug("handshaker is ready")
 
-	n.connHandler = connections.NewConnHandler(n.ctx, n.logger, handshaker, n.ActiveSubnets, n.idx, n.idx, n.idx, n.idx, n.discoveredPeersPool)
+	n.connHandler = connections.NewConnHandler(n.ctx, n.logger, handshaker, n.ActiveSubnets, n.idx, n.idx, n.idx, n.idx, n.discoveredPeersPool, n.isTrustedPeer)
 	h.Network().Notify(n.connHandler.Handle())
 	n.logger.Debug("connection handler is ready")
 
