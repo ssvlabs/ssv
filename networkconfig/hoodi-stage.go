@@ -8,11 +8,13 @@ import (
 )
 
 var HoodiStageSSV = &SSV{
-	Name:                 "hoodi-stage",
-	DomainType:           [4]byte{0x00, 0x00, 0x31, 0x14},
-	NextDomainType:       [4]byte{0x00, 0x00, 0x31, 0x15},
-	RegistrySyncOffset:   new(big.Int).SetInt64(1004),
-	RegistryContractAddr: ethcommon.HexToAddress("0xc07B3E9671f884FDa67E1e7D43d952E0e1369fd8"),
+	Name: "hoodi-stage",
+	// Changed from 0x00003114/0x00003115 with the move to a new registry contract: its operator IDs start again
+	// from 1, so nodes still on the previous contract, whose operators hold the same IDs, must not share a p2p network.
+	DomainType:           [4]byte{0x00, 0x00, 0x31, 0x16},
+	NextDomainType:       [4]byte{0x00, 0x00, 0x31, 0x17},
+	RegistrySyncOffset:   new(big.Int).SetInt64(4185889), // the contract's deployment block
+	RegistryContractAddr: ethcommon.HexToAddress("0xA1563c18f5d95E82c5BA0512416722EA8243Ae27"),
 	DiscoveryProtocolID:  [6]byte{'s', 's', 'v', 'd', 'v', '5'},
 	Bootnodes: []string{
 		// SSV Labs
