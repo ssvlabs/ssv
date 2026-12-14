@@ -366,12 +366,10 @@ func (s *VRSubmitter) Start(ctx context.Context) {
 	s.start(ctx, slotTicker)
 }
 
-// start periodically submits validator registrations of 2 types (in batches, 1 batch per slot):
-// - new validator registrations
-// - validator registrations that are relevant for the near future (targeting 10th epoch from now)
-// This allows us to keep the amount of registration submissions small and not having to worry
-// about pruning gc.registrations "cache" (since it might contain registrations for validators that
-// are no longer operating) while still submitting all validator-registrations that matter asap.
+// start submits, in one batch per slot, the registrations enqueued since the previous slot and, once per
+// epoch, the latest registration of each validator still attesting 10 epochs from now, in a slot picked by
+// a hash of its public key. Resubmitting only these keeps the batches small without pruning
+// s.registrations, which may still hold registrations of validators that no longer operate.
 func (s *VRSubmitter) start(ctx context.Context, ticker slotticker.SlotTicker) {
 	for {
 		select {

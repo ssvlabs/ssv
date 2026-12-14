@@ -199,13 +199,13 @@ func (r *proposerPreferencesSlotRunner) reconstructRequestAuth(ctx context.Conte
 	return nil
 }
 
-// submitBuilderPreferences forwards the reconstructed auth as the ahead-of-time per-builder preference
-// (beacon-APIs#630): one BuilderPreferencesEntry per builder sharing the auth, each carrying the
-// proposer pubkey, the builder URL, and the configured max-execution-payment cap. Every operator submits
-// via its own beacon node — the builder dedupes per proposer per slot. Best-effort: a failure never
-// disturbs the §5/auth flow, only its metric and log. The submit runs inline on the §5 message-queue
-// path; the wait is bounded by commonTimeout, per-validator, and epoch-ahead of the proposal, so it
-// stays off the critical path.
+// submitBuilderPreferences submits the reconstructed auth as the ahead-of-time builder preferences
+// (beacon-APIs#630): one BuilderPreferencesEntry per builder sharing the auth, carrying the proposer
+// pubkey, the builder URL and its MaxExecutionPayment cap. Every operator submits them through all of its
+// beacon nodes, which forward them to the builders; a builder dedupes them per proposer and slot.
+// Best-effort: a failure shows only in the metric and log, never in the §5/auth flow. It runs inline on
+// this validator's §5 message queue, but the wait is bounded by commonTimeout and comes an epoch ahead of
+// the proposal, so it stays off the critical path.
 func (r *proposerPreferencesSlotRunner) submitBuilderPreferences(ctx context.Context, logger *zap.Logger, signed *gloas.SignedBuilderRequestAuth, builders []*gloas.ResolvedBuilderEntry) {
 	pubkey := phase0.BLSPubKey(r.GetShare().ValidatorPubKey)
 	entries := make([]*gloas.BuilderPreferencesEntry, 0, len(builders))
