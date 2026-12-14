@@ -143,6 +143,8 @@ func (test *StartNewRunnerDutySpecTest) Run(t *testing.T, logger *zap.Logger) {
 type MultiStartNewRunnerDutySpecTest struct {
 	Name  string
 	Tests []*StartNewRunnerDutySpecTest
+	// Skipped are the cases the harness does not run.
+	Skipped []skippedSubtest
 }
 
 func (tests *MultiStartNewRunnerDutySpecTest) TestName() string {
@@ -157,6 +159,7 @@ func (tests *MultiStartNewRunnerDutySpecTest) Run(t *testing.T, logger *zap.Logg
 			test.RunAsPartOfMultiTest(t, logger)
 		})
 	}
+	reportSkippedSubtests(t, tests.Skipped, len(tests.Tests))
 }
 
 // overrideStateComparison overrides the post state comparison for all tests in the multi test

@@ -31,9 +31,7 @@ func runQBFTMappingTest(t *testing.T) {
 	require.NoError(t, err)
 
 	untypedTests := map[string]any{}
-	if err := json.Unmarshal(jsonTests, &untypedTests); err != nil {
-		panic(err.Error())
-	}
+	require.NoError(t, json.Unmarshal(jsonTests, &untypedTests))
 
 	for name, test := range untypedTests {
 		testName := strings.Split(name, "_")[1]
@@ -88,8 +86,8 @@ func runQBFTMappingTest(t *testing.T) {
 
 			t.Run(typedTest.TestName(), func(t *testing.T) {
 				t.Parallel()
-				// Build-tag split: the default build runs the spec's own struct, the alan_spec
-				// build drives our pre-Boole proposer selection against the Alan vectors.
+				// Build-tag split: the default build checks our proposer selection under the test network's
+				// fork schedule, the alan_spec build checks the pre-Boole one against the Alan vectors.
 				runRoundRobinSpecTest(t, typedTest)
 			})
 		case reflect.TypeFor[*timeout.SpecTest]().String():
@@ -119,7 +117,7 @@ func runQBFTMappingTest(t *testing.T) {
 			err = pre.Decode(preByts)
 			require.NoError(t, err)
 			typedTest.Pre = pre
-			t.Run(typedTest.Name, func(t *testing.T) { // using only spec struct so no need to run our version (TODO: check how we choose leader)
+			t.Run(typedTest.Name, func(t *testing.T) {
 				t.Parallel()
 				RunTimeout(t, typedTest)
 			})
