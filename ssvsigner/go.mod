@@ -20,7 +20,7 @@ require (
 	github.com/alecthomas/kong v1.8.1
 	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/carlmjohnson/requests v0.24.3
-	github.com/ethereum/go-ethereum v1.17.8
+	github.com/ethereum/go-ethereum v1.17.11
 	github.com/fasthttp/router v1.5.4
 	github.com/ferranbt/fastssz v1.0.0
 	github.com/google/uuid v1.6.0
@@ -44,6 +44,7 @@ require (
 
 require (
 	dario.cat/mergo v1.0.2 // indirect
+	github.com/0xPolygonHermez/zisk/ziskasm/lang/go v0.0.0-20261103142117-f557332704da // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20251001021608-1fe7b43fc4d6 // indirect
