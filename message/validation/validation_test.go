@@ -1572,10 +1572,9 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrNoDuty.Error())
 	})
 
-	// A node without duty data, such as a standard-mode exporter (it runs no duty scheduler), can't rule a proposal
-	// or sync committee contribution duty out, so it accepts and relays every message of the duty, in any slot.
-	// Ignoring them would make it a black hole for both roles: gossipsub forwards only accepted messages. Once the
-	// epoch and period are fetched without a duty for the validator, the same messages are ignored.
+	// A node without duty data (e.g. a standard-mode exporter, which runs no duty scheduler) accepts every message of a
+	// proposal or sync committee contribution duty, in any slot. Once the epoch and period are fetched without the
+	// duty, it ignores them.
 	t.Run("proposer and sync committee contribution messages without duty data", func(t *testing.T) {
 		const slot = spectestingutils.TestingDutySlot // not an epoch's first slot
 		receivedAt := netCfg.SlotStartTime(slot)
@@ -1618,6 +1617,40 @@ func Test_ValidateSSVMessage(t *testing.T) {
 				require.ErrorIs(t, err, ErrNoDuty)
 			})
 		}
+	})
+
+	// Without sync committee duties, a node can't rule out a member giving a small committee a duty in every slot, so
+	// it accepts the committee's duties past 2 per validator in an epoch. Once the period is fetched without a member,
+	// that limit holds.
+	t.Run("committee duties past 2 per validator without sync committee data", func(t *testing.T) {
+		testCommittee, ok := validatorStore.Committee(committeeID)
+		require.True(t, ok)
+		attestationLimit := 2 * len(testCommittee.Indices)
+		require.Less(t, attestationLimit, int(netCfg.SlotsPerEpoch))
+
+		epoch := phase0.Epoch(1)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		// sendDuties sends one duty in each of the epoch's first attestationLimit+1 slots.
+		sendDuties := func(ds *dutystore.Store) error {
+			validator := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
+			for i := range attestationLimit + 1 {
+				slot := netCfg.FirstSlotAtEpoch(epoch) + phase0.Slot(i)
+				prepare := generateSignedMessage(ks, committeeIdentifier, slot, func(qbftMessage *specqbft.Message) {
+					qbftMessage.MsgType = specqbft.PrepareMsgType
+				})
+				prepare.FullData = nil // a prepare carries no full data
+				if _, err := validator.handleSignedSSVMessage(context.Background(), prepare, topicID, peerID, netCfg.SlotStartTime(slot)); err != nil {
+					return fmt.Errorf("duty %d: %w", i+1, err)
+				}
+			}
+			return nil
+		}
+
+		require.NoError(t, sendDuties(dutystore.New()))
+
+		ds := dutystore.New()
+		ds.SyncCommittee.Set(netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch), nil)
+		require.ErrorIs(t, sendDuties(ds), ErrTooManyDutiesPerEpoch)
 	})
 
 	// Issue #3026: a RANDAO partial arriving a little before its slot — a transient clock error on the

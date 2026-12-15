@@ -201,9 +201,8 @@ func TestValidateBeaconDuty_SyncCommitteeContributionPeriodBoundary(t *testing.T
 	require.ErrorIs(t, validate(lastSlot+1, outgoing), ErrNoDuty)
 }
 
-// A sync committee contribution is ignored only once every period whose committee qualifies at the slot is
-// fetched and none lists the validator. A node without that data (e.g. a standard-mode exporter, which fetches
-// no duties) can't rule the duty out, so it accepts the message and relays it.
+// A sync committee contribution is ignored only when every period that qualifies at the slot is fetched and none
+// lists the validator; until then, the duty can't be ruled out.
 func TestValidateBeaconDuty_SyncCommitteeContributionUnfetchedPeriod(t *testing.T) {
 	netCfg := networkconfig.TestNetwork
 	const period = uint64(1)
@@ -220,8 +219,8 @@ func TestValidateBeaconDuty_SyncCommitteeContributionUnfetchedPeriod(t *testing.
 	require.NoError(t, validate(lastSlot-1, nonMember))
 	require.NoError(t, validate(lastSlot, nonMember))
 
-	// The outgoing period fetched: a non-member is ignored before the last slot. In the last slot the incoming
-	// committee qualifies too, and its period isn't fetched, so the message is accepted.
+	// Only the outgoing period fetched: a non-member is ignored, except in the last slot, where the unfetched
+	// incoming period qualifies too.
 	ds.SyncCommittee.Set(period, []dutystore.StoreSyncCommitteeDuty{
 		{ValidatorIndex: member, Duty: &eth2apiv1.SyncCommitteeDuty{ValidatorIndex: member}},
 	})
@@ -229,15 +228,14 @@ func TestValidateBeaconDuty_SyncCommitteeContributionUnfetchedPeriod(t *testing.
 	require.ErrorIs(t, validate(lastSlot-1, nonMember), ErrNoDuty)
 	require.NoError(t, validate(lastSlot, nonMember))
 
-	// Both periods fetched (the incoming one with no members): a non-member is ignored in the last slot too.
+	// Both periods fetched: a non-member is ignored in the last slot too.
 	ds.SyncCommittee.Set(period+1, nil)
 	require.ErrorIs(t, validate(lastSlot, nonMember), ErrNoDuty)
 	require.NoError(t, validate(lastSlot, member))
 }
 
-// A proposal duty message must reference a real proposer assignment for the validator once the slot's epoch is
-// fetched, an empty fetch included. An unfetched epoch is accepted at any of its slots, so a node without duty
-// data (e.g. a standard-mode exporter) relays every message of the duty, not only a RANDAO in an epoch's first slot.
+// A proposal duty message needs the validator's proposer duty once the epoch is fetched, even by a fetch that found
+// none. An unfetched epoch is accepted in any slot, not only for a RANDAO in its first.
 func TestValidateBeaconDuty_ProposerRequiresAssignmentOnceFetched(t *testing.T) {
 	netCfg := networkconfig.TestNetwork
 	const epoch = phase0.Epoch(5)
@@ -248,7 +246,7 @@ func TestValidateBeaconDuty_ProposerRequiresAssignmentOnceFetched(t *testing.T) 
 	ds.Proposer.Set(epoch, []dutystore.StoreDuty[eth2apiv1.ProposerDuty]{
 		{Slot: slot, ValidatorIndex: idx, Duty: &eth2apiv1.ProposerDuty{Slot: slot, ValidatorIndex: idx}},
 	})
-	ds.Proposer.Set(epoch+1, nil) // fetched, with no proposer among the node's validators
+	ds.Proposer.Set(epoch+1, nil) // fetched, none of the node's validators proposing
 	mv := &messageValidator{netCfg: netCfg, dutyStore: ds}
 	validate := func(slot phase0.Slot) error {
 		return mv.validateBeaconDuty(spectypes.RoleProposer, slot, []phase0.ValidatorIndex{idx})
@@ -292,6 +290,40 @@ func TestDutyLimit_CommitteeSyncPeriodBoundary(t *testing.T) {
 	// The next period's first epoch.
 	require.Equal(t, attestationOnly, limit(lastSlot+1, outgoing))
 	require.Equal(t, allSlots, limit(lastSlot+1, incoming))
+}
+
+// Until both of the epoch's sync committee periods are fetched, a small committee may have a member, and so a duty
+// in every slot: its limit is SlotsPerEpoch, not 2*V.
+func TestDutyLimit_CommitteeWithoutSyncCommitteeData(t *testing.T) {
+	netCfg := networkconfig.TestNetwork
+	const period = uint64(1)
+	msgID := ssvtestingutils.NewMsgID(spectypes.DomainType{}, make([]byte, 32), spectypes.RoleCommittee)
+	periodStart := netCfg.FirstSlotAtEpoch(netCfg.FirstEpochOfSyncPeriod(period))
+	lastSlot := netCfg.FirstSlotAtEpoch(netCfg.FirstEpochOfSyncPeriod(period+1)) - 1
+
+	ds := dutystore.New()
+	mv := &messageValidator{netCfg: netCfg, dutyStore: ds}
+	limit := func(slot phase0.Slot) uint64 {
+		limit, ok := mv.dutyLimit(msgID, slot, []phase0.ValidatorIndex{1})
+		require.True(t, ok)
+		return limit
+	}
+	allSlots := netCfg.SlotsPerEpoch
+	const attestationOnly = uint64(2) // 2*V, for a single validator
+
+	// Nothing fetched.
+	require.Equal(t, allSlots, limit(periodStart))
+	require.Equal(t, allSlots, limit(lastSlot))
+
+	// Only the current period fetched, without the validator: 2*V, except in the period's last epoch, where the
+	// unfetched incoming period counts too.
+	ds.SyncCommittee.Set(period, nil)
+	require.Equal(t, attestationOnly, limit(periodStart))
+	require.Equal(t, allSlots, limit(lastSlot))
+
+	// Both periods fetched without the validator.
+	ds.SyncCommittee.Set(period+1, nil)
+	require.Equal(t, attestationOnly, limit(lastSlot))
 }
 
 // A single-validator committee in the incoming sync committee can count three duties in a period's last epoch: two
