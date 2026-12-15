@@ -60,6 +60,15 @@ func (d *SyncCommitteeDuties) Duty(period uint64, validatorIndex phase0.Validato
 	return descriptor.Duty
 }
 
+// IsPeriodSet reports whether the period's duties have been fetched, a fetch that found none included.
+func (d *SyncCommitteeDuties) IsPeriodSet(period uint64) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	_, exists := d.m[period]
+	return exists
+}
+
 func (d *SyncCommitteeDuties) Set(period uint64, duties []StoreSyncCommitteeDuty) {
 	mapped := make(map[phase0.ValidatorIndex]StoreSyncCommitteeDuty)
 	for _, duty := range duties {

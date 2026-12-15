@@ -205,11 +205,18 @@ func (mv *messageValidator) inSyncCommittee(validatorIndex phase0.ValidatorIndex
 		otherPeriod != period && mv.dutyStore.SyncCommittee.Duty(otherPeriod, validatorIndex) != nil
 }
 
+// validateBeaconDuty checks a validator-role message against the beacon duties this node has fetched. Each
+// role's check ignores a message only when fetched duty data rules its duty out. A node without the data for
+// the slot can't tell, so it accepts: it hasn't fetched the slot's epoch (or period) yet, its fetch failed,
+// the data is already erased, or the node never fetches duties at all — a standard-mode exporter runs no duty
+// scheduler. Ignoring there would cost more than it saves: gossipsub forwards only accepted messages, so where
+// such a node is the only path between a committee's operators (a sparse mesh), the duty stalls short of
+// quorum, as its one-shot partials are never resent. Nodes holding the data still filter, so an insider's spam
+// (the signer must be in the validator's committee) stops one hop past the nodes without it.
 func (mv *messageValidator) validateBeaconDuty(
 	role spectypes.RunnerRole,
 	slot phase0.Slot,
 	indices []phase0.ValidatorIndex,
-	randaoMsg bool,
 ) error {
 	epoch := mv.netCfg.EstimatedEpochAtSlot(slot)
 
@@ -219,21 +226,12 @@ func (mv *messageValidator) validateBeaconDuty(
 		return ErrNoValidators
 	}
 
-	// Rule: For a proposal duty message, we check if the validator is assigned to it
+	// Rule: For a proposal duty message, require a real proposer assignment for the validator at the slot,
+	// once the slot's epoch is fetched.
 	if role == spectypes.RoleProposer {
-		// Tolerate missing duties for RANDAO signatures during the first slot of an epoch,
-		// while duties are still being fetched from the Beacon node.
-		//
-		// Note: we allow current slot to be lower because of the early-message margin (ErrEarlySlotMessage).
-		if randaoMsg && mv.netCfg.IsFirstSlotOfEpoch(slot) && mv.netCfg.EstimatedCurrentSlot() <= slot {
-			if !mv.dutyStore.Proposer.IsEpochSet(epoch) {
-				return nil
-			}
-		}
-
 		// Non-committee roles always have one validator index.
 		validatorIndex := indices[0]
-		if mv.dutyStore.Proposer.ValidatorDuty(epoch, slot, validatorIndex) == nil {
+		if mv.dutyStore.Proposer.IsEpochSet(epoch) && mv.dutyStore.Proposer.ValidatorDuty(epoch, slot, validatorIndex) == nil {
 			return ErrNoDuty
 		}
 	}
@@ -252,7 +250,8 @@ func (mv *messageValidator) validateBeaconDuty(
 		}
 	}
 
-	// Rule: For a sync committee aggregation duty message, we check if the validator is assigned to it
+	// Rule: For a sync committee aggregation duty message, require the validator to be in a sync committee
+	// that qualifies at the slot, once every such committee's period is fetched.
 	if role == ssvtypes.RoleSyncCommitteeContribution {
 		// In a period's last slot both committees qualify: the incoming one is on duty (see
 		// SyncCommitteeDutyPeriodAtSlot), and peers on older versions still run the outgoing one.
@@ -260,7 +259,8 @@ func (mv *messageValidator) validateBeaconDuty(
 		dutyPeriod := mv.netCfg.SyncCommitteeDutyPeriodAtSlot(slot)
 		// Non-committee roles always have one validator index.
 		validatorIndex := indices[0]
-		if !mv.inSyncCommittee(validatorIndex, period, dutyPeriod) {
+		if mv.dutyStore.SyncCommittee.IsPeriodSet(period) && mv.dutyStore.SyncCommittee.IsPeriodSet(dutyPeriod) &&
+			!mv.inSyncCommittee(validatorIndex, period, dutyPeriod) {
 			return ErrNoDuty
 		}
 	}

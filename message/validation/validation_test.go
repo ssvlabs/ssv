@@ -1572,6 +1572,54 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrNoDuty.Error())
 	})
 
+	// A node without duty data, such as a standard-mode exporter (it runs no duty scheduler), can't rule a proposal
+	// or sync committee contribution duty out, so it accepts and relays every message of the duty, in any slot.
+	// Ignoring them would make it a black hole for both roles: gossipsub forwards only accepted messages. Once the
+	// epoch and period are fetched without a duty for the validator, the same messages are ignored.
+	t.Run("proposer and sync committee contribution messages without duty data", func(t *testing.T) {
+		const slot = spectestingutils.TestingDutySlot // not an epoch's first slot
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+
+		messages := map[string]*spectypes.SignedSSVMessage{}
+		for role, msgTypes := range map[spectypes.RunnerRole][]spectypes.PartialSigMsgType{
+			spectypes.RoleProposer:                 {spectypes.RandaoPartialSig, spectypes.PostConsensusPartialSig},
+			ssvtypes.RoleSyncCommitteeContribution: {ssvtypes.ContributionProofs, spectypes.PostConsensusPartialSig},
+		} {
+			identifier := ssvtestingutils.NewMsgID(netCfg.DomainType, shares.active.ValidatorPubKey[:], role)
+			for _, msgType := range msgTypes {
+				partialSigMessages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+				partialSigMessages.Type = msgType
+				encoded, err := partialSigMessages.Encode()
+				require.NoError(t, err)
+				ssvMessage := &spectypes.SSVMessage{MsgType: spectypes.SSVPartialSignatureMsgType, MsgID: identifier, Data: encoded}
+				name := fmt.Sprintf("%v/%v", message.RunnerRoleToString(role), PartialMsgTypeToString(msgType))
+				messages[name] = spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], ssvMessage)
+			}
+
+			prepare := generateSignedMessage(ks, identifier, slot, func(qbftMessage *specqbft.Message) {
+				qbftMessage.MsgType = specqbft.PrepareMsgType
+			})
+			prepare.FullData = nil // a prepare carries no full data
+			messages[fmt.Sprintf("%v/prepare", message.RunnerRoleToString(role))] = prepare
+		}
+
+		for name, signedSSVMessage := range messages {
+			t.Run(name, func(t *testing.T) {
+				withoutDutyData := New(netCfg, validatorStore, operators, dutystore.New(), signatureVerifier).(*messageValidator)
+				_, err := withoutDutyData.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+				require.NoError(t, err)
+
+				ds := dutystore.New()
+				ds.Proposer.Set(spectestingutils.TestingDutyEpoch, nil)
+				ds.SyncCommittee.Set(netCfg.EstimatedSyncCommitteePeriodAtEpoch(spectestingutils.TestingDutyEpoch), nil)
+				withoutDuty := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
+				_, err = withoutDuty.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+				require.ErrorIs(t, err, ErrNoDuty)
+			})
+		}
+	})
+
 	// Issue #3026: a RANDAO partial arriving a little before its slot — a transient clock error on the
 	// sender's slot tick — is accepted and left to the duty queue rather than dropped, as the
 	// pre-consensus round is never re-sent; beyond the margin it is still early.

@@ -188,7 +188,7 @@ func TestValidateBeaconDuty_SyncCommitteeContributionPeriodBoundary(t *testing.T
 	mv, lastSlot, outgoing, incoming := syncPeriodBoundaryValidator()
 
 	validate := func(slot phase0.Slot, validatorIndex phase0.ValidatorIndex) error {
-		return mv.validateBeaconDuty(ssvtypes.RoleSyncCommitteeContribution, slot, []phase0.ValidatorIndex{validatorIndex}, false)
+		return mv.validateBeaconDuty(ssvtypes.RoleSyncCommitteeContribution, slot, []phase0.ValidatorIndex{validatorIndex})
 	}
 
 	require.NoError(t, validate(lastSlot-1, outgoing))
@@ -199,6 +199,68 @@ func TestValidateBeaconDuty_SyncCommitteeContributionPeriodBoundary(t *testing.T
 
 	require.NoError(t, validate(lastSlot+1, incoming))
 	require.ErrorIs(t, validate(lastSlot+1, outgoing), ErrNoDuty)
+}
+
+// A sync committee contribution is ignored only once every period whose committee qualifies at the slot is
+// fetched and none lists the validator. A node without that data (e.g. a standard-mode exporter, which fetches
+// no duties) can't rule the duty out, so it accepts the message and relays it.
+func TestValidateBeaconDuty_SyncCommitteeContributionUnfetchedPeriod(t *testing.T) {
+	netCfg := networkconfig.TestNetwork
+	const period = uint64(1)
+	member, nonMember := phase0.ValidatorIndex(1), phase0.ValidatorIndex(2)
+	lastSlot := netCfg.FirstSlotAtEpoch(netCfg.FirstEpochOfSyncPeriod(period+1)) - 1
+
+	ds := dutystore.New()
+	mv := &messageValidator{netCfg: netCfg, dutyStore: ds}
+	validate := func(slot phase0.Slot, validatorIndex phase0.ValidatorIndex) error {
+		return mv.validateBeaconDuty(ssvtypes.RoleSyncCommitteeContribution, slot, []phase0.ValidatorIndex{validatorIndex})
+	}
+
+	// Nothing fetched.
+	require.NoError(t, validate(lastSlot-1, nonMember))
+	require.NoError(t, validate(lastSlot, nonMember))
+
+	// The outgoing period fetched: a non-member is ignored before the last slot. In the last slot the incoming
+	// committee qualifies too, and its period isn't fetched, so the message is accepted.
+	ds.SyncCommittee.Set(period, []dutystore.StoreSyncCommitteeDuty{
+		{ValidatorIndex: member, Duty: &eth2apiv1.SyncCommitteeDuty{ValidatorIndex: member}},
+	})
+	require.NoError(t, validate(lastSlot-1, member))
+	require.ErrorIs(t, validate(lastSlot-1, nonMember), ErrNoDuty)
+	require.NoError(t, validate(lastSlot, nonMember))
+
+	// Both periods fetched (the incoming one with no members): a non-member is ignored in the last slot too.
+	ds.SyncCommittee.Set(period+1, nil)
+	require.ErrorIs(t, validate(lastSlot, nonMember), ErrNoDuty)
+	require.NoError(t, validate(lastSlot, member))
+}
+
+// A proposal duty message must reference a real proposer assignment for the validator once the slot's epoch is
+// fetched, an empty fetch included. An unfetched epoch is accepted at any of its slots, so a node without duty
+// data (e.g. a standard-mode exporter) relays every message of the duty, not only a RANDAO in an epoch's first slot.
+func TestValidateBeaconDuty_ProposerRequiresAssignmentOnceFetched(t *testing.T) {
+	netCfg := networkconfig.TestNetwork
+	const epoch = phase0.Epoch(5)
+	idx := phase0.ValidatorIndex(7)
+	slot := netCfg.FirstSlotAtEpoch(epoch) + 3
+
+	ds := dutystore.New()
+	ds.Proposer.Set(epoch, []dutystore.StoreDuty[eth2apiv1.ProposerDuty]{
+		{Slot: slot, ValidatorIndex: idx, Duty: &eth2apiv1.ProposerDuty{Slot: slot, ValidatorIndex: idx}},
+	})
+	ds.Proposer.Set(epoch+1, nil) // fetched, with no proposer among the node's validators
+	mv := &messageValidator{netCfg: netCfg, dutyStore: ds}
+	validate := func(slot phase0.Slot) error {
+		return mv.validateBeaconDuty(spectypes.RoleProposer, slot, []phase0.ValidatorIndex{idx})
+	}
+
+	require.NoError(t, validate(slot))
+	require.ErrorIs(t, validate(slot+1), ErrNoDuty)
+	require.ErrorIs(t, validate(netCfg.FirstSlotAtEpoch(epoch+1)), ErrNoDuty)
+
+	unfetched := netCfg.FirstSlotAtEpoch(epoch + 10)
+	require.NoError(t, validate(unfetched))
+	require.NoError(t, validate(unfetched+3))
 }
 
 // A sync committee member lifts a small committee's per-epoch duty limit for the whole epoch. Throughout a period's
