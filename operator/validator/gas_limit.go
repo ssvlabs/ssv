@@ -9,13 +9,28 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 )
 
-// warnGasLimitDiffersFromSchedule warns when the operator's configured gas limit (ExperimentalGasLimit) differs from
-// the SSV network config's gas-limit schedule at the current epoch or at any upcoming entry. Proposer preferences
-// target the configured value regardless, and the operators of a committee only reach a signing threshold on one
-// value: an override on some of them, below the schedule as much as above it, leaves the committee without a
-// published preference. A value above the schedule also goes past what EIP-8261 recommends, which the message
-// says. The schedule ships with the binary, so the condition is node-wide and fixed while the node runs: it is
-// checked once, when the validator controller is set up.
+// warnPreGloasGasLimitIgnored warns when ExperimentalGasLimit is set on a network already past the Gloas fork: it
+// applies only to validator registrations, which Gloas replaces with proposer preferences (ExperimentalGasLimitEPBS).
+// Checked once, at startup, so a node started before the fork doesn't warn when it passes it.
+func warnPreGloasGasLimitIgnored(logger *zap.Logger, network *networkconfig.Network, configured uint64) {
+	if configured == 0 || network == nil || network.Beacon == nil {
+		return
+	}
+	epoch := network.EstimatedCurrentEpoch()
+	if !network.IsGloas(epoch) {
+		return
+	}
+	logger.Warn("configured gas limit (ExperimentalGasLimit) has no effect from the Gloas fork on: it applies only to "+
+		"validator registrations; use ExperimentalGasLimitEPBS for the proposer preferences that replace them",
+		zap.Uint64("configured_gas_limit", configured),
+		fields.Epoch(epoch),
+	)
+}
+
+// warnGasLimitDiffersFromSchedule warns when ExperimentalGasLimitEPBS differs from the network's gas-limit schedule at
+// the current epoch or any upcoming entry. Proposer preferences sign the configured value regardless, and a committee
+// reaches its threshold only if enough of its operators sign the same value; above the schedule the value also
+// exceeds what EIP-8261 recommends. The schedule ships with the binary, so this is checked once, at startup.
 func warnGasLimitDiffersFromSchedule(logger *zap.Logger, network *networkconfig.Network, configured uint64) {
 	if configured == 0 || network == nil || network.SSV == nil || network.Beacon == nil {
 		return
@@ -55,7 +70,7 @@ func warnGasLimitDiffersFromSchedule(logger *zap.Logger, network *networkconfig.
 	if len(exceeded) > 0 {
 		logFields = append(logFields, zap.Strings("exceeded_schedule_entries", exceeded))
 	}
-	logger.Warn("configured gas limit (ExperimentalGasLimit) "+relation+" the network's scheduled gas limit; "+
+	logger.Warn("configured gas limit (ExperimentalGasLimitEPBS) "+relation+" the network's scheduled gas limit; "+
 		"proposer preferences target the configured value, so every operator in this node's validators' committees "+
 		"has to configure the same value, or the committee publishes no preference",
 		logFields...,

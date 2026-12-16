@@ -100,7 +100,8 @@ type ControllerOptions struct {
 	// Chosen from BenchmarkRouterFanout for the current pod shape, where the
 	// 3.6 CPU cgroup quota rounds to GOMAXPROCS=4.
 	MsgRouterConcurrency int    `yaml:"MsgRouterConcurrency" env:"MSG_ROUTER_CONCURRENCY" env-description:"Number of goroutines draining the network message router; 16 is tuned for ~4 vCPU pods, override on larger hosts"`
-	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Target gas limit for block proposals: validator registrations before Gloas, proposer preferences from Gloas. Must match across the committee, otherwise the threshold signature fails. Unset (0): proposer preferences target the SSV network config's gas-limit schedule (EIP-8261) value for the proposal epoch, and otherwise (registrations included) 36000000. Do not change unless you know what you're doing"`
+	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Target gas limit of validator registrations, which stop at the Gloas fork (ExperimentalGasLimitEPBS applies from then on). Must match across the committee, otherwise the threshold signature fails. Unset (0): 36000000. Do not change unless you know what you're doing"`
+	GasLimitEPBS         uint64 `yaml:"ExperimentalGasLimitEPBS" env:"EXPERIMENTAL_GAS_LIMIT_EPBS" env-description:"Post-ePBS (Gloas) counterpart of ExperimentalGasLimit: target gas limit of proposer preferences, which replace validator registrations at the Gloas fork. Must match across the committee, otherwise the threshold signature fails. Unset (0): the SSV network config's gas-limit schedule (EIP-8261) value for the proposal epoch, otherwise 36000000. Do not change unless you know what you're doing"`
 }
 
 func (o *ControllerOptions) ApplyDefaults() {
@@ -194,7 +195,8 @@ type Controller struct {
 func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 	logger.Debug("setting up validator controller")
 	if !options.ExporterMode && options.NetworkConfig != nil {
-		warnGasLimitDiffersFromSchedule(logger, options.NetworkConfig, options.GasLimit)
+		warnPreGloasGasLimitIgnored(logger, options.NetworkConfig, options.GasLimit)
+		warnGasLimitDiffersFromSchedule(logger, options.NetworkConfig, options.GasLimitEPBS)
 	}
 
 	// lookup in a map that holds all relevant operators
@@ -217,6 +219,7 @@ func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 		FullNode:                   options.FullNode,
 		ExporterMode:               options.ExporterMode,
 		GasLimit:                   options.GasLimit,
+		GasLimitEPBS:               options.GasLimitEPBS,
 		FeeRecipients:              options.RegistryStorage,
 		MessageValidator:           options.MessageValidator,
 		Graffiti:                   options.Graffiti,
@@ -1401,7 +1404,7 @@ func SetupRunners(
 			runners[role], err = runner.NewProposerPreferencesRunner(runner.ProposerPreferencesRunnerOptions{
 				BaseRunnerOptions:    baseOpts,
 				FeeRecipientProvider: feeRecipients,
-				GasLimit:             options.GasLimit,
+				GasLimit:             options.GasLimitEPBS,
 				Builders:             options.Builders,
 				RequestAuthCache:     requestAuthCache,
 			})
