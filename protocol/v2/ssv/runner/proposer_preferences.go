@@ -680,6 +680,10 @@ func (r *proposerPreferencesSlotRunner) buildProposerPreferences(ctx context.Con
 	}, nil
 }
 
+// DefaultGasLimit is the target gas limit signed when the operator configured none: by validator registrations, and
+// by proposer preferences when the network's gas-limit schedule has no entry for the proposal's epoch.
+const DefaultGasLimit = uint64(36_000_000)
+
 // Where a proposer preference's target gas limit came from, for logs.
 const (
 	gasLimitSourceOperator = "operator_config"

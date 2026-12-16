@@ -30,10 +30,6 @@ import (
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
-// DefaultGasLimit is the target gas limit signed when the operator configured none: by validator registrations, and
-// by proposer preferences when the network's gas-limit schedule has no entry for the proposal's epoch.
-const DefaultGasLimit = uint64(36_000_000)
-
 type ValidatorRegistrationRunner struct {
 	*BaseRunner
 

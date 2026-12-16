@@ -11,19 +11,23 @@ import (
 
 // warnPreGloasGasLimitIgnored warns when ExperimentalGasLimit is set on a network already past the Gloas fork: it
 // applies only to validator registrations, which Gloas replaces with proposer preferences (ExperimentalGasLimitEPBS).
+// It includes the schedule's current value, which preferences sign unless ExperimentalGasLimitEPBS is set.
 // Checked once, at startup, so a node started before the fork doesn't warn when it passes it.
 func warnPreGloasGasLimitIgnored(logger *zap.Logger, network *networkconfig.Network, configured uint64) {
-	if configured == 0 || network == nil || network.Beacon == nil {
+	if configured == 0 || network == nil || network.SSV == nil || network.Beacon == nil {
 		return
 	}
 	epoch := network.EstimatedCurrentEpoch()
 	if !network.IsGloas(epoch) {
 		return
 	}
+	logFields := []zap.Field{zap.Uint64("configured_gas_limit", configured), fields.Epoch(epoch)}
+	if scheduled, ok := network.ScheduledGasLimit(epoch); ok {
+		logFields = append(logFields, zap.Uint64("scheduled_gas_limit", scheduled))
+	}
 	logger.Warn("configured gas limit (ExperimentalGasLimit) has no effect from the Gloas fork on: it applies only to "+
 		"validator registrations; use ExperimentalGasLimitEPBS for the proposer preferences that replace them",
-		zap.Uint64("configured_gas_limit", configured),
-		fields.Epoch(epoch),
+		logFields...,
 	)
 }
 

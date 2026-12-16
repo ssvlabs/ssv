@@ -1,7 +1,6 @@
 package validator
 
 import (
-	"slices"
 	"strconv"
 	"testing"
 
@@ -20,9 +19,7 @@ import (
 func TestWarnGasLimitDiffersFromSchedule(t *testing.T) {
 	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
 	withSchedule := func(entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Network {
-		ssvCfg := *networkconfig.TestNetwork.SSV
-		ssvCfg.GasLimitSchedule = entries
-		return &networkconfig.Network{Beacon: networkconfig.TestNetwork.Beacon, SSV: &ssvCfg}
+		return withGasLimitSchedule(networkconfig.TestNetwork, entries...)
 	}
 	past := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 60_000_000}
 	upcoming := networkconfig.GasLimitScheduleEntry{Epoch: now + 10, GasLimit: 100_000_000}
@@ -94,13 +91,16 @@ func TestWarnGasLimitDiffersFromSchedule(t *testing.T) {
 	}
 }
 
-// ExperimentalGasLimit is warned about only when the node starts past the Gloas fork, where it no longer applies.
+// ExperimentalGasLimit is warned about only when the node starts past the Gloas fork, where it no longer applies. The
+// warning includes the schedule's current value, if any.
 func TestWarnPreGloasGasLimitIgnored(t *testing.T) {
 	now := networkconfig.TestNetwork.EstimatedCurrentEpoch()
+	scheduleEntry := networkconfig.GasLimitScheduleEntry{Epoch: now - 10, GasLimit: 200_000_000}
 	tests := map[string]struct {
 		cfg        *networkconfig.Network
 		configured uint64
 		warn       bool
+		scheduled  uint64 // 0: no scheduled_gas_limit field
 	}{
 		"not configured, past Gloas":   {cfg: networkconfig.TestNetworkWithGloas(now - 10)},
 		"no network config":            {configured: 60_000_000},
@@ -109,6 +109,12 @@ func TestWarnPreGloasGasLimitIgnored(t *testing.T) {
 		"Gloas scheduled, not reached": {cfg: networkconfig.TestNetworkWithGloas(now + 10), configured: 60_000_000},
 		"past Gloas":                   {cfg: networkconfig.TestNetworkWithGloas(now - 10), configured: 60_000_000, warn: true},
 		"at the Gloas epoch":           {cfg: networkconfig.TestNetworkWithGloas(now), configured: 60_000_000, warn: true},
+		"past Gloas, with a schedule": {
+			cfg:        withGasLimitSchedule(networkconfig.TestNetworkWithGloas(now-10), scheduleEntry),
+			configured: 60_000_000,
+			warn:       true,
+			scheduled:  scheduleEntry.GasLimit,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -124,6 +130,11 @@ func TestWarnPreGloasGasLimitIgnored(t *testing.T) {
 			require.Contains(t, entry.Message, "has no effect from the Gloas fork on")
 			require.Contains(t, entry.Message, "ExperimentalGasLimitEPBS")
 			require.EqualValues(t, tt.configured, entry.ContextMap()["configured_gas_limit"])
+			if tt.scheduled == 0 {
+				require.NotContains(t, entry.ContextMap(), "scheduled_gas_limit")
+				return
+			}
+			require.EqualValues(t, tt.scheduled, entry.ContextMap()["scheduled_gas_limit"])
 		})
 	}
 }
@@ -136,23 +147,28 @@ func TestNewController_GasLimitWarnings(t *testing.T) {
 		noEffect        = "has no effect from the Gloas fork on"
 	)
 	withSchedule := func(network *networkconfig.Network) *networkconfig.Network {
-		ssvCfg := *network.SSV
-		ssvCfg.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: 0, GasLimit: 60_000_000}}
-		return &networkconfig.Network{SSV: &ssvCfg, Beacon: network.Beacon}
+		return withGasLimitSchedule(network, networkconfig.GasLimitScheduleEntry{Epoch: 0, GasLimit: 60_000_000})
 	}
 	tests := map[string]struct {
-		cfg                    *networkconfig.Network
-		gasLimit, gasLimitEPBS uint64
-		want                   []string
+		cfg                       *networkconfig.Network
+		gasLimit, gasLimitEPBS    uint64
+		wantExceeds, wantNoEffect bool
 	}{
 		"post-Gloas setting above the schedule": {
-			cfg: withSchedule(networkconfig.TestNetwork), gasLimitEPBS: 300_000_000, want: []string{exceedsSchedule},
+			cfg: withSchedule(networkconfig.TestNetwork), gasLimitEPBS: 300_000_000, wantExceeds: true,
 		},
 		"pre-Gloas setting isn't compared with the schedule": {
 			cfg: withSchedule(networkconfig.TestNetwork), gasLimit: 300_000_000,
 		},
 		"pre-Gloas setting past the Gloas fork": {
-			cfg: withSchedule(networkconfig.TestNetworkWithGloas(0)), gasLimit: 300_000_000, want: []string{noEffect},
+			cfg: withSchedule(networkconfig.TestNetworkWithGloas(0)), gasLimit: 300_000_000, wantNoEffect: true,
+		},
+		"both settings past the Gloas fork": {
+			cfg:          withSchedule(networkconfig.TestNetworkWithGloas(0)),
+			gasLimit:     300_000_000,
+			gasLimitEPBS: 300_000_000,
+			wantExceeds:  true,
+			wantNoEffect: true,
 		},
 	}
 	for name, tt := range tests {
@@ -180,15 +196,17 @@ func TestNewController_GasLimitWarnings(t *testing.T) {
 				GasLimitEPBS:      tt.gasLimitEPBS,
 			})
 			defer control.Stop()
-			for _, snippet := range []string{exceedsSchedule, noEffect} {
-				want := 0
-				if slices.Contains(tt.want, snippet) {
-					want = 1
-				}
-				require.Equal(t, want, logs.FilterMessageSnippet(snippet).Len(), snippet)
-			}
+			require.Equal(t, tt.wantExceeds, logs.FilterMessageSnippet(exceedsSchedule).Len() == 1, "schedule warning")
+			require.Equal(t, tt.wantNoEffect, logs.FilterMessageSnippet(noEffect).Len() == 1, "no-effect warning")
 		})
 	}
+}
+
+// withGasLimitSchedule returns a copy of network with the given gas-limit schedule.
+func withGasLimitSchedule(network *networkconfig.Network, entries ...networkconfig.GasLimitScheduleEntry) *networkconfig.Network {
+	ssvCfg := *network.SSV
+	ssvCfg.GasLimitSchedule = entries
+	return &networkconfig.Network{SSV: &ssvCfg, Beacon: network.Beacon}
 }
 
 func itoa(v uint64) string { return strconv.FormatUint(v, 10) }
