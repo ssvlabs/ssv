@@ -21,6 +21,9 @@ import (
 const (
 	// trustedPeersRedialInterval is how often the node re-dials the trusted peers it isn't connected to.
 	trustedPeersRedialInterval = 30 * time.Second
+	// trustedPeerDialsBeforeWarning is how many consecutive rounds must find a trusted peer disconnected for the node
+	// to warn about it.
+	trustedPeerDialsBeforeWarning = 3
 	// trustedPeerTag is the tag the trusted peers are protected under in libp2p's connection manager.
 	trustedPeerTag = "trusted"
 )
@@ -70,21 +73,37 @@ func (n *p2pNetwork) keepTrustedPeersConnected(startDelay, interval time.Duratio
 			return
 		case <-time.After(startDelay):
 		}
-		n.dialTrustedPeers()
-		async.Interval(n.ctx, interval, n.dialTrustedPeers)
+		dials := make(map[peer.ID]int)
+		n.dialTrustedPeers(dials)
+		async.Interval(n.ctx, interval, func() { n.dialTrustedPeers(dials) })
 	}()
 }
 
-// dialTrustedPeers dials every trusted peer the node isn't connected to, and waits for the dials to finish. A failed
-// dial is logged as a warning; libp2p then backs off re-dialing the address, for up to 5 minutes, and a dial skipped
-// for the backoff is logged at debug level. A peer that connects but fails the handshake is dropped, with a warning,
-// by the connection handler.
-func (n *p2pNetwork) dialTrustedPeers() {
+// dialTrustedPeers dials every trusted peer the node isn't connected to, and waits for the dials to finish.
+//
+// A failed dial is logged as a warning; libp2p then backs off re-dialing the address, for up to 5 minutes, and a dial
+// skipped for the backoff is logged at debug level. A peer that connects but fails the handshake is dropped, with a
+// warning, by the connection handler. For anything else that keeps a peer from staying connected, such as a remote
+// that drops the connection right after the handshake because it doesn't trust this node and shares no subnet with
+// it, dials counts, per peer, the consecutive calls that found it disconnected, and the node warns when the count
+// reaches trustedPeerDialsBeforeWarning.
+func (n *p2pNetwork) dialTrustedPeers(dials map[peer.ID]int) {
 	h := n.Host()
 	var wg sync.WaitGroup
 	for id, addrInfo := range n.trustedPeers {
-		if id == h.ID() || h.Network().Connectedness(id) == p2pnet.Connected {
+		if id == h.ID() {
 			continue
+		}
+		if h.Network().Connectedness(id) == p2pnet.Connected {
+			delete(dials, id)
+			continue
+		}
+		dials[id]++
+		if dials[id] == trustedPeerDialsBeforeWarning {
+			n.logger.Warn("trusted peer still not connected after repeated dials",
+				fields.PeerID(id),
+				zap.Int("dials", dials[id]),
+				zap.Stringers("addrs", addrInfo.Addrs))
 		}
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(n.ctx, connectTimeout)

@@ -49,7 +49,7 @@ func TestParseTrustedPeers(t *testing.T) {
 }
 
 // TestTrustedPeers_DialedOnStart checks that a started node dials its trusted peer when dialStartDelay passes, rather
-// than before it or a re-dial interval after it.
+// than well before or after it.
 func TestTrustedPeers_DialedOnStart(t *testing.T) {
 	keys, err := p2ptesting.CreateKeys(2)
 	require.NoError(t, err)
@@ -60,7 +60,7 @@ func TestTrustedPeers_DialedOnStart(t *testing.T) {
 
 	require.NoError(t, node.Start())
 	require.Never(t, connected, dialStartDelay/2, 100*time.Millisecond, "the trusted peer was dialed before dialStartDelay")
-	require.Eventually(t, connected, trustedPeersRedialInterval, 100*time.Millisecond, "the trusted peer wasn't dialed on start")
+	require.Eventually(t, connected, dialStartDelay, 100*time.Millisecond, "the trusted peer wasn't dialed on start")
 }
 
 // TestTrustedPeers_Redialed checks that a node dials its trusted peer, and dials it again once it disconnects, even
@@ -121,8 +121,9 @@ func TestDialTrustedPeers_LogLevels(t *testing.T) {
 	}
 	n.host.Store(&h)
 
+	dials := map[peer.ID]int{}
 	for _, level := range []zapcore.Level{zapcore.WarnLevel, zapcore.DebugLevel} {
-		n.dialTrustedPeers()
+		n.dialTrustedPeers(dials)
 		entries := logs.TakeAll()
 		require.Len(t, entries, 1)
 		require.Equal(t, "could not connect to trusted peer", entries[0].Message)
@@ -142,8 +143,56 @@ func TestDialTrustedPeers_SkipsSelf(t *testing.T) {
 	}
 	n.host.Store(&h)
 
-	n.dialTrustedPeers()
+	dials := map[peer.ID]int{}
+	n.dialTrustedPeers(dials)
 	require.Empty(t, logs.All(), "the node dialed itself")
+	require.Empty(t, dials, "the node counted a dial to itself")
+}
+
+// TestDialTrustedPeers_WarnsWhenNotStayingConnected checks that a trusted peer the node has to dial
+// trustedPeerDialsBeforeWarning rounds in a row, here because the connection drops after each dial as when the remote
+// drops it, gets a single warning, and that a round finding the peer connected starts the count over.
+func TestDialTrustedPeers_WarnsWhenNotStayingConnected(t *testing.T) {
+	trusted := newTestHost(t)
+	core, logs := observer.New(zapcore.DebugLevel)
+	h := newTestHost(t)
+	n := &p2pNetwork{
+		ctx:          t.Context(),
+		logger:       zap.New(core),
+		trustedPeers: map[peer.ID]peer.AddrInfo{trusted.ID(): {ID: trusted.ID(), Addrs: trusted.Addrs()}},
+	}
+	n.host.Store(&h)
+
+	dials := map[peer.ID]int{}
+	warnings := func() int {
+		return logs.FilterMessage("trusted peer still not connected after repeated dials").Len()
+	}
+	dialThenDrop := func() {
+		n.dialTrustedPeers(dials)
+		require.Equal(t, p2pnet.Connected, h.Network().Connectedness(trusted.ID()))
+		require.NoError(t, h.Network().ClosePeer(trusted.ID()))
+	}
+
+	// The streak's trustedPeerDialsBeforeWarning-th round warns, and the next one doesn't.
+	for range trustedPeerDialsBeforeWarning - 1 {
+		dialThenDrop()
+	}
+	require.Zero(t, warnings(), "warned too early")
+	dialThenDrop()
+	require.Equal(t, 1, warnings())
+	dialThenDrop()
+	require.Equal(t, 1, warnings(), "warned twice in a streak")
+
+	// A round that finds the peer connected ends the streak, and the next streak warns as the first did.
+	n.dialTrustedPeers(dials)
+	n.dialTrustedPeers(dials) // finds the peer connected
+	require.NoError(t, h.Network().ClosePeer(trusted.ID()))
+	for range trustedPeerDialsBeforeWarning - 1 {
+		dialThenDrop()
+	}
+	require.Equal(t, 1, warnings(), "warned too early")
+	dialThenDrop()
+	require.Equal(t, 2, warnings(), "the streak didn't start over")
 }
 
 // newTrustedPeersTestNode creates and sets up node i of a local net, trusting the given nodes. Its cleanup closes it.
