@@ -329,8 +329,11 @@ func TestValidatorPubkeysToIndicesMapping_RejectsMalformedIndex(t *testing.T) {
 	defer storage.Close()
 
 	pk := generateRandomPubKey()
-	require.NoError(t, storage.db.Set(storage.pubkeyToIndexPrefix(), pk[:], []byte{1, 2, 3}))
+	prefix := storage.pubkeyToIndexPrefix() // read up front: a failed Reopen leaves storage.Shares nil
+	require.NoError(t, storage.db.Set(prefix, pk[:], []byte{1, 2, 3}))
 	require.ErrorContains(t, storage.Reopen(logger), "invalid validator index: bad length: 3")
+	require.NoError(t, storage.db.Set(prefix, pk[:], make([]byte, validatorIndexLength+1)))
+	require.ErrorContains(t, storage.Reopen(logger), "invalid validator index: bad length: 9")
 }
 
 // A metadata refresh that drops a share's metadata (e.g. the beacon node omits the validator)
