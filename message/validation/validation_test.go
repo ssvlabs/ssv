@@ -2394,13 +2394,20 @@ func Test_ValidateSSVMessage(t *testing.T) {
 			{
 				name:                 "proposal with a prepare justification before a clean one",
 				msgType:              specqbft.ProposalMsgType,
-				prepareJustification: [][]byte{prepare, cleanPrepare},
+				prepareJustification: [][]byte{cleanPrepare, prepare, cleanPrepare},
 				want:                 ErrJustificationWithFullData,
 			},
 			{
 				name:                     "proposal with a round change justification before a clean one",
 				msgType:                  specqbft.ProposalMsgType,
-				roundChangeJustification: [][]byte{roundChange, cleanRoundChange},
+				roundChangeJustification: [][]byte{cleanRoundChange, roundChange, cleanRoundChange},
+				want:                     ErrJustificationWithFullData,
+			},
+			{
+				name:                     "proposal with justifications in both lists",
+				msgType:                  specqbft.ProposalMsgType,
+				prepareJustification:     [][]byte{prepare},
+				roundChangeJustification: [][]byte{roundChange},
 				want:                     ErrJustificationWithFullData,
 			},
 			{
