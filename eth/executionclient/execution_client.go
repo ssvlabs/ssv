@@ -216,16 +216,15 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 			// recover anything the EL silently dropped, before any BlockLogs is emitted
 			// (once emitted, a block's number becomes the marker and is never revisited).
 			// When optimistic, this is skipped for speed and the background verifier checks
-			// the range afterwards. timestamps holds the timestamps of the blocks without logs,
-			// learned from their headers.
-			var unsettled []uint64
-			var timestamps map[uint64]uint64
+			// the range afterwards.
+			var verified verifiedLogs
 			if verify {
-				results, unsettled, timestamps, err = ec.verifyLogCompleteness(ctx, results, fromBlock, toBlock)
+				verified, err = ec.verifyLogCompleteness(ctx, results, fromBlock, toBlock)
 				if err != nil {
 					errCh <- err
 					return
 				}
+				results = verified.logs
 			}
 
 			// Blocks near the end of the range get a timestamp even if the logs came without one.
@@ -268,7 +267,7 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 					validLogs = append(validLogs, log)
 				}
 				var highestBlock uint64
-				for _, blockLogs := range packWithUnsettled(validLogs, unsettled) {
+				for _, blockLogs := range packWithUnsettled(validLogs, verified.unsettled) {
 					logCh <- blockLogs
 					if blockLogs.BlockNumber > highestBlock {
 						highestBlock = blockLogs.BlockNumber
@@ -276,7 +275,7 @@ func (ec *ExecutionClient) fetchLogsInBatches(ctx context.Context, startBlock, e
 				}
 				// Emit an empty BlockLogs to indicate progression to the next block.
 				if highestBlock < toBlock {
-					logCh <- BlockLogs{BlockNumber: toBlock, Timestamp: timestamps[toBlock]}
+					logCh <- BlockLogs{BlockNumber: toBlock, Timestamp: verified.timestamps[toBlock]}
 				}
 			}
 		}

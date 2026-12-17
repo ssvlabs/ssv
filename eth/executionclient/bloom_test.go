@@ -484,10 +484,10 @@ func TestVerifyLogCompleteness_SettlesSuspectViaReceiptsFallback(t *testing.T) {
 		ToBlock:   big.NewInt(4),
 	})
 	require.NoError(t, err)
-	logs, unsettled, _, err := client.verifyLogCompleteness(t.Context(), logs, 2, 4)
+	verified, err := client.verifyLogCompleteness(t.Context(), logs, 2, 4)
 	require.NoError(t, err)
-	require.Empty(t, unsettled)
-	require.Len(t, logs, 3, "the dropped block's log is recovered from the other client's receipts")
+	require.Empty(t, verified.unsettled)
+	require.Len(t, verified.logs, 3, "the dropped block's log is recovered from the other client's receipts")
 	require.Equal(t, int32(1), singleBlockRequests.Load(), "settled before any timed re-request")
 }
 
@@ -723,10 +723,10 @@ func TestVerifyLogCompleteness_EmptyRange(t *testing.T) {
 	require.NoError(t, err)
 
 	// Call verifyLogCompleteness directly with empty logs.
-	result, unsettled, _, err := env.client.verifyLogCompleteness(env.ctx, nil, 2, 6)
+	verified, err := env.client.verifyLogCompleteness(env.ctx, nil, 2, 6)
 	require.NoError(t, err)
-	require.Empty(t, unsettled)
-	require.Empty(t, result, "empty blocks should produce no logs even after the completeness check")
+	require.Empty(t, verified.unsettled)
+	require.Empty(t, verified.logs, "empty blocks should produce no logs even after the completeness check")
 }
 
 // TestBloomCrossCheck_ResolutionErrorPropagates verifies that when the suspect-block
@@ -834,10 +834,10 @@ func TestVerifyLogCompleteness_BlocksWithExistingLogs(t *testing.T) {
 	}
 
 	headerCalls.Store(0)
-	result, unsettled, _, err := client.verifyLogCompleteness(t.Context(), fakeLogs, 2, 4)
+	verified, err := client.verifyLogCompleteness(t.Context(), fakeLogs, 2, 4)
 	require.NoError(t, err)
-	require.Empty(t, unsettled)
-	require.Equal(t, 3, len(result))
+	require.Empty(t, verified.unsettled)
+	require.Len(t, verified.logs, 3)
 
 	// No headers should have been fetched since all blocks already had logs.
 	require.Equal(t, int32(0), headerCalls.Load(), "should not fetch headers for blocks that already have logs")

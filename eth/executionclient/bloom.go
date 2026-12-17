@@ -13,6 +13,17 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 )
 
+// verifiedLogs is what verifyLogCompleteness returns for a block range.
+type verifiedLogs struct {
+	// logs are the range's logs, including any the check recovered.
+	logs []ethtypes.Log
+	// unsettled are the suspect blocks the check couldn't settle, in ascending order.
+	unsettled []uint64
+	// timestamps maps each block the given logs don't cover to its timestamp, from the header
+	// the check fetched for its bloom.
+	timestamps map[uint64]uint64
+}
+
 // verifyLogCompleteness cross-checks the logs returned by FilterLogs against each block's
 // bloom filter and recovers events the EL silently omitted. Without it, an incomplete
 // eth_getLogs response would permanently skip the affected blocks' events.
@@ -50,10 +61,7 @@ import (
 // This is a block-level check only — it assumes all-or-nothing drops (an entire block's
 // logs are missing). Partial drops (some logs present, some missing within the same block)
 // have not been observed and are not handled here.
-//
-// It also returns the timestamp of every block it fetched the header of, which is every block in the range
-// that came back without logs.
-func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []ethtypes.Log, fromBlock, toBlock uint64) (_ []ethtypes.Log, unsettled []uint64, timestamps map[uint64]uint64, err error) {
+func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []ethtypes.Log, fromBlock, toBlock uint64) (verifiedLogs, error) {
 	// Build a set of blocks that already have logs in the result.
 	blocksWithLogs := make(map[uint64]bool)
 	for i := range logs {
@@ -67,17 +75,17 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 		}
 	}
 	if len(emptyBlocks) == 0 {
-		return logs, nil, nil, nil
+		return verifiedLogs{logs: logs}, nil
 	}
 
 	start := time.Now()
 	headers, err := ec.client.HeadersByNumbers(ctx, emptyBlocks)
 	recordRequest(ctx, ec.logger, "HeadersByNumbers", ec, time.Since(start), err)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("completeness check: fetch headers for blocks %d-%d: %w", fromBlock, toBlock, err)
+		return verifiedLogs{}, fmt.Errorf("completeness check: fetch headers for blocks %d-%d: %w", fromBlock, toBlock, err)
 	}
 
-	timestamps = make(map[uint64]uint64, len(headers))
+	timestamps := make(map[uint64]uint64, len(headers))
 	suspects := make([]uint64, 0, len(emptyBlocks))
 	for i, header := range headers {
 		timestamps[emptyBlocks[i]] = header.Time
@@ -86,7 +94,7 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 		}
 	}
 	if len(suspects) == 0 {
-		return logs, nil, timestamps, nil
+		return verifiedLogs{logs: logs, timestamps: timestamps}, nil
 	}
 
 	// Bloom matched but FilterLogs returned nothing. This is inconclusive on its own: it
@@ -103,7 +111,7 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 	suspectLogs, err := ec.client.SingleBlockLogs(ctx, ec.contractAddress, suspects)
 	recordRequest(ctx, ec.logger, "SingleBlockLogs", ec, time.Since(start), err)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("completeness check: re-request logs for suspect blocks: %w", err)
+		return verifiedLogs{}, fmt.Errorf("completeness check: re-request logs for suspect blocks: %w", err)
 	}
 
 	recovered := false
@@ -119,7 +127,7 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 
 		receiptLogs, settled, err := ec.settleSuspect(ctx, block)
 		if err != nil {
-			return nil, nil, nil, err
+			return verifiedLogs{}, err
 		}
 		switch {
 		case !settled:
@@ -143,10 +151,11 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 		}
 	}
 
+	var unsettled []uint64
 	if len(noReceipts) > 0 {
 		retried, stillEmpty, err := ec.retrySuspects(ctx, noReceipts)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("completeness check: retry suspect blocks: %w", err)
+			return verifiedLogs{}, fmt.Errorf("completeness check: retry suspect blocks: %w", err)
 		}
 		for _, bl := range retried {
 			ec.reportOmittedLogsRecovery(ctx, bl.BlockNumber, len(bl.Logs))
@@ -172,7 +181,7 @@ func (ec *ExecutionClient) verifyLogCompleteness(ctx context.Context, logs []eth
 		sortLogsCanonical(logs)
 	}
 
-	return logs, unsettled, timestamps, nil
+	return verifiedLogs{logs: logs, unsettled: unsettled, timestamps: timestamps}, nil
 }
 
 // settleSuspect resolves a suspect block against receipts: the client's own, else another
@@ -268,20 +277,20 @@ func (ec *ExecutionClient) VerifyLogs(ctx context.Context, fromBlock, toBlock ui
 		return nil, fmt.Errorf("verify logs [%d,%d]: fetch: %w", fromBlock, toBlock, err)
 	}
 
-	logs, unsettled, _, err := ec.verifyLogCompleteness(ctx, logs, fromBlock, toBlock)
+	verified, err := ec.verifyLogCompleteness(ctx, logs, fromBlock, toBlock)
 	if err != nil {
 		return nil, fmt.Errorf("verify logs [%d,%d]: completeness check: %w", fromBlock, toBlock, err)
 	}
 
-	validLogs := make([]ethtypes.Log, 0, len(logs))
-	for _, log := range logs {
+	validLogs := make([]ethtypes.Log, 0, len(verified.logs))
+	for _, log := range verified.logs {
 		if log.Removed {
 			continue // reorg'd log; not expected below the follow distance, skip defensively
 		}
 		validLogs = append(validLogs, log)
 	}
 
-	return packWithUnsettled(validLogs, unsettled), nil
+	return packWithUnsettled(validLogs, verified.unsettled), nil
 }
 
 // receiptsUnsupportedRecheckInterval is how long the EL's rejection of eth_getBlockReceipts is
