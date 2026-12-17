@@ -8,6 +8,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/network/commons"
 	"github.com/ssvlabs/ssv/network/discovery"
@@ -38,6 +40,7 @@ func TestConnHandlerHandleOutboundConnection(t *testing.T) {
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		discoveredPeers,
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -97,6 +100,7 @@ func TestConnHandlerConnectedFCleansStateAfterDisconnect(t *testing.T) {
 				peerInfos,
 				&testPeerStateIndex{peerInfos: peerInfos, subnets: subnetsIndex, scoreIndex: scoreIdx},
 				ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+				noTrustedPeers,
 			)
 			conn := &testConn{
 				remotePeer:      pid,
@@ -116,43 +120,63 @@ func TestConnHandlerConnectedFCleansStateAfterDisconnect(t *testing.T) {
 	}
 }
 
+// TestConnHandlerHandleOutboundConnectionHandshakeFailureDisconnects checks that a peer failing the handshake is
+// dropped, trusted or not, and that dropping a trusted one is a warning.
 func TestConnHandlerHandleOutboundConnectionHandshakeFailureDisconnects(t *testing.T) {
 	pid := peer.ID("peer-outbound-fail")
-	peerInfos := peers.NewPeerInfoIndex()
-	subnetsIndex := peers.NewSubnetsIndex()
-	handshaker := &testHandshaker{err: errTestHandshake}
-	handler := NewConnHandler(
-		t.Context(),
-		zap.NewNop(),
-		handshaker,
-		func() commons.Subnets { return commons.ZeroSubnets },
-		subnetsIndex,
-		&mock.MockConnectionIndex{},
-		peerInfos,
-		newTestPeerStateIndex(peerInfos, subnetsIndex),
-		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
-	)
-
-	net := newTestNetwork()
-	net.SetConnectedness(pid, libp2pnetwork.Connected)
-	conn := &testConn{
-		remotePeer:      pid,
-		remoteMultiaddr: mustMultiaddr("/ip4/127.0.0.1/tcp/13010"),
-		stats:           libp2pnetwork.ConnStats{Stats: libp2pnetwork.Stats{Direction: libp2pnetwork.DirOutbound}},
+	tests := []struct {
+		name          string
+		isTrustedPeer IsTrustedPeerF
+		logLevel      zapcore.Level
+	}{
+		{name: "untrusted peer", isTrustedPeer: noTrustedPeers, logLevel: zapcore.DebugLevel},
+		{name: "trusted peer", isTrustedPeer: trustedPeers(pid), logLevel: zapcore.WarnLevel},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			peerInfos := peers.NewPeerInfoIndex()
+			subnetsIndex := peers.NewSubnetsIndex()
+			handshaker := &testHandshaker{err: errTestHandshake}
+			core, logs := observer.New(zapcore.DebugLevel)
+			handler := NewConnHandler(
+				t.Context(),
+				zap.New(core),
+				handshaker,
+				func() commons.Subnets { return commons.ZeroSubnets },
+				subnetsIndex,
+				&mock.MockConnectionIndex{},
+				peerInfos,
+				newTestPeerStateIndex(peerInfos, subnetsIndex),
+				ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+				tt.isTrustedPeer,
+			)
 
-	handler.Handle().ConnectedF(net, conn)
+			net := newTestNetwork()
+			net.SetConnectedness(pid, libp2pnetwork.Connected)
+			conn := &testConn{
+				remotePeer:      pid,
+				remoteMultiaddr: mustMultiaddr("/ip4/127.0.0.1/tcp/13010"),
+				stats:           libp2pnetwork.ConnStats{Stats: libp2pnetwork.Stats{Direction: libp2pnetwork.DirOutbound}},
+			}
 
-	require.Eventually(t, func() bool {
-		return len(net.ClosedPeers()) == 1
-	}, 3*time.Second, 10*time.Millisecond)
-	require.Equal(t, []peer.ID{pid}, net.ClosedPeers())
-	require.Eventually(t, func() bool {
-		return peerInfos.PeerInfo(pid) == nil
-	}, 3*time.Second, 10*time.Millisecond)
-	require.Never(t, func() bool {
-		return peerInfos.State(pid) == peers.StateConnected
-	}, 250*time.Millisecond, 10*time.Millisecond)
+			handler.Handle().ConnectedF(net, conn)
+
+			require.Eventually(t, func() bool {
+				return len(net.ClosedPeers()) == 1
+			}, 3*time.Second, 10*time.Millisecond)
+			require.Equal(t, []peer.ID{pid}, net.ClosedPeers())
+			require.Eventually(t, func() bool {
+				return peerInfos.PeerInfo(pid) == nil
+			}, 3*time.Second, 10*time.Millisecond)
+			require.Never(t, func() bool {
+				return peerInfos.State(pid) == peers.StateConnected
+			}, 250*time.Millisecond, 10*time.Millisecond)
+
+			drops := logs.FilterMessage("not gonna connect this peer").All()
+			require.Len(t, drops, 1)
+			require.Equal(t, tt.logLevel, drops[0].Level)
+		})
+	}
 }
 
 func TestConnHandlerHandleOutboundConnectionRejectsAtLimit(t *testing.T) {
@@ -170,6 +194,7 @@ func TestConnHandlerHandleOutboundConnectionRejectsAtLimit(t *testing.T) {
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -194,6 +219,41 @@ func TestConnHandlerHandleOutboundConnectionRejectsAtLimit(t *testing.T) {
 	}, 250*time.Millisecond, 10*time.Millisecond)
 }
 
+func TestConnHandlerHandleOutboundConnectionKeepsTrustedPeerAtLimit(t *testing.T) {
+	pid := peer.ID("peer-outbound-trusted-at-limit")
+	peerInfos := peers.NewPeerInfoIndex()
+	subnetsIndex := peers.NewSubnetsIndex()
+	handshaker := &testHandshaker{}
+	handler := NewConnHandler(
+		t.Context(),
+		zap.NewNop(),
+		handshaker,
+		func() commons.Subnets { return commons.ZeroSubnets },
+		subnetsIndex,
+		&mock.MockConnectionIndex{LimitValue: true},
+		peerInfos,
+		newTestPeerStateIndex(peerInfos, subnetsIndex),
+		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		trustedPeers(pid),
+	)
+
+	net := newTestNetwork()
+	net.SetConnectedness(pid, libp2pnetwork.Connected)
+	conn := &testConn{
+		remotePeer:      pid,
+		remoteMultiaddr: mustMultiaddr("/ip4/127.0.0.1/tcp/13014"),
+		stats:           libp2pnetwork.ConnStats{Stats: libp2pnetwork.Stats{Direction: libp2pnetwork.DirOutbound}},
+	}
+
+	handler.Handle().ConnectedF(net, conn)
+
+	require.Eventually(t, func() bool {
+		return peerInfos.State(pid) == peers.StateConnected
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, handshaker.CallCount())
+	require.Empty(t, net.ClosedPeers())
+}
+
 func TestConnHandlerHandleDeduplicatesConcurrentOutboundHandshakes(t *testing.T) {
 	pid := peer.ID("peer-dedup")
 	peerInfos := peers.NewPeerInfoIndex()
@@ -212,6 +272,7 @@ func TestConnHandlerHandleDeduplicatesConcurrentOutboundHandshakes(t *testing.T)
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -262,6 +323,7 @@ func TestConnHandlerHandleInboundConnectionWaitsForHandshake(t *testing.T) {
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -314,6 +376,7 @@ func TestConnHandlerHandleInboundConnectionRejectsPeerWithoutSharedSubnets(t *te
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -350,6 +413,55 @@ func TestConnHandlerHandleInboundConnectionRejectsPeerWithoutSharedSubnets(t *te
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
+func TestConnHandlerHandleInboundConnectionKeepsTrustedPeerWithoutSharedSubnets(t *testing.T) {
+	pid := peer.ID("peer-inbound-trusted-no-shared")
+	peerInfos := peers.NewPeerInfoIndex()
+	subnetsIndex := peers.NewSubnetsIndex()
+	handshaker := &testHandshaker{}
+	mySubnets := commons.ZeroSubnets
+	mySubnets.Set(1)
+	peerSubnets := commons.ZeroSubnets
+	peerSubnets.Set(2)
+	subnetsIndex.UpdatePeerSubnets(pid, peerSubnets)
+
+	handler := NewConnHandler(
+		t.Context(),
+		zap.NewNop(),
+		handshaker,
+		func() commons.Subnets { return mySubnets },
+		subnetsIndex,
+		&mock.MockConnectionIndex{},
+		peerInfos,
+		newTestPeerStateIndex(peerInfos, subnetsIndex),
+		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		trustedPeers(pid),
+	)
+
+	net := newTestNetwork()
+	net.connectedness[pid] = libp2pnetwork.Connected
+	conn := &testConn{
+		remotePeer:      pid,
+		remoteMultiaddr: mustMultiaddr("/ip4/127.0.0.1/tcp/13004"),
+		stats:           libp2pnetwork.ConnStats{Stats: libp2pnetwork.Stats{Direction: libp2pnetwork.DirInbound}},
+	}
+
+	handler.Handle().ConnectedF(net, conn)
+
+	require.Eventually(t, func() bool {
+		return peerInfos.State(pid) == peers.StateDisconnected
+	}, 3*time.Second, 10*time.Millisecond)
+	peerInfos.UpdatePeerInfo(pid, func(info *peers.PeerInfo) {
+		info.LastHandshake = time.Now().Add(time.Hour)
+		info.LastHandshakeError = nil
+	})
+
+	require.Eventually(t, func() bool {
+		return peerInfos.State(pid) == peers.StateConnected
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, handshaker.CallCount(), "inbound path must not initiate handshake")
+	require.Empty(t, net.ClosedPeers())
+}
+
 func TestConnHandlerDisconnectedF(t *testing.T) {
 	pid := peer.ID("peer-disconnected")
 	peerInfos := peers.NewPeerInfoIndex()
@@ -371,6 +483,7 @@ func TestConnHandlerDisconnectedF(t *testing.T) {
 		peerInfos,
 		&testPeerStateIndex{peerInfos: peerInfos, subnets: subnetsIndex, scoreIndex: scoreIdx},
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 	bundle := handler.Handle()
 
@@ -418,6 +531,7 @@ func TestConnHandlerHandleIgnoresAlreadyConnectedPeer(t *testing.T) {
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
@@ -453,6 +567,7 @@ func TestConnHandlerHandleIgnoresAlreadyConnectingPeer(t *testing.T) {
 		peerInfos,
 		newTestPeerStateIndex(peerInfos, subnetsIndex),
 		ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Minute, time.Minute),
+		noTrustedPeers,
 	)
 
 	net := newTestNetwork()
