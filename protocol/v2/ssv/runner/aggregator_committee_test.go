@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -216,8 +217,9 @@ func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherParti
 }
 
 // A signing timeout means the signer isn't answering, so ProcessConsensus stops signing rather than waiting out a
-// timeout for each remaining aggregate and contribution. The entries signed before it are still broadcast, and the
-// failure is still returned and noted for the watcher.
+// timeout for each remaining aggregate and contribution. A failure that took slowSigningFailure counts as one, as
+// when a server behind the signer times out. The entries signed before the stop are still broadcast, and the failure
+// is still returned and noted for the watcher.
 func TestAggregatorCommitteeRunnerProcessConsensus_SigningTimeoutStopsSigning(t *testing.T) {
 	const version = spec.DataVersionElectra
 
@@ -225,32 +227,53 @@ func TestAggregatorCommitteeRunnerProcessConsensus_SigningTimeoutStopsSigning(t 
 	tests := []struct {
 		name          string
 		timeoutDomain phase0.DomainType
+		slow          bool
+		wantCause     error
 		wantErr       string
 		wantSigned    []phase0.ValidatorIndex
 	}{
 		{
 			name:          "aggregate times out",
 			timeoutDomain: spectypes.DomainAggregateAndProof,
+			wantCause:     context.DeadlineExceeded,
 			wantErr:       "failed to sign aggregate and proof for validator 1",
 		},
 		{
 			name:          "contribution times out",
 			timeoutDomain: spectypes.DomainContributionAndProof,
+			wantCause:     context.DeadlineExceeded,
+			wantErr:       "failed to sign contribution and proof for validator 1",
+			wantSigned:    []phase0.ValidatorIndex{1, 2}, // their aggregates
+		},
+		{
+			name:          "aggregate fails slowly",
+			timeoutDomain: spectypes.DomainAggregateAndProof,
+			slow:          true,
+			wantCause:     errSlowSigningFailure,
+			wantErr:       "failed to sign aggregate and proof for validator 1",
+		},
+		{
+			name:          "contribution fails slowly",
+			timeoutDomain: spectypes.DomainContributionAndProof,
+			slow:          true,
+			wantCause:     errSlowSigningFailure,
 			wantErr:       "failed to sign contribution and proof for validator 1",
 			wantSigned:    []phase0.ValidatorIndex{1, 2}, // their aggregates
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel() // a slow failure takes slowSigningFailure
+
 			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
-			signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: tt.timeoutDomain}
+			signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: tt.timeoutDomain, slow: tt.slow}
 			env.runner.signer = signer
 			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1, 2}, []int{1, 2}, version)
 
 			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, tt.wantCause)
 			require.ErrorContains(t, err, tt.wantErr)
-			requireNotedFailure(t, env.runner.BaseRunner, concluded, "deadline exceeded")
+			requireNotedFailure(t, env.runner.BaseRunner, concluded, tt.wantErr)
 
 			require.EqualValues(t, 1, signer.asked.Load(), "signing must stop after the first timeout")
 			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
@@ -304,11 +327,17 @@ func TestAggregatorCommitteeRunnerProcessConsensus_CanceledContextStopsSigning(t
 	}
 }
 
-// hangingSigner never answers a signing request under domain: each one ends with its timeout or, if endCtx is set,
-// by ending the duty's context. It counts the requests.
+// errSlowSigningFailure is the error a slow hangingSigner fails with: ssv-signer's answer when its own request to
+// Web3Signer times out.
+var errSlowSigningFailure = errors.New("500 Internal Server Error")
+
+// hangingSigner never answers a signing request under domain in time: each one ends with its timeout, with
+// errSlowSigningFailure after slowSigningFailure if slow is set, or by ending the duty's context if endCtx is set.
+// It counts the requests.
 type hangingSigner struct {
 	ekm.BeaconSigner
 	domain phase0.DomainType
+	slow   bool
 	endCtx context.CancelFunc
 	asked  atomic.Int32
 }
@@ -326,7 +355,11 @@ func (s *hangingSigner) SignBeaconObject(
 	}
 	s.asked.Add(1)
 	err := context.DeadlineExceeded
-	if s.endCtx != nil {
+	switch {
+	case s.slow:
+		time.Sleep(slowSigningFailure)
+		err = errSlowSigningFailure
+	case s.endCtx != nil:
 		s.endCtx()
 		err = ctx.Err()
 	}

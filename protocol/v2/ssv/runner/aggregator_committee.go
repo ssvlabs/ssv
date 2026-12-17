@@ -729,14 +729,13 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		return fmt.Errorf("failed to get aggregate and proofs: %w", err)
 	}
 
-	// A failure to sign one entry skips only that entry: the others are still broadcast, and the deferred join
-	// returns the failures alongside the outcome. Before Boole, aggregation and sync contributions ran in separate
-	// runners, and one role must not cost the other its partials here either: the decided value is processed
-	// once, so nothing signs it again. On Gloas the remote signer refuses every aggregate-and-proof (Web3Signer
-	// has no Gloas type for it) yet still signs contributions.
-	// A timeout stops signing instead (stopSigning): the signer isn't answering, so each remaining entry would only
-	// wait out its own timeout, holding up this slot's queue meanwhile. So does the duty's context ending, after which
-	// every remaining request fails anyway. The entries signed before the stop are still broadcast.
+	// A failure to sign one entry skips only that entry. The decided value is processed once, so an entry dropped
+	// here is lost, and one role must not cost the other its partials: on Gloas the remote signer refuses every
+	// aggregate-and-proof (Web3Signer has no Gloas type for it) yet still signs contributions. The deferred join
+	// returns the failures alongside the outcome.
+	// A timeout (see isSignerTimeout), or the duty's context ending, stops signing instead (stopSigning): each
+	// remaining request would fail too, a timeout only after waiting out its own while holding up this slot's queue.
+	// The entries signed before the stop are still broadcast.
 	var signErrs error
 	defer func() {
 		err = errors.Join(signErrs, err)
@@ -771,6 +770,7 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 			return fmt.Errorf("failed to get aggregate and proof hash root: %w", err)
 		}
 
+		signStart := time.Now()
 		msg, err := signBeaconObject(
 			ctx,
 			r, r.NetworkConfig, vDuty, hashRoot,
@@ -779,7 +779,7 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		)
 		if err != nil {
 			signErrs = errors.Join(signErrs, fmt.Errorf("failed to sign aggregate and proof for validator %d: %w", validatorIndex, err))
-			stopSigning = isSignerTimeout(err) || ctx.Err() != nil
+			stopSigning = isSignerTimeout(err, time.Since(signStart)) || ctx.Err() != nil
 			continue
 		}
 
@@ -817,6 +817,7 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		}
 
 		// Sign the contribution and proof
+		signStart := time.Now()
 		msg, err := signBeaconObject(
 			ctx,
 			r, r.NetworkConfig, vDuty, contribAndProof,
@@ -825,7 +826,7 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		)
 		if err != nil {
 			signErrs = errors.Join(signErrs, fmt.Errorf("failed to sign contribution and proof for validator %d: %w", validatorIndex, err))
-			stopSigning = isSignerTimeout(err) || ctx.Err() != nil
+			stopSigning = isSignerTimeout(err, time.Since(signStart)) || ctx.Err() != nil
 			continue
 		}
 
