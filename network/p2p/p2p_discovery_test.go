@@ -418,3 +418,19 @@ func TestPeerSelectionScore(t *testing.T) {
 		require.Equal(t, 9.0, score)
 	})
 }
+
+func TestVacantOutboundSlots_CountsPeersNotConnections(t *testing.T) {
+	ctx := t.Context()
+	localHost := newTestHost(t)
+	network := newTrimTestNetwork(localHost, nil, nil, commons.ZeroSubnets)
+	network.cfg.MaxPeers = 8
+
+	connectDuplicateInboundPeer(t, ctx, localHost, 2)
+	connectHosts(t, ctx, localHost, newTestHost(t)) // outbound peer
+
+	// 3 connections, from 2 peers.
+	vacant, inbound, outbound := network.vacantOutboundSlots()
+	require.Equal(t, 6, vacant)
+	require.Equal(t, 1, inbound)
+	require.Equal(t, 1, outbound)
+}
