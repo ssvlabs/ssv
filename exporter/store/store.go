@@ -64,6 +64,8 @@ const (
 	scheduledDutyKey           = "sd"
 	// slotKeyLen is the number of bytes used to encode a slot in keys.
 	slotKeyLen = 4
+	// committeeIDLen is the number of bytes of a committee ID in committee duty keys.
+	committeeIDLen = len(spectypes.CommitteeID{})
 
 	// Stable internal bytes used for role-aware committee-duty key prefixes.
 	committeeRolePrefixByte           byte = 0x00
@@ -303,8 +305,10 @@ func (s *DutyTraceStore) SaveCommitteeDuty(role spectypes.RunnerRole, duty *trac
 	return nil
 }
 
+// GetCommitteeDuties returns the slot's committee duties of the given roles (both committee roles if none),
+// grouped by role in the order given. It reads legacy records as RoleCommittee duties (see
+// decodeLegacyCommitteeDuty).
 func (s *DutyTraceStore) GetCommitteeDuties(slot phase0.Slot, roles ...spectypes.RunnerRole) ([]*traces.CommitteeDutyTrace, error) {
-	var duties []*traces.CommitteeDutyTrace
 	var errs *multierror.Error
 
 	if len(roles) == 0 {
@@ -314,38 +318,84 @@ func (s *DutyTraceStore) GetCommitteeDuties(slot phase0.Slot, roles ...spectypes
 		}
 	}
 
+	// wanted maps the key byte of each requested role back to the role.
+	wanted := make(map[byte]spectypes.RunnerRole, len(roles))
 	for _, role := range roles {
-		prefix, prefixErr := s.makeCommitteeSlotRolePrefix(slot, role)
-		if prefixErr != nil {
-			errs = multierror.Append(errs, fmt.Errorf("make committee slot-role prefix (slot=%d role=%d): %w", slot, role, prefixErr))
+		roleByte, err := CommitteeRunnerRoleToPrefix(role)
+		if err != nil {
+			errs = multierror.Append(errs, fmt.Errorf("map committee role to its key byte (slot=%d role=%d): %w", slot, role, err))
 			continue
 		}
-		ctx := fmt.Sprintf("slot=%d role=%d", slot, role)
-		iterationError := s.db.GetAll(prefix, func(i int, obj basedb.Obj) error {
-			// obj.Key is the key with the slot+role prefix trimmed, so a role-aware "cd" key leaves
-			// exactly the committee ID. A legacy (pre-migration) key whose committee ID starts with
-			// the RoleCommittee byte 0x00 aliases into this scan and leaves a shorter remainder;
-			// skip it rather than failing the whole slot on an unmarshal error. Such stragglers can
-			// only appear after a post-migration downgrade wrote fresh legacy keys.
-			if len(obj.Key) != len(spectypes.CommitteeID{}) {
+		wanted[roleByte] = role
+	}
+	if len(wanted) == 0 {
+		return nil, errs.ErrorOrNil()
+	}
+	_, wantLegacy := wanted[committeeRolePrefixByte]
+
+	type legacyDuty struct {
+		committeeID spectypes.CommitteeID
+		duty        *traces.CommitteeDutyTrace
+	}
+	byRole := make(map[spectypes.RunnerRole][]*traces.CommitteeDutyTrace, len(wanted))
+	var legacyDuties []legacyDuty
+	// roleAwareCommittees holds the committees with a role-aware RoleCommittee key at the slot.
+	roleAwareCommittees := make(map[spectypes.CommitteeID]struct{})
+
+	// One scan of the slot reads both key layouts: with the slot prefix trimmed, a role-aware key leaves its
+	// role's byte and the committee ID, and a legacy key just the committee ID.
+	iterationError := s.db.GetAll(s.makeCommitteeSlotPrefix(slot), func(_ int, obj basedb.Obj) error {
+		switch len(obj.Key) {
+		case 1 + committeeIDLen:
+			role, ok := wanted[obj.Key[0]]
+			if !ok {
 				return nil
+			}
+			committeeID := spectypes.CommitteeID(obj.Key[1:])
+			if role == spectypes.RoleCommittee {
+				roleAwareCommittees[committeeID] = struct{}{}
 			}
 			duty := new(traces.CommitteeDutyTrace)
 			if err := duty.UnmarshalSSZ(obj.Value); err != nil {
-				errs = multierror.Append(errs, fmt.Errorf("unmarshal committee duty (%s): %w", ctx, err))
-			} else {
-				duties = append(duties, duty)
+				errs = multierror.Append(errs, fmt.Errorf("unmarshal committee duty (slot=%d role=%d committeeID=%x): %w", slot, role, committeeID, err))
+				return nil
 			}
-			return nil
-		})
-		if iterationError != nil {
-			errs = multierror.Append(errs, fmt.Errorf("iterate committee duties (%s): %w", ctx, iterationError))
+			byRole[role] = append(byRole[role], duty)
+		case committeeIDLen:
+			if !wantLegacy {
+				return nil
+			}
+			committeeID := spectypes.CommitteeID(obj.Key)
+			duty, err := decodeLegacyCommitteeDuty(obj.Value)
+			if err != nil {
+				errs = multierror.Append(errs, fmt.Errorf("unmarshal legacy committee duty (slot=%d committeeID=%x): %w", slot, committeeID, err))
+				return nil
+			}
+			legacyDuties = append(legacyDuties, legacyDuty{committeeID: committeeID, duty: duty})
+		}
+		return nil
+	})
+	if iterationError != nil {
+		errs = multierror.Append(errs, fmt.Errorf("iterate committee duties (slot=%d): %w", slot, iterationError))
+	}
+
+	// A committee has both keys at a slot only if the node traced the slot across an upgrade or a downgrade: the
+	// role-aware one wins, as in GetCommitteeDuty.
+	for _, legacy := range legacyDuties {
+		if _, ok := roleAwareCommittees[legacy.committeeID]; !ok {
+			byRole[spectypes.RoleCommittee] = append(byRole[spectypes.RoleCommittee], legacy.duty)
 		}
 	}
 
+	var duties []*traces.CommitteeDutyTrace
+	for _, role := range roles {
+		duties = append(duties, byRole[role]...)
+	}
 	return duties, errs.ErrorOrNil()
 }
 
+// GetCommitteeDuty returns the committee's duty of the role at the slot. A RoleCommittee duty without a role-aware
+// record is read from its legacy record, if any (see decodeLegacyCommitteeDuty).
 func (s *DutyTraceStore) GetCommitteeDuty(slot phase0.Slot, role spectypes.RunnerRole, committeeID spectypes.CommitteeID) (duty *traces.CommitteeDutyTrace, err error) {
 	prefix, err := s.makeCommitteePrefix(slot, role, committeeID)
 	if err != nil {
@@ -358,6 +408,9 @@ func (s *DutyTraceStore) GetCommitteeDuty(slot phase0.Slot, role spectypes.Runne
 		return nil, fmt.Errorf("get committee duty (%s): %w", ctx, err)
 	}
 	if !found {
+		if role == spectypes.RoleCommittee {
+			return s.getLegacyCommitteeDuty(slot, committeeID)
+		}
 		return nil, fmt.Errorf("get committee duty (%s): %w", ctx, ErrNotFound)
 	}
 
@@ -367,6 +420,26 @@ func (s *DutyTraceStore) GetCommitteeDuty(slot phase0.Slot, role spectypes.Runne
 	}
 
 	return
+}
+
+// getLegacyCommitteeDuty reads the committee's RoleCommittee duty at the slot from its legacy key (see
+// decodeLegacyCommitteeDuty).
+func (s *DutyTraceStore) getLegacyCommitteeDuty(slot phase0.Slot, committeeID spectypes.CommitteeID) (*traces.CommitteeDutyTrace, error) {
+	ctx := fmt.Sprintf("slot=%d role=%d committeeID=%x", slot, spectypes.RoleCommittee, committeeID)
+
+	obj, found, err := s.db.Get(s.makeCommitteeSlotPrefix(slot), committeeID[:])
+	if err != nil {
+		return nil, fmt.Errorf("get legacy committee duty (%s): %w", ctx, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("get committee duty (%s): %w", ctx, ErrNotFound)
+	}
+
+	duty, err := decodeLegacyCommitteeDuty(obj.Value)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal legacy committee duty (%s): %w", ctx, err)
+	}
+	return duty, nil
 }
 
 // SetScheduledRole overwrites scheduled indices for a (slot, role).
@@ -532,6 +605,13 @@ func (s *DutyTraceStore) makeValidatorPrefix(slot phase0.Slot, role spectypes.Be
 		prefix = append(prefix, uInt64ToByteSlice(uint64(index[0]))...)
 	}
 	return prefix
+}
+
+// makeCommitteeSlotPrefix returns the prefix of every committee duty key of the slot, role-aware and legacy.
+func (s *DutyTraceStore) makeCommitteeSlotPrefix(slot phase0.Slot) []byte {
+	prefix := make([]byte, 0, len(committeeDutyTraceKey)+slotKeyLen)
+	prefix = append(prefix, []byte(committeeDutyTraceKey)...)
+	return append(prefix, slotToByteSlice(slot)...)
 }
 
 func (s *DutyTraceStore) makeCommitteeSlotRolePrefix(slot phase0.Slot, role spectypes.RunnerRole) ([]byte, error) {
