@@ -423,19 +423,18 @@ func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, http
 	return zero, errs
 }
 
-// fastestClientResult tries every beacon client at once (see tryClient) and returns the first success,
-// canceling the attempts still in flight. It is for a time-critical route such as block production: a slow
-// or hung client delays the result only when no other one answers. The client the result came from is
-// logged, since the configured order doesn't tell. When every client fails it returns their errors, joined in
-// the clients' configured order; with no clients it fails outright.
+// fastestClientResult tries every beacon client at once (see tryClient) and returns the first success with
+// the client it came from, canceling the attempts still in flight. It is for a time-critical route such as
+// block production: a slow or hung client delays the result only when no other one answers. When every client
+// fails it returns their errors, joined in the clients' configured order; with no clients it fails outright.
 //
 // Each attempt is bounded by the common timeout, so ctx need not carry a deadline. A canceled attempt may
 // still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
-func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, Client, error) {
 	var zero T
 	if len(gc.clients) == 0 {
 		// Without this, the loop below would return the zero result with a nil error, read as a success.
-		return zero, errMultiClient(errors.New("no clients available"), routeName)
+		return zero, nil, errMultiClient(errors.New("no clients available"), routeName)
 	}
 
 	// Canceled on return: once a client has succeeded, that stops the attempts still in flight.
@@ -460,15 +459,11 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 	for range gc.clients {
 		r := <-results
 		if r.err == nil {
-			gc.log.Debug("fastest client result",
-				zap.String("route_name", routeName),
-				zap.String("client_addr", gc.clients[r.clientIdx].Address()),
-			)
-			return r.res, nil
+			return r.res, gc.clients[r.clientIdx], nil
 		}
 		clientErrs[r.clientIdx] = r.err
 	}
-	return zero, errors.Join(clientErrs...)
+	return zero, nil, errors.Join(clientErrs...)
 }
 
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping

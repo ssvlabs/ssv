@@ -96,8 +96,8 @@ node would have returned a builder's bid ([issue #3227](https://github.com/ssvla
 With `Builders` configured, each of those beacon nodes contacts the builders, with the same per-slot auth. A
 beacon node that gets no bid, because it can't reach a builder or the builder turns down the repeated
 request, self-builds and can answer first. So for a builder's bids to be used, every one of the operator's
-beacon nodes has to be able to get them. The `fastest client result` debug log names the beacon node whose
-block was used.
+beacon nodes has to be able to get them. The `selected fastest gloas proposal` debug log names the beacon
+node whose block was used for the slot, and whether it self-built that block (`self_build`).
 
 ### MEV-Boost and commit-boost after Gloas
 
