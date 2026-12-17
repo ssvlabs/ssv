@@ -143,7 +143,7 @@ func TestLastResyncTime(t *testing.T) {
 	require.Equal(t, now.Unix(), got.Unix())
 }
 
-func TestDropVerificationJournal(t *testing.T) {
+func TestDropVerificationJournalKeepsResyncFlag(t *testing.T) {
 	s := newTestStorage(t)
 
 	require.NoError(t, s.SaveUnverifiedRange(nil, UnverifiedRange{From: 1, To: 9, Cursor: 1}))
@@ -151,7 +151,7 @@ func TestDropVerificationJournal(t *testing.T) {
 	require.NoError(t, s.SaveUnsettledBlock(nil, 6))
 	require.NoError(t, s.SetResyncRequired(nil))
 
-	require.NoError(t, s.DropVerificationJournal())
+	require.NoError(t, s.dropVerificationJournal())
 
 	// Ranges, log IDs and unsettled blocks are gone...
 	ranges, err := s.ListUnverifiedRanges(nil)

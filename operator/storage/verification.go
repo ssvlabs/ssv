@@ -153,11 +153,10 @@ func (s *storage) IsResyncRequired(r basedb.Reader) (bool, error) {
 	return found, nil
 }
 
-// DropVerificationJournal clears the background-verification journal: pending ranges, recorded
-// log IDs and unsettled blocks. It deliberately leaves the resync flags untouched — the resync
-// repair drops the journal before rebuilding, but keeps its flags until the verified resync
-// completes.
-func (s *storage) DropVerificationJournal() error {
+// dropVerificationJournal clears the background-verification journal: pending ranges, recorded
+// log IDs and unsettled blocks. DropRegistryData drops it with the registry it describes. It
+// leaves the resync flags untouched: the repair keeps them until its verified resync completes.
+func (s *storage) dropVerificationJournal() error {
 	if err := s.db.DropPrefix(unverifiedRangePrefix); err != nil {
 		return fmt.Errorf("drop unverified ranges: %w", err)
 	}

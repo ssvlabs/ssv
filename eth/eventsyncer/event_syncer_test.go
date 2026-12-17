@@ -576,7 +576,7 @@ func closedErrChan() <-chan error {
 // TestEventSyncer_RepairLoop exercises the whole seam end to end against the real event handler
 // and storage (only the execution client is mocked): an optimistic sync records incomplete log
 // IDs, background verification reads them back, compares against authoritative logs, detects the
-// miss and flags a resync; then the repair (drop journal + registry, keep the flag) and a
+// miss and flags a resync; then the repair (drop registry + journal, keep the flag) and a
 // verified resync rebuild clean state and clear the flag.
 func TestEventSyncer_RepairLoop(t *testing.T) {
 	logger := zaptest.NewLogger(t)
@@ -623,8 +623,7 @@ func TestEventSyncer_RepairLoop(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, flagged)
 
-	// Repair, as the boot path does on the next start: drop journal + registry, keep the flag.
-	require.NoError(t, nodeStorage.DropVerificationJournal())
+	// Repair, as the boot path does on the next start: drop registry + journal, keep the flag.
 	require.NoError(t, nodeStorage.DropRegistryData())
 
 	// Verified resync delivers the complete set; no range is journalled (nil journalFrom).

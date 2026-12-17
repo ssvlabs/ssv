@@ -247,8 +247,9 @@ func syncContractEvents(
 //
 // It handles two cases:
 //   - A resync was flagged (a background-verification miss) but not yet started: drop registry
-//     state and the stale verification journal, then mark the resync in progress. The drop
-//     happens before the mark, so a crash in between just re-drops and restarts cleanly.
+//     state, which drops the stale verification journal with it, then mark the resync in
+//     progress. The drop happens before the mark, so a crash in between just re-drops and
+//     restarts cleanly.
 //   - A resync is already in progress (a previous repair was interrupted): do NOT drop again —
 //     everything synced so far was inline-verified, so resume from the last-processed marker.
 //
@@ -275,9 +276,6 @@ func prepareRegistryResync(logger *zap.Logger, nodeStorage operatorstorage.Stora
 	logger.Warn("registry resync required: background verification previously found missing events; dropping registry state and resyncing from scratch with inline verification")
 	if err := nodeStorage.DropRegistryData(); err != nil {
 		return false, fmt.Errorf("failed to drop registry data for resync: %w", err)
-	}
-	if err := nodeStorage.DropVerificationJournal(); err != nil {
-		return false, fmt.Errorf("failed to drop verification journal for resync: %w", err)
 	}
 	if err := nodeStorage.SetResyncInProgress(nil); err != nil {
 		return false, fmt.Errorf("failed to mark resync in progress: %w", err)

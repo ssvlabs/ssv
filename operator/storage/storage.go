@@ -64,7 +64,6 @@ type Storage interface {
 	ClearResyncInProgress(rw basedb.ReadWriter) error
 	SetLastResyncTime(rw basedb.ReadWriter, t time.Time) error
 	GetLastResyncTime(r basedb.Reader) (time.Time, bool, error)
-	DropVerificationJournal() error
 
 	GetConfig(rw basedb.ReadWriter) (*ConfigLock, bool, error)
 	SaveConfig(rw basedb.ReadWriter, config *ConfigLock) error
@@ -221,9 +220,10 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 }
 
 // DropRegistryData drops what the node builds from the contract's events: shares, operators, recipients
-// with their nonces, the last processed block and the fork schedule record. The drops are separate
-// writes, so a mark is set before the first and removed after the last: a node that stopped in between
-// finds it at the next start (RegistryDropPending) and has to drop again before it syncs.
+// with their nonces, the last processed block, the fork schedule record and the verification journal of
+// the sync that built them. The drops are separate writes, so a mark is set before the first and removed
+// after the last: a node that stopped in between finds it at the next start (RegistryDropPending) and has
+// to drop again before it syncs.
 func (s *storage) DropRegistryData() error {
 	err := s.db.Set(OperatorStoragePrefix, registryDropPendingKey, []byte{1})
 	if err != nil {
@@ -248,6 +248,10 @@ func (s *storage) DropRegistryData() error {
 	err = s.DropRecipients()
 	if err != nil {
 		return fmt.Errorf("drop recipients: %w", err)
+	}
+	err = s.dropVerificationJournal()
+	if err != nil {
+		return fmt.Errorf("drop verification journal: %w", err)
 	}
 	err = s.db.Delete(OperatorStoragePrefix, registryDropPendingKey)
 	if err != nil {

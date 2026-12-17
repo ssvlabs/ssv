@@ -301,7 +301,6 @@ func TestE2E_DropDetectedAndRepaired(t *testing.T) {
 	// Repair (what the boot path does): drop registry + journal, then resync with inline
 	// verification — which recovers the dropped block from receipts.
 	require.NoError(t, nodeStorage.DropRegistryData())
-	require.NoError(t, nodeStorage.DropVerificationJournal())
 	_, err = es.SyncHistory(ctx, 0, true) // verify=true (inline)
 	require.NoError(t, err)
 
@@ -413,7 +412,6 @@ func TestE2E_PersistentDropWithoutReceiptsIsNotVerified(t *testing.T) {
 
 	// Repair, as the boot path does: drop registry + journal, then resync with inline verification.
 	require.NoError(t, nodeStorage.DropRegistryData())
-	require.NoError(t, nodeStorage.DropVerificationJournal())
 	_, err = es.SyncHistory(ctx, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, operatorCount(t, nodeStorage), "the repair recovered the dropped operator")
@@ -439,7 +437,6 @@ func TestE2E_MultiClientSettlesThroughOtherClientsReceipts(t *testing.T) {
 
 	// The repair on A recovers the block through B's receipts.
 	require.NoError(t, nodeStorage.DropRegistryData())
-	require.NoError(t, nodeStorage.DropVerificationJournal())
 	_, err = es.SyncHistory(ctx, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, 3, operatorCount(t, nodeStorage), "the repair recovered the dropped operator")
@@ -588,7 +585,6 @@ func TestE2E_DriftBeyondOperatorsRepaired(t *testing.T) {
 	// Repair as the boot path does: drop registry state + journal (never the key manager) and
 	// resync with inline verification, which recovers the dropped block from receipts.
 	require.NoError(t, nodeStorage.DropRegistryData())
-	require.NoError(t, nodeStorage.DropVerificationJournal())
 	_, err = es.SyncHistory(ctx, 0, true)
 	require.NoError(t, err, "the resync must tolerate replaying ValidatorAdded over the existing share account")
 
