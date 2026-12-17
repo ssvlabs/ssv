@@ -441,6 +441,45 @@ func TestVerifyLogs_UnsettledWithoutUsableReceipts(t *testing.T) {
 	}
 }
 
+// TestFetchLogsInBatches_EmitsUnsettledBlocks verifies that a verified fetch emits a block the
+// completeness check couldn't settle as an Unsettled entry, so the caller records it for later
+// verification rather than taking it as empty.
+func TestFetchLogsInBatches_EmitsUnsettledBlocks(t *testing.T) {
+	env := setupTestEnv(t)
+	contract, err := env.deployCallableContract()
+	require.NoError(t, err)
+	// Contract deploy is block 1; these create event blocks 2..4, one contract log each.
+	require.NoError(t, env.createBlocksWithLogs(contract, 3, 0))
+	const dropBlock uint64 = 3
+
+	rpcSrv, _ := env.sim.Node().RPCHandler()
+	srv := newRPCProxy(t, rpcSrv, func(req jsonrpcMessage, forward forwardFunc) *jsonrpcMessage {
+		switch req.Method {
+		case ethGetLogsMethod:
+			resp := forward(req)
+			resp.Result = dropLogsForBlock(t, resp.Result, dropBlock)
+			return &resp
+		case ethGetBlockReceiptsMethod:
+			return &jsonrpcMessage{Error: json.RawMessage(`{"code":-32601,"message":"the method eth_getBlockReceipts does not exist/is not available"}`)}
+		}
+		return nil
+	})
+
+	client, err := New(t.Context(), srv.URL, env.contractAddr, WithLogger(zaptest.NewLogger(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	client.bloomRetryDelay = 0
+
+	want := []BlockLogs{{BlockNumber: 2}, {BlockNumber: dropBlock, Unsettled: true}, {BlockNumber: 4}}
+	logsCh, errCh := client.fetchLogsInBatches(t.Context(), 2, 4, true)
+	got := make([]BlockLogs, 0, len(want))
+	for bl := range logsCh {
+		got = append(got, BlockLogs{BlockNumber: bl.BlockNumber, Unsettled: bl.Unsettled})
+	}
+	require.NoError(t, <-errCh)
+	require.Equal(t, want, got)
+}
+
 // TestVerifyLogCompleteness_SettlesSuspectViaReceiptsFallback verifies that a client that can't
 // serve receipts settles a suspect through the fallback (other clients' receipts, wired by
 // MultiClient) before resorting to timed re-requests, recovering a persistently dropped block.
