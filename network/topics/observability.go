@@ -28,7 +28,17 @@ var (
 			observability.InstrumentName(observabilityNamespace, "out"),
 			metric.WithUnit("{message}"),
 			metric.WithDescription("total number of outbound(broadcasted) messages")))
+
+	validationDroppedCounter = metrics.New(
+		meter.Int64Counter(
+			observability.InstrumentName(observabilityNamespace, "validation.dropped"),
+			metric.WithUnit("{message}"),
+			metric.WithDescription("total number of messages gossipsub dropped before validation because its validation queue was full or throttled")))
 )
+
+func messageDropReasonAttribute(reason string) attribute.KeyValue {
+	return attribute.String("ssv.p2p.message.drop_reason", reason)
+}
 
 func messageTopicAttribute(value string) attribute.KeyValue {
 	return attribute.String("ssv.p2p.message.topic", value)
