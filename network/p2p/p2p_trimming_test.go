@@ -278,6 +278,34 @@ func TestChoosePeersToTrim_DuplicateConnectionsTakeOneSlot(t *testing.T) {
 	assert.Equal(t, map[peer.ID]struct{}{lowValuePeer: {}, mediumValuePeer.ID(): {}}, trimmed)
 }
 
+func TestChoosePeersToTrim_SkipsDisconnectedPeers(t *testing.T) {
+	ctx := t.Context()
+	localHost := newTestHost(t)
+	connectedPeer := newTestHost(t)
+	disconnectedPeer := newTestHost(t)
+
+	connectHosts(t, ctx, localHost, connectedPeer)
+
+	network := newTrimTestNetwork(
+		localHost,
+		&testTopicsController{
+			topics: []string{"0", "3"},
+			peersByTopic: map[string][]peer.ID{
+				"0": {connectedPeer.ID()},
+				"3": {disconnectedPeer.ID()},
+			},
+			allPeers: []peer.ID{connectedPeer.ID(), disconnectedPeer.ID()},
+		},
+		nil,
+		subnetsFor(0),
+	)
+
+	// The topics controller lists disconnectedPeer, which scores lowest but isn't connected (as when it disconnects
+	// after being listed), so the one slot goes to connectedPeer.
+	trimmed := network.choosePeersToTrim(1, false)
+	assert.Equal(t, map[peer.ID]struct{}{connectedPeer.ID(): {}}, trimmed)
+}
+
 func TestHostConnStats_CountsPeersNotConnections(t *testing.T) {
 	ctx := t.Context()
 	localHost := newTestHost(t)
