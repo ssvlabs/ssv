@@ -17,6 +17,7 @@ import (
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm/ekmtest"
 
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
@@ -35,12 +36,12 @@ func (test *ValCheckSpecTest) Run(t *testing.T) {
 	// The spec's fixtures key the slashing-protection seeds by secret key hex, but our implementation
 	// uses public keys when calling IsAttestationSlashable.
 	slashableSlots := keyedByPublicKeyHex(t, test.SlashableSlots)
-	signer := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
+	signer := ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 	if len(test.SignedAttestations) > 0 {
 		signed := keyedByPublicKeyHex(t, test.SignedAttestations)
-		signer = ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManagerWithSignedAttestations(slashableSlots, signed))
+		signer = ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManagerWithSignedAttestations(slashableSlots, signed))
 	} else if len(test.SlashableSlots) > 0 {
-		signer = ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManagerWithSlashableSlots(slashableSlots))
+		signer = ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManagerWithSlashableSlots(slashableSlots))
 	}
 
 	// The node's view names one block for the slot (see NewGloasVoteChecker).
