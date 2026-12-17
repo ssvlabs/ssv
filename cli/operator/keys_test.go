@@ -306,12 +306,10 @@ func TestShareKeysNotRecoverableFromDatabase(t *testing.T) {
 
 	// startNode opens the database at dbPath and applies the migrations, as a node does on start.
 	startNode := func(t *testing.T, dbPath string, operatorPrivKey keys.OperatorPrivateKey) (*badger.DB, operatorstorage.Storage) {
-		db, err := badger.New(logger, basedb.Options{Path: dbPath})
+		cfg := &config{DBOptions: basedb.Options{Ctx: t.Context(), Path: dbPath}}
+		db, err := setupBadgerDB(logger, cfg, beaconConfig, operatorPrivKey)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-
-		cfg := &config{DBOptions: basedb.Options{Ctx: t.Context(), Path: dbPath}}
-		require.NoError(t, applyMigrations(logger, cfg, beaconConfig, operatorPrivKey, db, dbPath))
 
 		nodeStorage, err := operatorstorage.NewNodeStorage(beaconConfig, logger, db)
 		require.NoError(t, err)

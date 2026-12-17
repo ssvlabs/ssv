@@ -35,8 +35,15 @@ func setupBadgerDB(
 		}
 	}()
 
-	if err = applyMigrations(logger, cfg, beaconConfig, operatorPrivKey, db, cfg.DBOptions.Path); err != nil {
+	applied, err := applyMigrations(logger, cfg, beaconConfig, operatorPrivKey, db, cfg.DBOptions.Path)
+	if err != nil {
 		return nil, fmt.Errorf("apply migrations: %w", err)
+	}
+	if applied > 0 {
+		// Migrations were applied, so run a full GC cycle to reclaim any freed space.
+		if err = collectGarbageAfterMigrations(logger, cfg, db); err != nil {
+			return nil, err
+		}
 	}
 
 	return db, nil
@@ -54,7 +61,7 @@ func setupPebbleDB(
 	if err != nil {
 		return nil, fmt.Errorf("failed to open db: %w", err)
 	}
-	// On any later failure here (migrations/GC), close the freshly-opened db; on success the
+	// On a later failure here (migrations), close the freshly-opened db; on success the
 	// caller (newNode) owns it and tears it down via node.close().
 	defer func() {
 		if err != nil {
@@ -62,13 +69,17 @@ func setupPebbleDB(
 		}
 	}()
 
-	if err = applyMigrations(logger, cfg, beaconConfig, operatorPrivKey, db, dbPath); err != nil {
+	// Unlike badger, pebble gets no full GC cycle after migrations: there it compacts the whole database, which
+	// takes hours on an archive exporter and can't be canceled, while pebble's background compactions reclaim the
+	// space anyway. A migration that leaves a lot of garbage on pebble should compact the key range it touched.
+	if _, err = applyMigrations(logger, cfg, beaconConfig, operatorPrivKey, db, dbPath); err != nil {
 		return nil, fmt.Errorf("apply migrations: %w", err)
 	}
 
 	return db, nil
 }
 
+// applyMigrations runs the database migrations and returns how many it applied.
 func applyMigrations(
 	logger *zap.Logger,
 	cfg *config,
@@ -76,7 +87,7 @@ func applyMigrations(
 	operatorPrivKey keys.OperatorPrivateKey,
 	db basedb.Database,
 	dbPath string,
-) error {
+) (applied int, err error) {
 	migrationOpts := migrations.Options{
 		Db:              db,
 		DbPath:          dbPath,
@@ -84,15 +95,15 @@ func applyMigrations(
 		OperatorPrivKey: operatorPrivKey,
 	}
 
-	applied, err := migrations.Run(cfg.DBOptions.Ctx, logger, migrationOpts)
+	applied, err = migrations.Run(cfg.DBOptions.Ctx, logger, migrationOpts)
 	if err != nil {
-		return fmt.Errorf("failed to run migrations: %w", err)
+		return 0, fmt.Errorf("failed to run migrations: %w", err)
 	}
-	if applied == 0 {
-		return nil
-	}
+	return applied, nil
+}
 
-	// Migrations were applied, so run a full GC cycle to reclaim any freed space.
+// collectGarbageAfterMigrations runs a full GC cycle to reclaim the space freed by migrations.
+func collectGarbageAfterMigrations(logger *zap.Logger, cfg *config, db basedb.GarbageCollector) error {
 	logger.Debug("running full GC cycle...")
 
 	ctx, cancel := context.WithTimeout(cfg.DBOptions.Ctx, 6*time.Minute)

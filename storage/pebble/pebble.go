@@ -174,6 +174,8 @@ func (pdb *DB) QuickGC(ctx context.Context) error {
 	return nil // pebble db does not require periodic gc
 }
 
+// FullGC compacts the whole key range, which can take hours on a large database. It ignores the context: pebble's
+// Compact can't be canceled.
 func (pdb *DB) FullGC(context.Context) error {
 	iter, err := pdb.NewIter(nil)
 	if err != nil {
