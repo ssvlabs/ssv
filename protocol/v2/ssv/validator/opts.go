@@ -52,6 +52,7 @@ type CommonOptions struct {
 	ExporterMode        bool
 	QueueSize           int
 	GasLimit            uint64
+	GasLimitEPBS        uint64
 	MessageValidator    validation.MessageValidator
 	Graffiti            []byte
 	ProposerDelay       time.Duration

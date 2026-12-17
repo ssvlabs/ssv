@@ -30,10 +30,6 @@ import (
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
-const (
-	DefaultGasLimit = uint64(36_000_000)
-)
-
 type ValidatorRegistrationRunner struct {
 	*BaseRunner
 
@@ -53,7 +49,8 @@ type ValidatorRegistrationRunnerOptions struct {
 
 	ValidatorRegistrationSubmitter ValidatorRegistrationSubmitter
 	FeeRecipientProvider           feeRecipientProvider
-	GasLimit                       uint64
+	// GasLimit is the operator's ExperimentalGasLimit; 0 signs DefaultGasLimit.
+	GasLimit uint64
 }
 
 func NewValidatorRegistrationRunner(opts ValidatorRegistrationRunnerOptions) (Runner, error) {
@@ -243,8 +240,6 @@ func (r *ValidatorRegistrationRunner) buildValidatorRegistration(slot phase0.Slo
 		return nil, fmt.Errorf("could not get fee recipient for validator %x: %w", validatorPubKey, err)
 	}
 
-	// Set the default GasLimit value if it hasn't been specified already, use 36 or 30 depending
-	// on the current epoch as compared to when this transition is supposed to happen.
 	gasLimit := r.gasLimit
 	if gasLimit == 0 {
 		gasLimit = DefaultGasLimit

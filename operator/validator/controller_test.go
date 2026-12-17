@@ -2123,6 +2123,111 @@ func TestSetupRunnersCutoffFeeRecipient(t *testing.T) {
 	require.Equal(t, []feeRecipientAsk{ask, ask, ask}, recipients.asks, "two value checks, then the preferences")
 }
 
+// gasLimitRecordingSigner records the gas limit of each validator registration and proposer preference it is asked to
+// sign, then refuses, which ends the duty.
+type gasLimitRecordingSigner struct {
+	ekm.BeaconSigner
+	registrations []uint64
+	preferences   []uint64
+}
+
+func (s *gasLimitRecordingSigner) SignBeaconObject(
+	_ context.Context,
+	obj spectypes.HashRoot,
+	_ phase0.Domain,
+	_ phase0.BLSPubKey,
+	_ phase0.Slot,
+	_ phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	switch o := obj.(type) {
+	case *v1.ValidatorRegistration:
+		s.registrations = append(s.registrations, o.GasLimit)
+	case *gloas.ProposerPreferences:
+		s.preferences = append(s.preferences, o.TargetGasLimit)
+	}
+	return nil, phase0.Root{}, errors.New("not signing")
+}
+
+// gasLimitTestBeacon serves what a validator-registration and a proposer-preferences duty read before signing.
+type gasLimitTestBeacon struct{ beacon.BeaconNode }
+
+func (gasLimitTestBeacon) DomainData(context.Context, phase0.Epoch, phase0.DomainType) (phase0.Domain, error) {
+	return phase0.Domain{}, nil
+}
+
+func (gasLimitTestBeacon) ProposerDutiesDependentRoot(context.Context, phase0.Epoch) (phase0.Root, error) {
+	return phase0.Root{0x01}, nil
+}
+
+// fixedFeeRecipientStore serves the same fee recipient for every validator registration.
+type fixedFeeRecipientStore struct{ registrystorage.ValidatorStore }
+
+func (fixedFeeRecipientStore) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+	return bellatrix.ExecutionAddress{0xb2}, nil
+}
+
+// SetupRunners gives each side of the Gloas fork its own gas-limit setting: validator registrations sign
+// ExperimentalGasLimit, proposer preferences ExperimentalGasLimitEPBS, and neither reaches the other. Unset, both sign
+// DefaultGasLimit (the test network has no gas-limit schedule).
+func TestSetupRunnersGasLimitPerFork(t *testing.T) {
+	const gloasEpoch = phase0.Epoch(10)
+	netCfg := networkconfig.TestNetworkWithGloas(gloasEpoch)
+	require.Empty(t, netCfg.GasLimitSchedule, "the default fallback below assumes no schedule")
+	lastPreGloasSlot := netCfg.FirstSlotAtEpoch(gloasEpoch) - 1
+	firstGloasSlot := netCfg.FirstSlotAtEpoch(gloasEpoch)
+
+	tests := map[string]struct {
+		gasLimit, gasLimitEPBS            uint64
+		wantRegistration, wantPreferences uint64
+	}{
+		"neither set":         {wantRegistration: runner.DefaultGasLimit, wantPreferences: runner.DefaultGasLimit},
+		"both set":            {gasLimit: 60_000_000, gasLimitEPBS: 120_000_000, wantRegistration: 60_000_000, wantPreferences: 120_000_000},
+		"only the pre-Gloas":  {gasLimit: 60_000_000, wantRegistration: 60_000_000, wantPreferences: runner.DefaultGasLimit},
+		"only the post-Gloas": {gasLimitEPBS: 120_000_000, wantRegistration: runner.DefaultGasLimit, wantPreferences: 120_000_000},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			share := &types.SSVShare{
+				Share: spectypes.Share{
+					ValidatorIndex:  1,
+					ValidatorPubKey: createPubKey(byte('5')),
+					SharePubKey:     make([]byte, 48),
+				},
+			}
+			operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+			signer := &gasLimitRecordingSigner{}
+			options := &validator.CommonOptions{
+				NetworkConfig: netCfg,
+				Beacon:        gasLimitTestBeacon{},
+				Signer:        signer,
+				FeeRecipients: &recordingFeeRecipients{addr: bellatrix.ExecutionAddress{0xb2}},
+				GasLimit:      tt.gasLimit,
+				GasLimitEPBS:  tt.gasLimitEPBS,
+			}
+
+			runners, err := SetupRunners(t.Context(), share, operator, nil, fixedFeeRecipientStore{}, options)
+			require.NoError(t, err)
+
+			duty := func(role spectypes.BeaconRole, slot phase0.Slot) *spectypes.ValidatorDuty {
+				return &spectypes.ValidatorDuty{
+					Type:           role,
+					PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+					ValidatorIndex: share.ValidatorIndex,
+					Slot:           slot,
+				}
+			}
+			// Both duties fail at the signer's refusal; only what they asked it to sign matters.
+			_ = runners[types.RoleValidatorRegistration].StartNewDuty(t.Context(), zap.NewNop(),
+				duty(types.BNRoleValidatorRegistration, lastPreGloasSlot), 3)
+			_ = runners[spectypes.RoleProposerPreferences].StartNewDuty(t.Context(), zap.NewNop(),
+				duty(spectypes.BNRoleProposerPreferences, firstGloasSlot), 3)
+
+			require.Equal(t, []uint64{tt.wantRegistration}, signer.registrations, "validator registration")
+			require.Equal(t, []uint64{tt.wantPreferences}, signer.preferences, "proposer preferences")
+		})
+	}
+}
+
 func TestSetupCommitteeRunnersProposerF(t *testing.T) {
 	netCfg := buildProposerFTestNetworkConfig(t, phase0.Epoch(math.MaxUint64)) // pre-Boole-fork
 	committee := buildProposerFTestCommittee()
