@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/herumi/bls-eth-go-binary/bls"
@@ -200,4 +202,16 @@ func (b *BaseRunner) resolveDuplicateSignature(container *ssv.PartialSigContaine
 	if err == nil {
 		container.AddSignature(msg)
 	}
+}
+
+// slowSigningFailure is how long a failed signing request can take before isSignerTimeout counts it as a timeout.
+const slowSigningFailure = 2 * time.Second
+
+// isSignerTimeout reports whether a signing request that failed with err after took means the signer didn't answer
+// in time (e.g. a remote signer that's down or overloaded) rather than refusing the object. A refusal comes back at
+// once, so any failure that took slowSigningFailure counts too: a server behind the signer may have timed out, as when
+// Web3Signer hangs and ssv-signer answers 500.
+func isSignerTimeout(err error, took time.Duration) bool {
+	var netErr net.Error
+	return took >= slowSigningFailure || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }

@@ -729,8 +729,24 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		return fmt.Errorf("failed to get aggregate and proofs: %w", err)
 	}
 
+	// A failure to sign one entry skips only that entry. The decided value is processed once, so an entry dropped
+	// here is lost, and one role must not cost the other its partials: on Gloas the remote signer refuses every
+	// aggregate-and-proof (Web3Signer has no Gloas type for it) yet still signs contributions. The deferred join
+	// returns the failures alongside the outcome.
+	// A timeout (see isSignerTimeout), or the duty's context ending, stops signing instead (stopSigning): each
+	// remaining request would fail too, a timeout only after waiting out its own while holding up this slot's queue.
+	// The entries signed before the stop are still broadcast.
+	var signErrs error
+	defer func() {
+		err = errors.Join(signErrs, err)
+	}()
+	stopSigning := false
+
 	messages := make([]*spectypes.PartialSignatureMessage, 0)
 	for i, aggProof := range aggProofs {
+		if stopSigning {
+			break
+		}
 		validatorIndex := consensusData.Aggregators[i].ValidatorIndex
 
 		_, exists := r.Share[validatorIndex]
@@ -749,9 +765,12 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		// Sign the aggregate and proof
 		hashRoot, err := ssvtypes.GetAggregateAndProofHashRoot(aggProof)
 		if err != nil {
+			// Not per-entry, unlike a signing failure: only the decided value's version can fail this, and
+			// GetAggregateAndProofs has accepted it already.
 			return fmt.Errorf("failed to get aggregate and proof hash root: %w", err)
 		}
 
+		signStart := time.Now()
 		msg, err := signBeaconObject(
 			ctx,
 			r, r.NetworkConfig, vDuty, hashRoot,
@@ -759,7 +778,9 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 			spectypes.DomainAggregateAndProof,
 		)
 		if err != nil {
-			return fmt.Errorf("failed to sign aggregate and proof: %w", err)
+			signErrs = errors.Join(signErrs, fmt.Errorf("failed to sign aggregate and proof for validator %d: %w", validatorIndex, err))
+			stopSigning = isSignerTimeout(err, time.Since(signStart)) || ctx.Err() != nil
+			continue
 		}
 
 		messages = append(messages, msg)
@@ -771,6 +792,9 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 	}
 
 	for i, contribution := range contributions {
+		if stopSigning {
+			break
+		}
 		validatorIndex := consensusData.Contributors[i].ValidatorIndex
 
 		_, exists := r.Share[validatorIndex]
@@ -793,6 +817,7 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 		}
 
 		// Sign the contribution and proof
+		signStart := time.Now()
 		msg, err := signBeaconObject(
 			ctx,
 			r, r.NetworkConfig, vDuty, contribAndProof,
@@ -800,7 +825,9 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 			spectypes.DomainContributionAndProof,
 		)
 		if err != nil {
-			return fmt.Errorf("failed to sign contribution and proof: %w", err)
+			signErrs = errors.Join(signErrs, fmt.Errorf("failed to sign contribution and proof for validator %d: %w", validatorIndex, err))
+			stopSigning = isSignerTimeout(err, time.Since(signStart)) || ctx.Err() != nil
+			continue
 		}
 
 		messages = append(messages, msg)
