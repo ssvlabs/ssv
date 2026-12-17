@@ -193,6 +193,10 @@ func TestDropRegistryData(t *testing.T) {
 	}
 	require.NoError(t, storage.SaveLastProcessedBlock(nil, big.NewInt(100)))
 	require.NoError(t, storage.SaveRegistryForkSchedule(nil, &RegistryForkSchedule{LastProcessedBlock: 100}))
+	require.NoError(t, storage.SaveUnverifiedRange(nil, UnverifiedRange{From: 10, To: 100, Cursor: 10}))
+	require.NoError(t, storage.SaveBlockLogIDs(nil, 50, []byte{0, 0}))
+	require.NoError(t, storage.SaveUnsettledBlock(nil, 60))
+	require.NoError(t, storage.SetResyncRequired(nil))
 	requireSaved(t, len(operatorIDs), len(sharePubKeys), len(recipientOwners))
 
 	// Re-open storage and check again that everything is still saved.
@@ -213,6 +217,20 @@ func TestDropRegistryData(t *testing.T) {
 	_, found, err = storage.GetRegistryForkSchedule(nil)
 	require.NoError(t, err)
 	require.False(t, found, "a resync starts with a fresh fork schedule record")
+
+	// The verification journal describes the dropped sync, so it goes too, while a requested resync stays requested.
+	ranges, err := storage.ListUnverifiedRanges(nil)
+	require.NoError(t, err)
+	require.Empty(t, ranges)
+	_, found, err = storage.GetBlockLogIDs(nil, 50)
+	require.NoError(t, err)
+	require.False(t, found)
+	unsettled, err := storage.ListUnsettledBlocks(nil)
+	require.NoError(t, err)
+	require.Empty(t, unsettled)
+	resyncRequired, err := storage.IsResyncRequired(nil)
+	require.NoError(t, err)
+	require.True(t, resyncRequired)
 
 	// Re-open storage and check again that everything is still dropped.
 	storage, err = NewNodeStorage(network.Beacon, logger, db)
