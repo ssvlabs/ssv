@@ -141,18 +141,23 @@ func (e *aggregatorCommitteeRunnerEnv) startAndFeedThroughConsensus(t *testing.T
 }
 
 // postConsensusValidators returns, in ascending order, the validators the runner broadcast post-consensus partial
-// signatures for.
+// signatures for. It fails the test if the runner broadcast more than one post-consensus message, or one with no
+// partials.
 func (e *aggregatorCommitteeRunnerEnv) postConsensusValidators(t *testing.T) []phase0.ValidatorIndex {
 	t.Helper()
 
 	var validators []phase0.ValidatorIndex
+	broadcasts := 0
 	for _, msg := range partialSigBroadcasts(e.network.BroadcastedMsgs) {
 		if psig := decodeBroadcastedPartialSig(t, msg); psig.Type == spectypes.PostConsensusPartialSig {
+			broadcasts++
+			require.NotEmpty(t, psig.Messages, "a post-consensus message with no partials")
 			for _, partial := range psig.Messages {
 				validators = append(validators, partial.ValidatorIndex)
 			}
 		}
 	}
+	require.LessOrEqual(t, broadcasts, 1, "at most one post-consensus message per duty")
 	slices.Sort(validators)
 	return slices.Compact(validators)
 }
@@ -258,22 +263,45 @@ func TestAggregatorCommitteeRunnerProcessConsensus_SigningTimeoutStopsSigning(t 
 func TestAggregatorCommitteeRunnerProcessConsensus_CanceledContextStopsSigning(t *testing.T) {
 	const version = spec.DataVersionElectra
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	// Validators 1 and 2 are both aggregators and contributors, and the aggregates are signed first.
+	tests := []struct {
+		name         string
+		cancelDomain phase0.DomainType
+		wantErr      string
+		wantSigned   []phase0.ValidatorIndex
+	}{
+		{
+			name:         "canceled while signing an aggregate",
+			cancelDomain: spectypes.DomainAggregateAndProof,
+			wantErr:      "failed to sign aggregate and proof for validator 1",
+		},
+		{
+			name:         "canceled while signing a contribution",
+			cancelDomain: spectypes.DomainContributionAndProof,
+			wantErr:      "failed to sign contribution and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{1, 2}, // their aggregates
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
-	signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: spectypes.DomainAggregateAndProof, endCtx: cancel}
-	env.runner.signer = signer
-	duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1, 2}, []int{1, 2}, version)
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: tt.cancelDomain, endCtx: cancel}
+			env.runner.signer = signer
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1, 2}, []int{1, 2}, version)
 
-	concluded, err := env.startAndFeedThroughConsensus(t, ctx, duty, version)
-	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorContains(t, err, "failed to sign aggregate and proof for validator 1")
-	require.Empty(t, concluded, "the duty stays open")
-	require.Empty(t, env.runner.dutyFailureNoted, "a cancellation isn't noted")
+			concluded, err := env.startAndFeedThroughConsensus(t, ctx, duty, version)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Empty(t, concluded, "the duty stays open")
+			require.Empty(t, env.runner.dutyFailureNoted, "a cancellation isn't noted")
 
-	require.EqualValues(t, 1, signer.asked.Load(), "signing must stop once the context ends")
-	require.Empty(t, env.postConsensusValidators(t))
+			require.EqualValues(t, 1, signer.asked.Load(), "signing must stop once the context ends")
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
+		})
+	}
 }
 
 // hangingSigner never answers a signing request under domain: each one ends with its timeout or, if endCtx is set,
