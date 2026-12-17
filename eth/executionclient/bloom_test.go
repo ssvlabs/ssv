@@ -340,7 +340,7 @@ func TestReceiptsUnsupported_FallsBackToTimedRetry(t *testing.T) {
 	rpcSrv, _ := env.sim.Node().RPCHandler()
 
 	// Drop block 4's logs from wide queries and from the first two single-block
-	// requests, then start telling the truth — so only a delayed retry recovers it.
+	// requests, then start telling the truth — so only a timed retry recovers it.
 	// Receipts are rejected as an unsupported method.
 	const dropBlock uint64 = 4
 	var singleBlockCalls atomic.Int32
@@ -369,6 +369,7 @@ func TestReceiptsUnsupported_FallsBackToTimedRetry(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	client.bloomRetryDelay = 0
 
 	currentBlock, err := client.client.BlockNumber(t.Context())
 	require.NoError(t, err)
@@ -388,8 +389,8 @@ func TestReceiptsUnsupported_FallsBackToTimedRetry(t *testing.T) {
 // TestVerifyLogs_UnsettledWithoutUsableReceipts verifies that a block the EL persistently drops
 // from eth_getLogs, on an EL that can't serve its receipts, comes back Unsettled — not presumed a
 // bloom false positive, nor failing the whole check — whether receipts are unsupported, empty, not
-// found or the lookup errors. The timed re-requests spend exactly the retry budget: the batched
-// re-request that made it a suspect counts as the first attempt.
+// found or the lookup errors. The block is re-requested exactly DefaultBloomRetryAttempts times,
+// counting the one before receipts are tried.
 func TestVerifyLogs_UnsettledWithoutUsableReceipts(t *testing.T) {
 	receiptsResponses := map[string]jsonrpcMessage{
 		"unsupported":  {Error: json.RawMessage(`{"code":-32601,"message":"the method eth_getBlockReceipts does not exist/is not available"}`)},
@@ -427,6 +428,7 @@ func TestVerifyLogs_UnsettledWithoutUsableReceipts(t *testing.T) {
 			client, err := New(t.Context(), srv.URL, env.contractAddr, WithLogger(zaptest.NewLogger(t)))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			client.bloomRetryDelay = 0
 
 			blockLogs, err := client.VerifyLogs(t.Context(), 2, 4)
 			require.NoError(t, err)
@@ -645,8 +647,8 @@ func TestBlockContractLogs_ReprobesUnsupportedReceipts(t *testing.T) {
 }
 
 // TestBloomFalsePositive_ConfirmedByReceipts verifies that a block whose bloom matches
-// the contract without holding any of its events (a bloom false positive) is confirmed
-// empty via receipts without injecting spurious logs or failing the fetch.
+// the contract without holding any of its events (a bloom false positive) is settled by
+// its receipts, without injecting spurious logs or failing the fetch.
 func TestBloomFalsePositive_ConfirmedByReceipts(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 
@@ -654,16 +656,17 @@ func TestBloomFalsePositive_ConfirmedByReceipts(t *testing.T) {
 	contract, err := env.deployCallableContract()
 	require.NoError(t, err)
 
-	// Blocks 2, 3 have events; block 4 is empty.
+	// Block 1 deploys the contract, which emits no event; blocks 2 and 3 have events.
 	const totalBlocks = 2
 	err = env.createBlocksWithLogs(contract, totalBlocks, 0)
 	require.NoError(t, err)
-	env.sim.Commit()
 
 	rpcSrv, _ := env.sim.Node().RPCHandler()
 
-	// Force block 4's bloom to match everything, making it a guaranteed false positive.
-	const falsePositiveBlock uint64 = 4
+	// Force block 1's bloom to match everything, making it a guaranteed false positive. It holds
+	// the deployment, so its receipts prove it has none of the contract's events; an empty
+	// block's zero receipts would read as a broken receipt store instead.
+	const falsePositiveBlock uint64 = 1
 	var receiptsCalls atomic.Int32
 	saturatedBloom := "0x" + strings.Repeat("ff", 256)
 
@@ -700,6 +703,7 @@ func TestBloomFalsePositive_ConfirmedByReceipts(t *testing.T) {
 
 	allLogs := make([]ethtypes.Log, 0, totalBlocks)
 	for block := range logsCh {
+		require.False(t, block.Unsettled, "receipts should settle block %d", block.BlockNumber)
 		allLogs = append(allLogs, block.Logs...)
 	}
 	require.NoError(t, <-errCh)
