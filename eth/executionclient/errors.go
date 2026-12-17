@@ -29,9 +29,9 @@ const (
 	errCodeMethodNotSupported = -32004
 )
 
-// isRPCMethodNotFoundError checks if the provided error indicates the server does not
+// isRPCMethodUnavailableError checks if the provided error indicates the server does not
 // support the requested RPC method.
-func isRPCMethodNotFoundError(err error) bool {
+func isRPCMethodUnavailableError(err error) bool {
 	var rpcErr rpc.Error
 	if errors.As(err, &rpcErr) {
 		code := rpcErr.ErrorCode()

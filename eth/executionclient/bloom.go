@@ -355,7 +355,7 @@ func (ec *ExecutionClient) BlockContractLogs(ctx context.Context, block uint64) 
 	switch {
 	case err == nil:
 		return logs, true, nil
-	case isRPCMethodNotFoundError(err):
+	case isRPCMethodUnavailableError(err):
 		ec.rememberReceiptsUnsupported()
 		ec.logger.Info("execution client does not support eth_getBlockReceipts, so it can't authoritatively verify blocks whose bloom matches the contract",
 			zap.Duration("recheck_in", receiptsUnsupportedRecheckInterval))
