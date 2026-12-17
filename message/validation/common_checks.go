@@ -139,9 +139,10 @@ func (mv *messageValidator) validateDutyCount(
 	// Rule: valid number of duties per epoch:
 	// - 2 for aggregation, validator registration and PTC attestation
 	// - the tracked exit-duty count for voluntary exit
-	// - 2*V for Committee and AggregatorCommittee duty (where V is the number of validators in the cluster) (if no validator is doing sync committee in this epoch)
+	// - for Committee and AggregatorCommittee, min(2*V, SlotsPerEpoch) for a cluster of V validators, or
+	//   SlotsPerEpoch if one of them may be in the sync committee
 	// - SlotsPerEpoch for proposer preferences
-	// - else, accept
+	// - no limit for the other roles
 	if dutyCount > dutyLimit {
 		e := ErrTooManyDutiesPerEpoch
 		e.got = fmt.Sprintf("%v (role %v)", dutyCount, ssvtypes.RunnerRoleToString(msgID.GetRoleType()))
@@ -170,17 +171,19 @@ func (mv *messageValidator) dutyLimit(msgID spectypes.MessageID, slot phase0.Slo
 		validatorIndexCount := uint64(len(validatorIndices))
 		slotsPerEpoch := mv.netCfg.SlotsPerEpoch
 
-		// Skip duty search if validators * 2 exceeds slots per epoch,
-		// as the maximum duties per epoch is capped at the number of slots.
-		// This avoids unnecessary checks.
+		// Each validator has one attestation slot per epoch, so the limit is 2*V (with a reorg margin), capped at
+		// SlotsPerEpoch. A sync committee member gives the committee a duty in every slot, lifting the limit to the
+		// cap, so a committee below the cap looks for one. The limit holds for the whole epoch: in a period's last
+		// epoch, the incoming committee (on duty in its last slot, see SyncCommitteeDutyPeriodAtSlot) counts too.
+		// Until both periods are fetched a member can't be ruled out, and a lower limit would make a node without
+		// the data drop the committee's later duties (see validateBeaconDuty).
 		if validatorIndexCount < slotsPerEpoch/2 {
-			// Check if there is at least one validator in the sync committee during this epoch.
-			// If so, the duty limit is equal to the number of slots per epoch.
-			// The limit caps the whole epoch, so it must not vary by slot: in a period's last epoch, the incoming
-			// committee (on duty in its last slot, see SyncCommitteeDutyPeriodAtSlot) counts too.
 			epoch := mv.netCfg.EstimatedEpochAtSlot(slot)
 			period := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch)
 			nextEpochPeriod := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch + 1)
+			if !mv.syncCommitteePeriodsFetched(period, nextEpochPeriod) {
+				return slotsPerEpoch, true
+			}
 			for _, i := range validatorIndices {
 				if mv.inSyncCommittee(i, period, nextEpochPeriod) {
 					return slotsPerEpoch, true
@@ -205,90 +208,73 @@ func (mv *messageValidator) inSyncCommittee(validatorIndex phase0.ValidatorIndex
 		otherPeriod != period && mv.dutyStore.SyncCommittee.Duty(otherPeriod, validatorIndex) != nil
 }
 
+// syncCommitteePeriodsFetched reports whether the sync committee duties of both periods are fetched, so that a
+// false inSyncCommittee rules the validator out.
+func (mv *messageValidator) syncCommitteePeriodsFetched(period, otherPeriod uint64) bool {
+	return mv.dutyStore.SyncCommittee.IsPeriodSet(period) &&
+		(otherPeriod == period || mv.dutyStore.SyncCommittee.IsPeriodSet(otherPeriod))
+}
+
+// validateBeaconDuty checks a message against the beacon duties this node has fetched, ignoring it only when they
+// rule its duty out. Without the data (not fetched yet, a failed fetch, already erased, or never fetched, as on a
+// standard-mode exporter) the node accepts: gossipsub forwards only accepted messages, so where such a node is the
+// only path between a committee's operators, ignoring would stall the duty, as its partials are broadcast only
+// once. Nodes holding the data still filter, so an insider's spam (the signer must be in the validator's
+// committee) stops one hop past the nodes without it.
 func (mv *messageValidator) validateBeaconDuty(
 	role spectypes.RunnerRole,
 	slot phase0.Slot,
 	indices []phase0.ValidatorIndex,
-	randaoMsg bool,
 ) error {
 	epoch := mv.netCfg.EstimatedEpochAtSlot(slot)
 
-	// The non-committee role checks below index indices[0]; reject a message carrying no validator
-	// indices (every duty has at least one validator).
+	// Every duty has a validator; the non-committee roles checked below have exactly one.
 	if len(indices) == 0 {
 		return ErrNoValidators
 	}
+	validatorIndex := indices[0]
 
-	// Rule: For a proposal duty message, we check if the validator is assigned to it
+	// Rule: a proposal duty message needs the validator's proposer duty at the slot, once the epoch is fetched.
 	if role == spectypes.RoleProposer {
-		// Tolerate missing duties for RANDAO signatures during the first slot of an epoch,
-		// while duties are still being fetched from the Beacon node.
-		//
-		// Note: we allow current slot to be lower because of the early-message margin (ErrEarlySlotMessage).
-		if randaoMsg && mv.netCfg.IsFirstSlotOfEpoch(slot) && mv.netCfg.EstimatedCurrentSlot() <= slot {
-			if !mv.dutyStore.Proposer.IsEpochSet(epoch) {
-				return nil
-			}
-		}
-
-		// Non-committee roles always have one validator index.
-		validatorIndex := indices[0]
-		if mv.dutyStore.Proposer.ValidatorDuty(epoch, slot, validatorIndex) == nil {
+		if mv.dutyStore.Proposer.IsEpochSet(epoch) && mv.dutyStore.Proposer.ValidatorDuty(epoch, slot, validatorIndex) == nil {
 			return ErrNoDuty
 		}
 	}
 
-	// Rule: For a proposer-preferences message, require a real proposer assignment for the validator at
-	// the slot — but only from a fetched AND fresh epoch. It rides a proposal slot whose epoch may still
-	// be in flight (tolerated; the earliness/lateness window bounds the slot), and an epoch fetched before
-	// the latest indices change, or before a reorg that may have moved its proposers, is equally unusable
-	// for rejection: dropping an honest one-shot partial on a stale view starves its quorum permanently — an
-	// identical re-broadcast can't pass the gossip seen-cache (SIP #94 §5, §7).
+	// Rule: a proposer-preferences message needs the validator's proposer duty at the slot, once the epoch is
+	// fetched and fresh. A stale epoch (fetched before the latest indices change, or before a reorg that may have
+	// moved its proposers) can't rule a duty out either (SIP #94 §5, §7).
 	if role == spectypes.RoleProposerPreferences {
-		validatorIndex := indices[0]
 		if mv.dutyStore.Proposer.IsEpochSet(epoch) && !mv.dutyStore.Proposer.IsEpochStale(epoch) &&
 			mv.dutyStore.Proposer.ValidatorDuty(epoch, slot, validatorIndex) == nil {
 			return ErrNoDuty
 		}
 	}
 
-	// Rule: For a sync committee aggregation duty message, we check if the validator is assigned to it
+	// Rule: a sync committee contribution message needs the validator in a sync committee that qualifies at the
+	// slot, once their periods are fetched. In a period's last slot both qualify: the incoming committee is on duty
+	// (see SyncCommitteeDutyPeriodAtSlot), and peers on older versions still run the outgoing one.
 	if role == ssvtypes.RoleSyncCommitteeContribution {
-		// In a period's last slot both committees qualify: the incoming one is on duty (see
-		// SyncCommitteeDutyPeriodAtSlot), and peers on older versions still run the outgoing one.
 		period := mv.netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch)
 		dutyPeriod := mv.netCfg.SyncCommitteeDutyPeriodAtSlot(slot)
-		// Non-committee roles always have one validator index.
-		validatorIndex := indices[0]
-		if !mv.inSyncCommittee(validatorIndex, period, dutyPeriod) {
+		if mv.syncCommitteePeriodsFetched(period, dutyPeriod) && !mv.inSyncCommittee(validatorIndex, period, dutyPeriod) {
 			return ErrNoDuty
 		}
 	}
 
-	// Rule: For a PTC attestation message, require a real PTC assignment for the validator at the slot,
-	// but only once the slot's epoch is fetched — PTC duties are fetched per epoch, so a not-yet-fetched
-	// epoch (e.g. at startup) must be tolerated rather than rejected. A validator-set change clears the
-	// PTC store outright (SIP #94 §3: the refetch replaces the cache rather than merging into it), so until
-	// the next tick refetches — one slot at most — the epoch reads as not yet fetched and is tolerated the
-	// same way: the tolerance the proposer-preferences branch above takes from IsEpochStale, reached here
-	// through the store's own replace semantics.
+	// Rule: a PTC attestation message needs the validator's PTC duty at the slot, once the epoch is fetched. A
+	// validator-set change clears the PTC store (SIP #94 §3: the refetch replaces it), so until the next tick
+	// refetches, the epoch reads as not fetched: the freshness the proposer-preferences rule gets from IsEpochStale.
 	if role == spectypes.RolePTCAttester {
-		// Non-committee roles always have one validator index.
-		validatorIndex := indices[0]
 		if mv.dutyStore.PTC.IsEpochSet(epoch) && mv.dutyStore.PTC.ValidatorDuty(epoch, slot, validatorIndex) == nil {
 			return ErrNoDuty
 		}
 	}
 
-	// Committee roles (RoleCommittee and RoleAggregatorCommittee) are intentionally not
-	// per-validator duty-asserted here. As elsewhere in committee-role validation, we do not assume
-	// operators are synced on each other's validator sets (see knowledge-base#2), so asserting a
-	// per-validator attester/sync-committee duty would reject legitimate messages from nodes still
-	// mid-sync — the self-reinforcing failure mode kb#2 documents. The pre-Boole
-	// RoleSyncCommitteeContribution branch above has the assertion only because it was a
-	// per-validator (non-committee) role with a single known index; RoleAggregatorCommittee carries
-	// that traffic post-fork as a committee role, so the assertion is dropped by design. The residual
-	// spam is insider-only (the signer is an authenticated committee member) and bounded by the
-	// per-epoch duty-count limit for committee roles in dutyLimit (min(slotsPerEpoch, 2*validators)).
+	// Committee roles (RoleCommittee and RoleAggregatorCommittee) get no per-validator duty check: operators aren't
+	// assumed to agree on each other's validator sets (knowledge-base#2), so it would reject legitimate messages from
+	// nodes still mid-sync. RoleSyncCommitteeContribution has its check above only as a pre-Boole per-validator role;
+	// RoleAggregatorCommittee carries that traffic after the fork. Committee-role spam is insider-only (the signer is
+	// an authenticated committee member) and bounded per epoch by dutyLimit.
 	return nil
 }

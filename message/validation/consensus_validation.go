@@ -371,8 +371,7 @@ func (mv *messageValidator) validateQBFTMessageByDutyLogic(
 	}
 
 	msgSlot := phase0.Slot(consensusMessage.Height)
-	randaoMsg := false
-	if err := mv.validateBeaconDuty(signedSSVMessage.SSVMessage.GetID().GetRoleType(), msgSlot, committeeInfo.validatorIndices, randaoMsg); err != nil {
+	if err := mv.validateBeaconDuty(role, msgSlot, committeeInfo.validatorIndices); err != nil {
 		return err
 	}
 

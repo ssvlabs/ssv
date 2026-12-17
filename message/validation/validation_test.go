@@ -1572,6 +1572,87 @@ func Test_ValidateSSVMessage(t *testing.T) {
 		require.ErrorContains(t, err, ErrNoDuty.Error())
 	})
 
+	// A node without duty data (e.g. a standard-mode exporter, which runs no duty scheduler) accepts every message of a
+	// proposal or sync committee contribution duty, in any slot. Once the epoch and period are fetched without the
+	// duty, it ignores them.
+	t.Run("proposer and sync committee contribution messages without duty data", func(t *testing.T) {
+		const slot = spectestingutils.TestingDutySlot // not an epoch's first slot
+		receivedAt := netCfg.SlotStartTime(slot)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+
+		messages := map[string]*spectypes.SignedSSVMessage{}
+		for role, msgTypes := range map[spectypes.RunnerRole][]spectypes.PartialSigMsgType{
+			spectypes.RoleProposer:                 {spectypes.RandaoPartialSig, spectypes.PostConsensusPartialSig},
+			ssvtypes.RoleSyncCommitteeContribution: {ssvtypes.ContributionProofs, spectypes.PostConsensusPartialSig},
+		} {
+			identifier := ssvtestingutils.NewMsgID(netCfg.DomainType, shares.active.ValidatorPubKey[:], role)
+			for _, msgType := range msgTypes {
+				partialSigMessages := ssvtestingutils.PostConsensusAggregatorMsg(ks.Shares[1], 1, spec.DataVersionPhase0)
+				partialSigMessages.Type = msgType
+				encoded, err := partialSigMessages.Encode()
+				require.NoError(t, err)
+				ssvMessage := &spectypes.SSVMessage{MsgType: spectypes.SSVPartialSignatureMsgType, MsgID: identifier, Data: encoded}
+				name := fmt.Sprintf("%v/%v", message.RunnerRoleToString(role), PartialMsgTypeToString(msgType))
+				messages[name] = spectestingutils.SignedSSVMessageWithSigner(1, ks.OperatorKeys[1], ssvMessage)
+			}
+
+			prepare := generateSignedMessage(ks, identifier, slot, func(qbftMessage *specqbft.Message) {
+				qbftMessage.MsgType = specqbft.PrepareMsgType
+			})
+			prepare.FullData = nil // a prepare carries no full data
+			messages[fmt.Sprintf("%v/prepare", message.RunnerRoleToString(role))] = prepare
+		}
+
+		for name, signedSSVMessage := range messages {
+			t.Run(name, func(t *testing.T) {
+				withoutDutyData := New(netCfg, validatorStore, operators, dutystore.New(), signatureVerifier).(*messageValidator)
+				_, err := withoutDutyData.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+				require.NoError(t, err)
+
+				ds := dutystore.New()
+				ds.Proposer.Set(spectestingutils.TestingDutyEpoch, nil)
+				ds.SyncCommittee.Set(netCfg.EstimatedSyncCommitteePeriodAtEpoch(spectestingutils.TestingDutyEpoch), nil)
+				withoutDuty := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
+				_, err = withoutDuty.handleSignedSSVMessage(context.Background(), signedSSVMessage, topicID, peerID, receivedAt)
+				require.ErrorIs(t, err, ErrNoDuty)
+			})
+		}
+	})
+
+	// Without sync committee duties, a node can't rule out a member giving a small committee a duty in every slot, so
+	// it accepts the committee's duties past 2 per validator in an epoch. Once the period is fetched without a member,
+	// that limit holds.
+	t.Run("committee duties past 2 per validator without sync committee data", func(t *testing.T) {
+		testCommittee, ok := validatorStore.Committee(committeeID)
+		require.True(t, ok)
+		attestationLimit := 2 * len(testCommittee.Indices)
+		require.Less(t, attestationLimit, int(netCfg.SlotsPerEpoch))
+
+		epoch := phase0.Epoch(1)
+		topicID := commons.GetTopicFullName(commons.CommitteeTopicID(committeeID)[0])
+		// sendDuties sends one duty in each of the epoch's first attestationLimit+1 slots.
+		sendDuties := func(ds *dutystore.Store) error {
+			validator := New(netCfg, validatorStore, operators, ds, signatureVerifier).(*messageValidator)
+			for i := range attestationLimit + 1 {
+				slot := netCfg.FirstSlotAtEpoch(epoch) + phase0.Slot(i)
+				prepare := generateSignedMessage(ks, committeeIdentifier, slot, func(qbftMessage *specqbft.Message) {
+					qbftMessage.MsgType = specqbft.PrepareMsgType
+				})
+				prepare.FullData = nil // a prepare carries no full data
+				if _, err := validator.handleSignedSSVMessage(context.Background(), prepare, topicID, peerID, netCfg.SlotStartTime(slot)); err != nil {
+					return fmt.Errorf("duty %d: %w", i+1, err)
+				}
+			}
+			return nil
+		}
+
+		require.NoError(t, sendDuties(dutystore.New()))
+
+		ds := dutystore.New()
+		ds.SyncCommittee.Set(netCfg.EstimatedSyncCommitteePeriodAtEpoch(epoch), nil)
+		require.ErrorIs(t, sendDuties(ds), ErrTooManyDutiesPerEpoch)
+	})
+
 	// Issue #3026: a RANDAO partial arriving a little before its slot — a transient clock error on the
 	// sender's slot tick — is accepted and left to the duty queue rather than dropped, as the
 	// pre-consensus round is never re-sent; beyond the margin it is still early.

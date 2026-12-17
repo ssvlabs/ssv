@@ -284,18 +284,18 @@ func TestValidateBeaconDuty_ProposerPreferencesRequiresAssignment(t *testing.T) 
 
 	indices := []phase0.ValidatorIndex{idx}
 	// Assigned proposal slot → accepted.
-	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot, indices, false))
+	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot, indices))
 	// Same (fetched) epoch, unassigned slot → rejected.
-	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices, false), ErrNoDuty)
+	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices), ErrNoDuty)
 	// Unfetched epoch → tolerated.
 	unfetched := phase0.Slot(uint64(epoch+10) * netCfg.SlotsPerEpoch)
-	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, unfetched, indices, false))
+	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, unfetched, indices))
 	// Stale epoch (fetched before the latest indices change) → tolerated like an unfetched one,
 	// until a refetch restores enforcement.
 	ds.Proposer.MarkEpochsStale(epoch)
-	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices, false))
+	require.NoError(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices))
 	ds.Proposer.Set(epoch, assigned)
-	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices, false), ErrNoDuty)
+	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RoleProposerPreferences, slot+1, indices), ErrNoDuty)
 }
 
 // A signer's slot-round state tracks distinct ProposerPreferences signing roots (SIP #94 §5): recording

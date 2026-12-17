@@ -54,10 +54,10 @@ func TestValidateBeaconDuty_PTCAttesterRequiresAssignment(t *testing.T) {
 
 	indices := []phase0.ValidatorIndex{idx}
 	// Assigned PTC slot → accepted.
-	require.NoError(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, slot, indices, false))
+	require.NoError(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, slot, indices))
 	// Same (fetched) epoch, unassigned slot → rejected.
-	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, slot+1, indices, false), ErrNoDuty)
+	require.ErrorIs(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, slot+1, indices), ErrNoDuty)
 	// Unfetched epoch → tolerated.
 	unfetched := phase0.Slot(uint64(epoch+10) * netCfg.SlotsPerEpoch)
-	require.NoError(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, unfetched, indices, false))
+	require.NoError(t, mv.validateBeaconDuty(spectypes.RolePTCAttester, unfetched, indices))
 }
