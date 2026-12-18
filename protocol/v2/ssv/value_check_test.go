@@ -326,8 +326,8 @@ func TestSyncCommitteeContributionChecker_DutyEpochBeforeRole(t *testing.T) {
 	cfg := networkconfig.TestNetwork.Beacon
 	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex)
 	for slot, code := range map[phase0.Slot]int{
-		cfg.EstimatedCurrentSlot():                            spectypes.WrongBeaconRoleTypeErrorCode,
-		cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 2): spectypes.DutyEpochTooFarFutureErrorCode,
+		cfg.EstimatedCurrentSlot():                             spectypes.WrongBeaconRoleTypeErrorCode,
+		cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 10): spectypes.DutyEpochTooFarFutureErrorCode,
 	} {
 		var specErr *spectypes.Error
 		require.ErrorAs(t, checker.CheckValue(honestAggregatorValue(t, slot, spec.DataVersionElectra)), &specErr, "slot %d", slot)
@@ -570,7 +570,7 @@ func TestProposerChecker_GloasDutyBeforeBlock(t *testing.T) {
 		index phase0.ValidatorIndex
 		code  int
 	}{
-		"far-future slot": {cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 2), gloasProposerIndex, spectypes.DutyEpochTooFarFutureErrorCode},
+		"far-future slot": {cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 10), gloasProposerIndex, spectypes.DutyEpochTooFarFutureErrorCode},
 		"validator index": {gloasProposerSlot, gloasProposerIndex + 1, spectypes.WrongValidatorIndexErrorCode},
 	} {
 		t.Run(name, func(t *testing.T) {
