@@ -194,6 +194,51 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 	require.NotNil(t, runner.State.RunningInstance)
 }
 
+// The value the runner proposes carries the beacon node's Version before the Gloas fork, and Gloas from it on
+// (SIP #94 §2), whatever the beacon node names. The contributions encode the same under both.
+func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
+	t.Parallel()
+
+	// The duty's slot is in epoch 0.
+	for name, tc := range map[string]struct {
+		gloasEpoch phase0.Epoch
+		version    spec.DataVersion
+	}{
+		"fork an epoch away": {1, spec.DataVersionAltair},
+		"from the fork":      {0, networkconfig.DataVersionGloas},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, logger := t.Context(), zap.NewNop()
+			// The beacon node names Altair at any slot, as the beacon client does.
+			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, newSyncCommitteeContributionPreConsensusCaptureBeacon())
+			runner.NetworkConfig = networkconfig.TestNetworkWithGloas(tc.gloasEpoch)
+			duty := &spectypes.ValidatorDuty{
+				Type:                          spectypes.BNRoleSyncCommitteeContribution,
+				PubKey:                        spectestingutils.TestingValidatorPubKey,
+				Slot:                          spectestingutils.TestingDutySlot,
+				ValidatorIndex:                spectestingutils.TestingValidatorIndex,
+				ValidatorSyncCommitteeIndices: syncCommitteeContributionValidatorSyncCommitteeIndices,
+			}
+			require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
+			for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
+				msg := spectestingutils.PreConsensusContributionProofWithValidatorSyncCommitteeIndices(
+					keySet.Shares[operatorID], keySet.Shares[operatorID], operatorID, operatorID,
+					syncCommitteeContributionValidatorSyncCommitteeIndices,
+				)
+				require.NoError(t, runner.ProcessPreConsensus(ctx, logger, msg))
+			}
+			require.NotNil(t, runner.State.RunningInstance)
+
+			value := &spectypes.ProposerConsensusData{}
+			require.NoError(t, value.Decode(runner.State.RunningInstance.StartValue))
+			require.Equal(t, tc.version, value.Version)
+			require.Equal(t, spectestingutils.TestingContributionsDataBytes, value.DataSSZ)
+		})
+	}
+}
+
 func newSyncCommitteeAggregatorRunnerForTest(
 	t *testing.T,
 	testBeacon beacon.BeaconNode,
