@@ -165,6 +165,7 @@ func (eh *EventHandler) handleValidatorAdded(
 	}
 
 	if err := eh.validateOperators(txn, event.OperatorIds); err != nil {
+		logger.Warn("malformed event: invalid operators", zap.Error(err))
 		return nil, &MalformedEventError{Err: err}
 	}
 

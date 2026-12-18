@@ -509,6 +509,13 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 		wantMsgs []string
 	}{
 		{
+			name: "unknown operator",
+			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.OperatorIds[len(event.OperatorIds)-1] = 99
+			},
+			wantMsgs: []string{"malformed event: invalid operators"},
+		},
+		{
 			name:     "no proofs",
 			prepare:  func(*testing.T, *testValidatorData, *contract.ContractValidatorAdded) {},
 			wantMsgs: []string{"malformed event: share proof of possession is required"},
