@@ -33,7 +33,6 @@ import (
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/storage/basedb"
-	"github.com/ssvlabs/ssv/utils/threshold"
 )
 
 const (
@@ -136,29 +135,6 @@ func requireAccounts(t *testing.T, eh *EventHandler, want int) {
 	accounts, err := eh.keyManager.(*ekm.LocalKeyManager).ListAccounts()
 	require.NoError(t, err)
 	require.Len(t, accounts, want)
-}
-
-// splitValidator returns a fresh validator key split over ops by a polynomial of degree quorum-1, the
-// split that ValidateSharePublicKeys accepts for any valid committee size. createNewValidator uses degree
-// len(ops)-2, which is quorum-1 only for 4 operators.
-func splitValidator(t *testing.T, ops []*testOperator) *testValidatorData {
-	t.Helper()
-	threshold.Init()
-
-	quorum, _ := ssvtypes.ComputeQuorumAndPartialQuorum(uint64(len(ops)))
-	poly := make([]bls.SecretKey, quorum)
-	for i := range poly {
-		poly[i].SetByCSPRNG()
-	}
-	vd := &testValidatorData{masterKey: &poly[0], masterPubKey: poly[0].GetPublicKey()}
-	for _, op := range ops {
-		var id bls.ID
-		require.NoError(t, id.SetDecString(strconv.FormatUint(op.id, 10)))
-		sec := &bls.SecretKey{}
-		require.NoError(t, sec.Set(poly, &id))
-		vd.operatorsShares = append(vd.operatorsShares, &testShare{opId: op.id, sec: sec, pub: sec.GetPublicKey()})
-	}
-	return vd
 }
 
 // setupPoPCommittee is setupValidatorAddedTestWithNetwork for a committee of n operators.
@@ -530,7 +506,8 @@ func TestHandleValidatorAddedSharePoPCommitteeSizes(t *testing.T) {
 			defer txn.Discard()
 
 			// PoP after the fork: accepted.
-			vd := splitValidator(t, ops)
+			vd, err := createNewValidator(ops)
+			require.NoError(t, err)
 			event := popEvent(t, net, vd, ops, testAddr, 0)
 			require.Len(t, event.Shares, sharepop.PoPLength(int(n)))
 			inBlockAt(net, event, popTestForkEpoch, 0)
@@ -540,7 +517,8 @@ func TestHandleValidatorAddedSharePoPCommitteeSizes(t *testing.T) {
 			requireAccounts(t, eh, 1)
 
 			// Legacy after the fork: rejected.
-			legacy := splitValidator(t, ops)
+			legacy, err := createNewValidator(ops)
+			require.NoError(t, err)
 			legacyEvent := validatorAddedEvent(t, legacy, ops, testAddr, 1)
 			require.Len(t, legacyEvent.Shares, sharepop.LegacyLength(int(n)))
 			inBlockAt(net, legacyEvent, popTestForkEpoch, 1)

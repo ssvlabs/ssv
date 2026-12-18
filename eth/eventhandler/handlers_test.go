@@ -854,14 +854,8 @@ func newValidatorsSharingShareKey(t *testing.T, ops []*testOperator, firstAt, se
 	threshold.Init()
 
 	split := func(poly []bls.SecretKey) *testValidatorData {
-		vd := &testValidatorData{masterKey: &poly[0], masterPubKey: poly[0].GetPublicKey()}
-		for _, op := range ops {
-			var opID bls.ID
-			require.NoError(t, opID.SetDecString(strconv.FormatUint(op.id, 10)))
-			sec := &bls.SecretKey{}
-			require.NoError(t, sec.Set(poly, &opID))
-			vd.operatorsShares = append(vd.operatorsShares, &testShare{opId: op.id, sec: sec, pub: sec.GetPublicKey()})
-		}
+		vd, err := splitByPolynomial(poly, ops)
+		require.NoError(t, err)
 		return vd
 	}
 
