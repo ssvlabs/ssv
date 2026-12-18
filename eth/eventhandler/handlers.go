@@ -142,12 +142,14 @@ func (eh *EventHandler) handleValidatorAdded(
 	event *contract.ContractValidatorAdded,
 	popActive bool,
 ) (ownShare *ssvtypes.SSVShare, err error) {
+	selfOperatorID := eh.operatorDataStore.GetOperatorID()
 	logger := eh.logger.With(
 		fields.EventName(ValidatorAdded),
 		fields.TxHash(event.Raw.TxHash),
 		fields.Owner(event.Owner),
 		fields.OperatorIDs(event.OperatorIds),
 		fields.Validator(event.PublicKey),
+		zap.Bool("own_validator", selfOperatorID != 0 && slices.Contains(event.OperatorIds, selfOperatorID)),
 	)
 
 	// Get the expected nonce.
@@ -163,6 +165,7 @@ func (eh *EventHandler) handleValidatorAdded(
 	}
 
 	if err := eh.validateOperators(txn, event.OperatorIds); err != nil {
+		logger.Warn("malformed event: invalid operators", zap.Error(err))
 		return nil, &MalformedEventError{Err: err}
 	}
 
@@ -220,9 +223,7 @@ func (eh *EventHandler) handleValidatorAdded(
 	}
 
 	if err := ssvtypes.ValidateSharePublicKeys(event.PublicKey, event.OperatorIds, sharePublicKeys); err != nil {
-		selfOperatorID := eh.operatorDataStore.GetOperatorID()
-		ownValidator := selfOperatorID != 0 && slices.Contains(event.OperatorIds, selfOperatorID)
-		logger.Warn("malformed event: invalid share public keys", zap.Bool("own_validator", ownValidator), zap.Error(err))
+		logger.Warn("malformed event: invalid share public keys", zap.Error(err))
 		return nil, &MalformedEventError{Err: err}
 	}
 
@@ -283,9 +284,8 @@ func (eh *EventHandler) handleValidatorAdded(
 		return nil, &MalformedEventError{Err: ErrShareBelongsToDifferentOwner}
 	}
 
-	if validatorShare.BelongsToOperator(eh.operatorDataStore.GetOperatorID()) {
+	if validatorShare.BelongsToOperator(selfOperatorID) {
 		ownShare = validatorShare
-		logger = logger.With(zap.Bool("own_validator", true))
 	}
 
 	logger.Debug("processed event")
