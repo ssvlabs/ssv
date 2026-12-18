@@ -335,9 +335,9 @@ func TestSyncCommitteeContributionChecker_DutyEpochBeforeRole(t *testing.T) {
 	}
 }
 
-// fakeSlashingSigner implements ekm.BeaconSigner for value-check tests. Only IsAttestationSlashable is
-// exercised; the embedded nil interface panics if any other method is called, which surfaces an
-// unexpected dependency rather than hiding it.
+// fakeSlashingSigner implements ekm.BeaconSigner for value-check tests. Only the two slashability checks are
+// exercised; the embedded nil interface panics if any other method is called, which surfaces an unexpected
+// dependency rather than hiding it.
 type fakeSlashingSigner struct {
 	ekm.BeaconSigner
 	slashable error
