@@ -80,6 +80,19 @@ func encodeBeaconVote(t *testing.T, sourceEpoch, targetEpoch phase0.Epoch) []byt
 	return data
 }
 
+// Majority-fork protection: a vote whose source or target epoch differs from the operator's expected vote is
+// rejected with CheckpointMismatch. The votes here are slashable too: the epochs are checked first, as in ssv-spec's
+// BeaconVoteValueCheckF.
+func TestVoteChecker_EpochMismatch(t *testing.T) {
+	expected := &ssvtypes.PreGloasBeaconVote{Source: &phase0.Checkpoint{Epoch: 1}, Target: &phase0.Checkpoint{Epoch: 3}}
+	checker := NewVoteChecker(fakeSlashingSigner{slashable: fmt.Errorf("slashable")}, 64, []phase0.BLSPubKey{{}}, expected)
+	for _, epochs := range [][2]phase0.Epoch{{0, 3}, {1, 2}} {
+		var specErr *spectypes.Error
+		require.ErrorAs(t, checker.CheckValue(encodeBeaconVote(t, epochs[0], epochs[1])), &specErr)
+		require.Equal(t, spectypes.CheckpointMismatch, specErr.Code)
+	}
+}
+
 // The value's Version must be the running duty slot's fork: Gloas and Electra attestations encode alike, so the
 // same value validates under either, and only the slot tells which roots the aggregators must sign. A value naming
 // another fork is rejected; with no running duty (nil, or 0 before one starts) the pin is skipped.
@@ -307,6 +320,21 @@ func TestAggregatorChecker_AggregateAndProofDuty(t *testing.T) {
 	}
 }
 
+// A duty of another role is rejected for its role, and for its epoch when that is in the far future too: the epoch is
+// checked first, as in ssv-spec's dutyValueCheck.
+func TestSyncCommitteeContributionChecker_DutyEpochBeforeRole(t *testing.T) {
+	cfg := networkconfig.TestNetwork.Beacon
+	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex)
+	for slot, code := range map[phase0.Slot]int{
+		cfg.EstimatedCurrentSlot():                            spectypes.WrongBeaconRoleTypeErrorCode,
+		cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 2): spectypes.DutyEpochTooFarFutureErrorCode,
+	} {
+		var specErr *spectypes.Error
+		require.ErrorAs(t, checker.CheckValue(honestAggregatorValue(t, slot, spec.DataVersionElectra)), &specErr, "slot %d", slot)
+		require.Equal(t, code, specErr.Code, "slot %d", slot)
+	}
+}
+
 // fakeSlashingSigner implements ekm.BeaconSigner for value-check tests. Only IsAttestationSlashable is
 // exercised; the embedded nil interface panics if any other method is called, which surfaces an
 // unexpected dependency rather than hiding it.
@@ -390,12 +418,19 @@ func TestGloasVoteChecker_SourceNotBeforeTarget(t *testing.T) {
 	require.Equal(t, spectypes.AttestationSourceNotLessThanTargetErrorCode, specErr.Code)
 }
 
-// Epoch-only majority-fork protection: a vote whose target epoch differs from the operator's expected
-// vote is rejected (the index, by contrast, is trusted from the leader and not compared).
+// Epoch-only majority-fork protection: a vote whose source or target epoch differs from the operator's expected
+// vote is rejected with CheckpointMismatch (the index, by contrast, is trusted from the leader and not compared).
+// The votes here break the same-slot rule and are slashable too: the epochs are checked first, as in ssv-spec's
+// BeaconVoteValueCheckF.
 func TestGloasVoteChecker_EpochMismatch(t *testing.T) {
-	expected := gloasVote(1, 2, 0)
-	checker := newGloasChecker(fakeSlashingSigner{}, expected)
-	require.Error(t, checker.CheckValue(encodeGloasVote(t, gloasVote(1, 3, 0))))
+	expected := gloasVote(1, 3, 0)
+	sameSlot := expected.BlockRoot
+	checker := NewGloasVoteChecker(fakeSlashingSigner{slashable: fmt.Errorf("slashable")}, 64, []phase0.BLSPubKey{{}}, expected, &sameSlot)
+	for _, vote := range []*gloas.GloasBeaconVote{gloasVote(0, 3, 1), gloasVote(1, 2, 1)} {
+		var specErr *spectypes.Error
+		require.ErrorAs(t, checker.CheckValue(encodeGloasVote(t, vote)), &specErr)
+		require.Equal(t, spectypes.CheckpointMismatch, specErr.Code)
+	}
 }
 
 func TestGloasVoteChecker_Slashable(t *testing.T) {
@@ -510,10 +545,49 @@ func TestProposerChecker_RunningDutySlot(t *testing.T) {
 	}
 }
 
-// DataSSZ that is not a valid Gloas proposal value fails the node-side validity check.
+// A value that does not decode is rejected with the proposer's decode error code.
+func TestProposerChecker_DecodeError(t *testing.T) {
+	checker := newGloasProposerChecker(fakeSlashingSigner{})
+	var specErr *spectypes.Error
+	require.ErrorAs(t, checker.CheckValue([]byte{0x00, 0x01, 0x02}), &specErr)
+	require.Equal(t, spectypes.ProposerConsensusDataDecodeErrorCode, specErr.Code)
+}
+
+// DataSSZ that is not a valid Gloas proposal value is an invalid value.
 func TestProposerChecker_GloasDecodeError(t *testing.T) {
 	checker := newGloasProposerChecker(fakeSlashingSigner{})
-	require.Error(t, checker.CheckValue(gloasProposerConsensusData(t, []byte{0x00, 0x01, 0x02})))
+	requireValueInvalid(t, checker.CheckValue(gloasProposerConsensusData(t, []byte{0x00, 0x01, 0x02})),
+		"failed decoding gloas proposal data")
+}
+
+// The duty is checked before the block, as in ssv-spec's ProposerValueCheckF: a value whose duty and block both fail
+// reports the duty's error.
+func TestProposerChecker_GloasDutyBeforeBlock(t *testing.T) {
+	cfg := networkconfig.TestNetworkWithGloas(0).Beacon
+	checker := newGloasProposerChecker(fakeSlashingSigner{})
+	for name, tc := range map[string]struct {
+		slot  phase0.Slot
+		index phase0.ValidatorIndex
+		code  int
+	}{
+		"far-future slot": {cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 2), gloasProposerIndex, spectypes.DutyEpochTooFarFutureErrorCode},
+		"validator index": {gloasProposerSlot, gloasProposerIndex + 1, spectypes.WrongValidatorIndexErrorCode},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The block is of gloasProposerSlot and gloasProposerIndex, so it is not this duty's.
+			cd := &spectypes.ProposerConsensusData{
+				Duty:    spectypes.ValidatorDuty{Type: spectypes.BNRoleProposer, PubKey: gloasProposerPK, ValidatorIndex: tc.index, Slot: tc.slot},
+				Version: networkconfig.DataVersionGloas,
+				DataSSZ: gloasProposalSSZ(t, gloasProposerSlot),
+			}
+			value, err := cd.Encode()
+			require.NoError(t, err)
+
+			var specErr *spectypes.Error
+			require.ErrorAs(t, checker.CheckValue(value), &specErr)
+			require.Equal(t, tc.code, specErr.Code)
+		})
+	}
 }
 
 // A block whose own slot differs from the duty slot is rejected: the anti-harvest guard in

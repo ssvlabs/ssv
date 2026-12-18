@@ -55,13 +55,6 @@ func (test *ValCheckSpecTest) Run(t *testing.T) {
 		return
 	}
 
-	// Wrap error with expected error code if our implementation returned an error.
-	// This validates that our implementation returns errors when expected,
-	// without requiring specific error codes (which are implementation details).
-	if err != nil && test.ExpectedErrorCode != 0 {
-		err = spectypes.WrapError(adjustExpectedErrorCode(test.ExpectedErrorCode), err)
-	}
-
 	spectests.AssertErrorCode(t, adjustExpectedErrorCode(test.ExpectedErrorCode), err)
 }
 
