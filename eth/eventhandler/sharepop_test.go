@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/eth/contract"
 	"github.com/ssvlabs/ssv/eth/executionclient"
@@ -28,6 +29,7 @@ import (
 	"github.com/ssvlabs/ssv/eth/sharepop"
 	"github.com/ssvlabs/ssv/eth/sharepop/sharepoptest"
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability/log/fields"
 	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
@@ -491,6 +493,102 @@ func TestHandleValidatorAddedSharePoPInconsistentShares(t *testing.T) {
 	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
 	requireRejected(t, eh, txn, event, err, 0, 1, ssvtypes.ErrInvalidSharePublicKeys)
 	require.False(t, errors.Is(err, ErrSharePoPVerification))
+}
+
+// TestHandleValidatorAddedLogsOwnValidator checks that each line the handler logs about a registration,
+// accepted or rejected, has one own_validator field: whether this operator is in the event's committee.
+func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
+	const nonce = 0
+	net := popTestNetwork()
+
+	tests := []struct {
+		name string
+		// prepare edits the event, which starts as a valid registration in the legacy layout.
+		prepare  func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded)
+		accepted bool
+		wantMsgs []string
+	}{
+		{
+			name:     "no proofs",
+			prepare:  func(*testing.T, *testValidatorData, *contract.ContractValidatorAdded) {},
+			wantMsgs: []string{"malformed event: share proof of possession is required"},
+		},
+		{
+			name: "share keys of another validator key",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				// The event declares another validator key, with a valid registration signature under it.
+				declared := &bls.SecretKey{}
+				declared.SetByCSPRNG()
+				event.PublicKey = declared.GetPublicKey().Serialize()
+				msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", event.Owner.String(), nonce)))
+				copy(event.Shares[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
+			},
+			wantMsgs: []string{"malformed event: invalid share public keys"},
+		},
+		{
+			name: "proofs for another nonce",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce+1))
+			},
+			wantMsgs: []string{"malformed event: share proof of possession failed"},
+		},
+		{
+			name: "accepted",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
+			},
+			accepted: true,
+			wantMsgs: []string{"share proof of possession verified", "processed event"},
+		},
+	}
+
+	for _, tc := range tests {
+		for _, own := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/own=%v", tc.name, own), func(t *testing.T) {
+				ctx := context.Background()
+				// The handler runs as ops[0]: in the committee ops[:4], not in ops[1:].
+				eh, ops := setupPoPCommittee(t, ctx, net, 5)
+				committee := ops[1:]
+				if own {
+					committee = ops[:4]
+				}
+				logCore, logs := observer.New(zap.DebugLevel)
+				eh.logger = zap.New(logCore)
+
+				vd, err := createNewValidator(committee)
+				require.NoError(t, err)
+				event := validatorAddedEvent(t, vd, committee, testAddr, nonce)
+				tc.prepare(t, vd, event)
+				inBlockAt(net, event, popTestForkEpoch, 0)
+
+				txn := eh.nodeStorage.Begin()
+				defer txn.Discard()
+				ownShare, err := handleValidatorAddedInBlock(ctx, eh, txn, event)
+				if tc.accepted {
+					requireAccepted(t, eh, txn, event, err)
+					require.Equal(t, own, ownShare != nil)
+				} else {
+					requireRejected(t, eh, txn, event, err, 0, 1)
+				}
+
+				handlerLogs := logs.FilterField(fields.EventName(ValidatorAdded))
+				for _, msg := range tc.wantMsgs {
+					require.Equal(t, 1, handlerLogs.FilterMessage(msg).Len(), "%q must be logged once", msg)
+				}
+				for _, entry := range handlerLogs.All() {
+					ownFields := 0
+					for _, f := range entry.Context {
+						if f.Key == "own_validator" {
+							ownFields++
+						}
+					}
+					require.Equal(t, 1, ownFields, "%q must have one own_validator field", entry.Message)
+					require.Equal(t, own, entry.ContextMap()["own_validator"], entry.Message)
+				}
+			})
+		}
+	}
 }
 
 // TestHandleValidatorAddedSharePoPCommitteeSizes runs the fork rule through the handler for every
