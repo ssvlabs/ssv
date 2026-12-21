@@ -165,8 +165,11 @@ func (eh *EventHandler) handleValidatorAdded(
 	}
 
 	if err := eh.validateOperators(txn, event.OperatorIds); err != nil {
-		logger.Warn("malformed event: invalid operators", zap.Error(err))
-		return nil, &MalformedEventError{Err: err}
+		var malformedEventError *MalformedEventError
+		if errors.As(err, &malformedEventError) {
+			logger.Warn("malformed event: invalid operators", zap.Error(err))
+		}
+		return nil, err
 	}
 
 	// The layout follows from the length. Which layout the event may use follows from the share PoP
@@ -720,7 +723,8 @@ func (eh *EventHandler) processClusterEvent(
 	return operatorShares, operatorValidatorPubKeys, nil
 }
 
-// MalformedEventError is returned when event is malformed
+// MalformedEventError marks an invalid event, which event sync skips for good. Any other error, such as a failed
+// storage read, stops event sync at the event's block.
 type MalformedEventError struct {
 	Err error
 }

@@ -12,36 +12,38 @@ import (
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
+// validateOperators returns a MalformedEventError if operators can't form a validator's committee, or another
+// error if their lookup fails.
 func (eh *EventHandler) validateOperators(txn basedb.Txn, operators []uint64) error {
 	operatorCount := len(operators)
 
 	if operatorCount > ssvtypes.MaxCommitteeSize {
-		return fmt.Errorf("too many operators (%d)", operatorCount)
+		return &MalformedEventError{Err: fmt.Errorf("too many operators (%d)", operatorCount)}
 	}
 
 	if operatorCount == 0 {
-		return fmt.Errorf("no operators")
+		return &MalformedEventError{Err: fmt.Errorf("no operators")}
 	}
 
 	if !ssvtypes.ValidCommitteeSize(uint64(len(operators))) {
-		return fmt.Errorf("given operator count (%d) cannot build a 3f+1 quorum", operatorCount)
+		return &MalformedEventError{Err: fmt.Errorf("given operator count (%d) cannot build a 3f+1 quorum", operatorCount)}
 	}
 
 	seenOperators := map[uint64]struct{}{}
 	for _, operatorID := range operators {
 		if _, ok := seenOperators[operatorID]; ok {
-			return fmt.Errorf("duplicated operator ID (%d)", operatorID)
+			return &MalformedEventError{Err: fmt.Errorf("duplicated operator ID (%d)", operatorID)}
 		}
 		seenOperators[operatorID] = struct{}{}
 	}
 
 	exist, err := eh.nodeStorage.OperatorsExist(txn, operators)
 	if err != nil {
-		return fmt.Errorf("storage: %w", err)
+		return fmt.Errorf("look up operators: %w", err)
 	}
 
 	if !exist {
-		return fmt.Errorf("not all operators exist")
+		return &MalformedEventError{Err: fmt.Errorf("not all operators exist")}
 	}
 
 	return nil

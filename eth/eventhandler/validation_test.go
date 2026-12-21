@@ -141,6 +141,8 @@ func Test_validateValidatorAddedEvent(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.err)
+				var malformed *MalformedEventError
+				require.ErrorAs(t, err, &malformed)
 			}
 		})
 	}

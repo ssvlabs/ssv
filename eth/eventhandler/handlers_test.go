@@ -3,6 +3,7 @@ package eventhandler
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/ssvlabs/ssv/eth/contract"
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/observability/log/fields"
+	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
@@ -33,6 +35,40 @@ import (
 	"github.com/ssvlabs/ssv/storage/basedb"
 	"github.com/ssvlabs/ssv/utils/threshold"
 )
+
+// TestHandleValidatorAddedOperatorLookupFailureIsNotMalformed checks that a failed operator lookup is neither
+// returned nor logged as a malformed event, so that event sync stops at the block instead of skipping the
+// registration.
+func TestHandleValidatorAddedOperatorLookupFailureIsNotMalformed(t *testing.T) {
+	ctx := context.Background()
+	eh, ops, _ := setupValidatorAddedTest(t, ctx)
+	logCore, logs := observer.New(zap.DebugLevel)
+	eh.logger = zap.New(logCore)
+	lookupErr := errors.New("lookup failed")
+	eh.nodeStorage = failingOperatorLookup{Storage: eh.nodeStorage, err: lookupErr}
+
+	vd, err := createNewValidator(ops)
+	require.NoError(t, err)
+	event := validatorAddedEvent(t, vd, ops, testAddr, 0)
+
+	txn := eh.nodeStorage.Begin()
+	defer txn.Discard()
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
+	require.ErrorIs(t, err, lookupErr)
+	var malformed *MalformedEventError
+	require.NotErrorAs(t, err, &malformed)
+	require.Zero(t, logs.FilterMessageSnippet("malformed event").Len(), "nothing may be logged as malformed")
+}
+
+// failingOperatorLookup is node storage whose operator lookups fail with err.
+type failingOperatorLookup struct {
+	operatorstorage.Storage
+	err error
+}
+
+func (s failingOperatorLookup) OperatorsExist(basedb.Reader, []spectypes.OperatorID) (bool, error) {
+	return false, s.err
+}
 
 // TestHandleValidatorAddedUndecryptableShareIsMalformed drives the real handleValidatorAdded ->
 // handleShareCreation -> LocalKeyManager.AddShare path with an event that has a valid owner/nonce
@@ -73,7 +109,7 @@ func TestHandleValidatorAddedUndecryptableShareIsMalformed(t *testing.T) {
 	require.ErrorAs(t, err, &malformed,
 		"an undecryptable share must be classified as a malformed (skippable) event, not a fatal error")
 	// Pin the origin to the share-decryption branch, not one of the other MalformedEventError
-	// returns (signature, operator lookup, share length, ...).
+	// returns (signature, unknown operator, share length, ...).
 	var decErr ssvsigner.ShareDecryptionError
 	require.ErrorAs(t, err, &decErr, "the malformed event must originate from a ShareDecryptionError")
 }
