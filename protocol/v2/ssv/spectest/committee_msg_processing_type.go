@@ -124,6 +124,8 @@ func (test *CommitteeSpecTest) GetPostState(logger *zap.Logger) (any, error) {
 type MultiCommitteeSpecTest struct {
 	Name  string
 	Tests []*CommitteeSpecTest
+	// Skipped are the cases the harness does not run.
+	Skipped []skippedSubtest
 }
 
 func (tests *MultiCommitteeSpecTest) TestName() string {
@@ -141,6 +143,7 @@ func (tests *MultiCommitteeSpecTest) Run(t *testing.T) {
 			test.RunAsPartOfMultiTest(t)
 		})
 	}
+	reportSkippedSubtests(t, tests.Skipped, len(tests.Tests))
 }
 
 // overrideStateComparison overrides the post state comparison for a test in the multi test

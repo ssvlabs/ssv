@@ -14,6 +14,8 @@ import (
 type MultiMsgProcessingSpecTest struct {
 	Name  string
 	Tests []*MsgProcessingSpecTest
+	// Skipped are the cases the harness does not run.
+	Skipped []skippedSubtest
 
 	logger *zap.Logger
 }
@@ -32,6 +34,7 @@ func (tests *MultiMsgProcessingSpecTest) Run(t *testing.T) {
 			test.RunAsPartOfMultiTest(t, tests.logger)
 		})
 	}
+	reportSkippedSubtests(t, tests.Skipped, len(tests.Tests))
 }
 
 // overrideStateComparison overrides the post state comparison for all tests in the multi test
