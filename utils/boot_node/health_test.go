@@ -191,7 +191,7 @@ func TestBootNodeHealth_Handler(t *testing.T) {
 
 // TestBootNodeHealth_LogRateLimit: /healthz is public, so a probe flood must not
 // flood the log. Each health log line goes out at most once per
-// bootHealthLogInterval, counting the probes it held back.
+// bootHealthLogInterval, counting the probes it held back since the last one.
 func TestBootNodeHealth_LogRateLimit(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -229,6 +229,17 @@ func TestBootNodeHealth_LogRateLimit(t *testing.T) {
 			entries := logs.FilterMessageSnippet(tt.wantLog).AllUntimed()
 			require.Len(t, entries, 2)
 			require.EqualValues(t, probes-1, entries[1].ContextMap()["probes_not_logged"])
+
+			// The count starts over after each line.
+			const more = 3
+			for range more {
+				probe()
+			}
+			now = now.Add(bootHealthLogInterval)
+			probe()
+			entries = logs.FilterMessageSnippet(tt.wantLog).AllUntimed()
+			require.Len(t, entries, 3)
+			require.EqualValues(t, more, entries[2].ContextMap()["probes_not_logged"])
 		})
 	}
 }
