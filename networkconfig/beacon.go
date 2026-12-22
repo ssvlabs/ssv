@@ -110,11 +110,6 @@ func (b *Beacon) EstimatedEpochAtTime(t time.Time) phase0.Epoch {
 	return b.EstimatedEpochAtSlot(b.EstimatedSlotAtTime(t))
 }
 
-// IsFirstSlotOfEpoch reports whether the slot is the first of its epoch
-func (b *Beacon) IsFirstSlotOfEpoch(slot phase0.Slot) bool {
-	return uint64(slot)%b.SlotsPerEpoch == 0
-}
-
 // EstimatedSyncCommitteePeriodAtEpoch estimates the current sync committee period at the given Epoch
 func (b *Beacon) EstimatedSyncCommitteePeriodAtEpoch(epoch phase0.Epoch) uint64 {
 	return uint64(epoch) / b.EpochsPerSyncCommitteePeriod
