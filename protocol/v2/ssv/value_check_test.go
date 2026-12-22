@@ -752,8 +752,9 @@ func TestProposerChecker_GloasVersionMismatch(t *testing.T) {
 }
 
 // A sync committee contribution value is accepted under either Version. SIP #94 §2 has it stamped Gloas at Gloas
-// slots, but an operator on an earlier release, or another client, may still stamp Altair, and rejecting that would
-// fail every round it leads. The contributions decode the same under both.
+// slots, but an operator on an earlier release, or another client, may still stamp Altair, and rejecting that could
+// keep its rounds from reaching quorum while the cluster is partly upgraded. The contributions decode the same under
+// both.
 func TestSyncCommitteeContributionChecker_AcceptsEitherVersion(t *testing.T) {
 	cfg := networkconfig.TestNetworkWithGloas(0).Beacon
 	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
