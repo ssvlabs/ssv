@@ -100,7 +100,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusSortsSubnetsForBeaconCall(t *
 	const draws = 25
 	for i := range draws {
 		testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
-		runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+		runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 
 		duty := &spectypes.ValidatorDuty{
 			Type:                          spectypes.BNRoleSyncCommitteeContribution,
@@ -160,7 +160,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 
 	ctx, logger := t.Context(), zap.NewNop()
 	testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
-	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 	duty := &spectypes.ValidatorDuty{
 		Type:                          spectypes.BNRoleSyncCommitteeContribution,
 		PubKey:                        spectestingutils.TestingValidatorPubKey,
@@ -212,8 +212,8 @@ func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 
 			ctx, logger := t.Context(), zap.NewNop()
 			// The beacon node names Altair at any slot, as the beacon client does.
-			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, newSyncCommitteeContributionPreConsensusCaptureBeacon())
-			runner.NetworkConfig = networkconfig.TestNetworkWithGloas(tc.gloasEpoch)
+			netCfg := networkconfig.TestNetworkWithGloas(tc.gloasEpoch)
+			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, netCfg, newSyncCommitteeContributionPreConsensusCaptureBeacon())
 			duty := &spectypes.ValidatorDuty{
 				Type:                          spectypes.BNRoleSyncCommitteeContribution,
 				PubKey:                        spectestingutils.TestingValidatorPubKey,
@@ -241,6 +241,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 
 func newSyncCommitteeAggregatorRunnerForTest(
 	t *testing.T,
+	netCfg *networkconfig.Network,
 	testBeacon beacon.BeaconNode,
 ) (*SyncCommitteeAggregatorRunner, *spectestingutils.TestKeySet) {
 	t.Helper()
@@ -254,7 +255,7 @@ func newSyncCommitteeAggregatorRunnerForTest(
 	operator := spectestingutils.TestingCommitteeMember(keySet)
 	operatorSigner := spectestingutils.NewOperatorSigner(keySet, 1)
 	valCheck := ssv.NewSyncCommitteeContributionChecker(
-		networkconfig.TestNetwork.Beacon,
+		netCfg.Beacon,
 		spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
 		spectestingutils.TestingValidatorIndex,
 	)
@@ -272,7 +273,7 @@ func newSyncCommitteeAggregatorRunnerForTest(
 
 	runnerIface, err := NewSyncCommitteeAggregatorRunner(SyncCommitteeAggregatorRunnerOptions{
 		BaseRunnerOptions: BaseRunnerOptions{
-			NetworkConfig:  networkconfig.TestNetwork,
+			NetworkConfig:  netCfg,
 			Share:          shareMap,
 			Beacon:         testBeacon,
 			Network:        network,
