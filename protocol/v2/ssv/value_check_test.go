@@ -1,6 +1,7 @@
 package ssv
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -551,6 +552,21 @@ func TestProposerChecker_DecodeError(t *testing.T) {
 	var specErr *spectypes.Error
 	require.ErrorAs(t, checker.CheckValue([]byte{0x00, 0x01, 0x02}), &specErr)
 	require.Equal(t, spectypes.ProposerConsensusDataDecodeErrorCode, specErr.Code)
+}
+
+// ssv-spec has a decode error code for the proposer only: for the legacy roles, a value that does not decode is
+// rejected with an uncoded error.
+func TestLegacyRoleCheckers_DecodeErrorHasNoCode(t *testing.T) {
+	cfg := networkconfig.TestNetwork.Beacon
+	for name, checker := range map[string]ValueChecker{
+		"aggregator":                  newAggregatorChecker(cfg, nil),
+		"sync committee contribution": NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex),
+	} {
+		err := checker.CheckValue([]byte{0x00, 0x01, 0x02})
+		require.ErrorContains(t, err, "failed decoding consensus data", name)
+		var specErr *spectypes.Error
+		require.False(t, errors.As(err, &specErr), name)
+	}
 }
 
 // DataSSZ that is not a valid Gloas proposal value is an invalid value.
