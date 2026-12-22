@@ -40,13 +40,10 @@ func (s *peerSelectionPoolStats) AsLogFields() []zap.Field {
 	}
 }
 
-func (n *p2pNetwork) startDiscovery() error {
+func (n *p2pNetwork) startDiscovery() {
 	startTime := time.Now()
 
-	connector, err := n.getConnector()
-	if err != nil {
-		return err
-	}
+	connector := n.getConnector()
 
 	// Spawn a goroutine to store discovered peers in the pool, which keeps one entry per peer.
 	connectorProposals := make(chan discovery.DiscoveredPeer, connectorQueueSize)
@@ -195,8 +192,6 @@ func (n *p2pNetwork) startDiscovery() error {
 			zap.Int("count", proposed),
 		}, poolStats.AsLogFields()...)...)
 	})
-
-	return nil
 }
 
 // addDiscoveredPeer stores p, a peer discovery passed on, in the pool. checkPeer passes on only records newer than the
