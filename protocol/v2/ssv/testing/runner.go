@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm/ekmtest"
 
 	"github.com/ssvlabs/ssv/doppelganger"
 	"github.com/ssvlabs/ssv/networkconfig"
@@ -81,7 +82,7 @@ var ConstructBaseRunner = func(
 	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
 	identifier := spectypes.NewValidatorMsgID(spectypes.JatoTestnet, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey), role)
 	net := protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1])
-	km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
+	km := ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 	operator := spectestingutils.TestingCommitteeMember(keySet)
 	opSigner := spectestingutils.NewOperatorSigner(keySet, 1)
 
@@ -137,7 +138,7 @@ var ConstructBaseRunnerWithShareMap = func(
 	var valCheck ssv.ValueChecker
 	var contr *controller.Controller
 
-	km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
+	km := ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 
 	sharePubKeys := make([]phase0.BLSPubKey, 0)
 	if len(shareMap) > 0 {

@@ -30,6 +30,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm/ekmtest"
 )
 
 // These tests run the §6 envelope flow (SIP #94) across a whole 4-operator cluster in which operators may each
@@ -190,7 +191,7 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon, remote ...specty
 		qbftConfig := protocoltesting.TestingConfig(logger, keySet)
 		qbftConfig.ProposerF = func(*specqbft.State, specqbft.Round) spectypes.OperatorID { return 1 }
 		qbftConfig.Network = network
-		km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
+		km := ekmtest.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 		controller := protocoltesting.NewTestingQBFTController(keySet, identifier[:], member, qbftConfig, false)
 		controller.OperatorSigner = spectestingutils.NewOperatorSigner(keySet, opID) // the helper signs as operator 1
 		isRemote := slices.Contains(remote, opID)

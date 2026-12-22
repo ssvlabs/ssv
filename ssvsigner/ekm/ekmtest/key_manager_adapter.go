@@ -1,4 +1,5 @@
-package ekm
+// Package ekmtest provides test helpers for code that signs through ekm.
+package ekmtest
 
 import (
 	"context"
@@ -6,11 +7,16 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
+
+	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
+// TestingKeyManagerAdapter adapts ssv-spec's TestingKeyManager to ekm.BeaconSigner.
 type TestingKeyManagerAdapter struct {
 	*spectestingutils.TestingKeyManager
 }
+
+var _ ekm.BeaconSigner = (*TestingKeyManagerAdapter)(nil)
 
 func NewTestingKeyManagerAdapter(km *spectestingutils.TestingKeyManager) *TestingKeyManagerAdapter {
 	return &TestingKeyManagerAdapter{
