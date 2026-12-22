@@ -15,6 +15,7 @@ import (
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/ssvsigner"
 )
 
 func signBeaconObject(
@@ -208,10 +209,12 @@ func (b *BaseRunner) resolveDuplicateSignature(container *ssv.PartialSigContaine
 const slowSigningFailure = 2 * time.Second
 
 // isSignerTimeout reports whether a signing request that failed with err after took means the signer didn't answer
-// in time (e.g. a remote signer that's down or overloaded) rather than refusing the object. A refusal comes back at
-// once, so any failure that took slowSigningFailure counts too: a server behind the signer may have timed out, as when
-// Web3Signer hangs and ssv-signer answers 500.
+// in time (e.g. a remote signer that's down or overloaded) rather than refusing the object. Any failure but a refusal
+// (ssvsigner.IsRefusal) that took slowSigningFailure counts too: a server behind the signer may have timed out, as
+// when Web3Signer hangs and ssv-signer answers 500.
 func isSignerTimeout(err error, took time.Duration) bool {
 	var netErr net.Error
-	return took >= slowSigningFailure || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+	return (took >= slowSigningFailure && !ssvsigner.IsRefusal(err)) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout())
 }

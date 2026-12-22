@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -27,7 +29,9 @@ import (
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
+	"github.com/ssvlabs/ssv/ssvsigner"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/web3signer"
 )
 
 // faultyAggregateSubmitBeacon wraps the testing beacon node and forces the aggregate-selection-proof
@@ -217,9 +221,9 @@ func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherParti
 }
 
 // A signing timeout means the signer isn't answering, so ProcessConsensus stops signing rather than waiting out a
-// timeout for each remaining aggregate and contribution. A failure that took slowSigningFailure counts as one, as
-// when a server behind the signer times out. The entries signed before the stop are still broadcast, and the failure
-// is still returned and noted for the watcher.
+// timeout for each remaining aggregate and contribution. Any failure but a refusal that took slowSigningFailure counts
+// as one, as when a server behind the signer times out. The entries signed before the stop are still broadcast, and
+// the failure is still returned and noted for the watcher.
 func TestAggregatorCommitteeRunnerProcessConsensus_SigningTimeoutStopsSigning(t *testing.T) {
 	const version = spec.DataVersionElectra
 
@@ -327,6 +331,46 @@ func TestAggregatorCommitteeRunnerProcessConsensus_CanceledContextStopsSigning(t
 	}
 }
 
+// Signing goes on past a slow request the signer answered: a refusal never counts as a timeout, however long it
+// took.
+func TestAggregatorCommitteeRunnerProcessConsensus_SlowAnswerKeepsSigning(t *testing.T) {
+	t.Parallel() // each case takes slowSigningFailure
+
+	const version = spec.DataVersionElectra
+	refusal := signerRefusal(t)
+
+	// Validator 1 is the aggregator, validators 1 and 2 are the contributors, and the aggregate is signed first.
+	tests := []struct {
+		name       string
+		signer     func(ekm.BeaconSigner) ekm.BeaconSigner
+		wantErr    string
+		wantSigned []phase0.ValidatorIndex
+	}{
+		{
+			name: "aggregate refused slowly",
+			signer: func(s ekm.BeaconSigner) ekm.BeaconSigner {
+				return slowSigner{BeaconSigner: s, domain: spectypes.DomainAggregateAndProof, err: refusal}
+			},
+			wantErr:    "failed to sign aggregate and proof for validator 1",
+			wantSigned: []phase0.ValidatorIndex{1, 2}, // their contributions
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			env.runner.signer = tt.signer(env.runner.signer)
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{1, 2}, version)
+
+			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
+			require.ErrorContains(t, err, tt.wantErr)
+			requireNotedFailure(t, env.runner.BaseRunner, concluded, tt.wantErr)
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
+		})
+	}
+}
+
 // errSlowSigningFailure is the error a slow hangingSigner fails with: ssv-signer's answer when its own request to
 // Web3Signer times out.
 var errSlowSigningFailure = errors.New("500 Internal Server Error")
@@ -364,6 +408,46 @@ func (s *hangingSigner) SignBeaconObject(
 		err = ctx.Err()
 	}
 	return nil, phase0.Root{}, fmt.Errorf("remote signer: request failed: %w", err)
+}
+
+// signerRefusal returns the error the remote key manager fails with when ssv-signer relays Web3Signer's refusal of a
+// request, e.g. of AGGREGATE_AND_PROOF_V2 by a Web3Signer older than 26.9.0.
+func signerRefusal(t *testing.T) error {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	_, err := ssvsigner.NewClient(server.URL).Sign(t.Context(), phase0.BLSPubKey{}, web3signer.SignRequest{})
+	require.Error(t, err)
+	return fmt.Errorf("remote signer: %w", err)
+}
+
+// slowSigner answers every signing request under domain only after slowSigningFailure: with err if set, or else with
+// the embedded signer's answer.
+type slowSigner struct {
+	ekm.BeaconSigner
+	domain phase0.DomainType
+	err    error
+}
+
+func (s slowSigner) SignBeaconObject(
+	ctx context.Context,
+	obj spectypes.HashRoot,
+	domain phase0.Domain,
+	pubKey phase0.BLSPubKey,
+	slot phase0.Slot,
+	signatureDomain phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	if signatureDomain == s.domain {
+		time.Sleep(slowSigningFailure)
+		if s.err != nil {
+			return nil, phase0.Root{}, s.err
+		}
+	}
+	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
 }
 
 // postConsensusMsgsFromFixture returns the (valid) post-consensus PartialSignatureMessages from signers
