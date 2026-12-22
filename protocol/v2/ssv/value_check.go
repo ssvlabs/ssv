@@ -520,7 +520,8 @@ func checkValidatorConsensusData(
 	if gloasProposal != nil {
 		// Pin the block's own slot to the duty slot: the block is signed under block.Slot and slashing
 		// protection keys on it, so a leader that decoupled the two could harvest a signature for another
-		// slot — an equivocation the slashing DB would miss. Also bounds block.Slot to the far-future check.
+		// slot — an equivocation the slashing DB would miss. With the duty-epoch check above, this also keeps
+		// block.Slot out of the far future.
 		if gloasProposal.Block.Slot != cd.Duty.Slot {
 			return cd, nil, spectypes.NewError(spectypes.ProposerBlockSlotMismatchErrorCode, "gloas block slot does not match duty slot")
 		}
