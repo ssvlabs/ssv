@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/eth/contract"
 	"github.com/ssvlabs/ssv/eth/executionclient"
@@ -28,12 +29,12 @@ import (
 	"github.com/ssvlabs/ssv/eth/sharepop"
 	"github.com/ssvlabs/ssv/eth/sharepop/sharepoptest"
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability/log/fields"
 	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/storage/basedb"
-	"github.com/ssvlabs/ssv/utils/threshold"
 )
 
 const (
@@ -136,29 +137,6 @@ func requireAccounts(t *testing.T, eh *EventHandler, want int) {
 	accounts, err := eh.keyManager.(*ekm.LocalKeyManager).ListAccounts()
 	require.NoError(t, err)
 	require.Len(t, accounts, want)
-}
-
-// splitValidator returns a fresh validator key split over ops by a polynomial of degree quorum-1, the
-// split that ValidateSharePublicKeys accepts for any valid committee size. createNewValidator uses degree
-// len(ops)-2, which is quorum-1 only for 4 operators.
-func splitValidator(t *testing.T, ops []*testOperator) *testValidatorData {
-	t.Helper()
-	threshold.Init()
-
-	quorum, _ := ssvtypes.ComputeQuorumAndPartialQuorum(uint64(len(ops)))
-	poly := make([]bls.SecretKey, quorum)
-	for i := range poly {
-		poly[i].SetByCSPRNG()
-	}
-	vd := &testValidatorData{masterKey: &poly[0], masterPubKey: poly[0].GetPublicKey()}
-	for _, op := range ops {
-		var id bls.ID
-		require.NoError(t, id.SetDecString(strconv.FormatUint(op.id, 10)))
-		sec := &bls.SecretKey{}
-		require.NoError(t, sec.Set(poly, &id))
-		vd.operatorsShares = append(vd.operatorsShares, &testShare{opId: op.id, sec: sec, pub: sec.GetPublicKey()})
-	}
-	return vd
 }
 
 // setupPoPCommittee is setupValidatorAddedTestWithNetwork for a committee of n operators.
@@ -517,6 +495,109 @@ func TestHandleValidatorAddedSharePoPInconsistentShares(t *testing.T) {
 	require.False(t, errors.Is(err, ErrSharePoPVerification))
 }
 
+// TestHandleValidatorAddedLogsOwnValidator checks that each line the handler logs about a registration,
+// accepted or rejected, has one own_validator field: whether this operator is in the event's committee.
+func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
+	const nonce = 0
+	net := popTestNetwork()
+
+	tests := []struct {
+		name string
+		// prepare edits the event, which starts as a valid registration in the legacy layout.
+		prepare  func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded)
+		accepted bool
+		wantMsgs []string
+	}{
+		{
+			name: "unknown operator",
+			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.OperatorIds[len(event.OperatorIds)-1] = 99
+			},
+			wantMsgs: []string{"malformed event: invalid operators"},
+		},
+		{
+			name:     "no proofs",
+			prepare:  func(*testing.T, *testValidatorData, *contract.ContractValidatorAdded) {},
+			wantMsgs: []string{"malformed event: share proof of possession is required"},
+		},
+		{
+			name: "share keys of another validator key",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				// The event declares another validator key, with a valid registration signature under it.
+				declared := &bls.SecretKey{}
+				declared.SetByCSPRNG()
+				event.PublicKey = declared.GetPublicKey().Serialize()
+				msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", event.Owner.String(), nonce)))
+				copy(event.Shares[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
+			},
+			wantMsgs: []string{"malformed event: invalid share public keys"},
+		},
+		{
+			name: "proofs for another nonce",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce+1))
+			},
+			wantMsgs: []string{"malformed event: share proof of possession failed"},
+		},
+		{
+			name: "accepted",
+			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
+			},
+			accepted: true,
+			wantMsgs: []string{"share proof of possession verified", "processed event"},
+		},
+	}
+
+	for _, tc := range tests {
+		for _, own := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/own=%v", tc.name, own), func(t *testing.T) {
+				ctx := context.Background()
+				// The handler runs as ops[0]: in the committee ops[:4], not in ops[1:].
+				eh, ops := setupPoPCommittee(t, ctx, net, 5)
+				committee := ops[1:]
+				if own {
+					committee = ops[:4]
+				}
+				logCore, logs := observer.New(zap.DebugLevel)
+				eh.logger = zap.New(logCore)
+
+				vd, err := createNewValidator(committee)
+				require.NoError(t, err)
+				event := validatorAddedEvent(t, vd, committee, testAddr, nonce)
+				tc.prepare(t, vd, event)
+				inBlockAt(net, event, popTestForkEpoch, 0)
+
+				txn := eh.nodeStorage.Begin()
+				defer txn.Discard()
+				ownShare, err := handleValidatorAddedInBlock(ctx, eh, txn, event)
+				if tc.accepted {
+					requireAccepted(t, eh, txn, event, err)
+					require.Equal(t, own, ownShare != nil)
+				} else {
+					requireRejected(t, eh, txn, event, err, 0, 1)
+				}
+
+				handlerLogs := logs.FilterField(fields.EventName(ValidatorAdded))
+				for _, msg := range tc.wantMsgs {
+					require.Equal(t, 1, handlerLogs.FilterMessage(msg).Len(), "%q must be logged once", msg)
+				}
+				for _, entry := range handlerLogs.All() {
+					ownFields := 0
+					for _, f := range entry.Context {
+						if f.Key == "own_validator" {
+							ownFields++
+						}
+					}
+					require.Equal(t, 1, ownFields, "%q must have one own_validator field", entry.Message)
+					require.Equal(t, own, entry.ContextMap()["own_validator"], entry.Message)
+				}
+			})
+		}
+	}
+}
+
 // TestHandleValidatorAddedSharePoPCommitteeSizes runs the fork rule through the handler for every
 // committee size above 4.
 func TestHandleValidatorAddedSharePoPCommitteeSizes(t *testing.T) {
@@ -530,7 +611,8 @@ func TestHandleValidatorAddedSharePoPCommitteeSizes(t *testing.T) {
 			defer txn.Discard()
 
 			// PoP after the fork: accepted.
-			vd := splitValidator(t, ops)
+			vd, err := createNewValidator(ops)
+			require.NoError(t, err)
 			event := popEvent(t, net, vd, ops, testAddr, 0)
 			require.Len(t, event.Shares, sharepop.PoPLength(int(n)))
 			inBlockAt(net, event, popTestForkEpoch, 0)
@@ -540,7 +622,8 @@ func TestHandleValidatorAddedSharePoPCommitteeSizes(t *testing.T) {
 			requireAccounts(t, eh, 1)
 
 			// Legacy after the fork: rejected.
-			legacy := splitValidator(t, ops)
+			legacy, err := createNewValidator(ops)
+			require.NoError(t, err)
 			legacyEvent := validatorAddedEvent(t, legacy, ops, testAddr, 1)
 			require.Len(t, legacyEvent.Shares, sharepop.LegacyLength(int(n)))
 			inBlockAt(net, legacyEvent, popTestForkEpoch, 1)

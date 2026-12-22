@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,10 +46,10 @@ import (
 	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
 	"github.com/ssvlabs/ssv/operator/validator"
 	"github.com/ssvlabs/ssv/operator/validators"
+	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	kv "github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
-	"github.com/ssvlabs/ssv/utils/blskeygen"
 	"github.com/ssvlabs/ssv/utils/threshold"
 )
 
@@ -1595,10 +1596,9 @@ func TestCreatingSharesData(t *testing.T) {
 }
 
 type testValidatorData struct {
-	masterKey        *bls.SecretKey
-	masterPubKey     *bls.PublicKey
-	masterPublicKeys bls.PublicKeys
-	operatorsShares  []*testShare
+	masterKey       *bls.SecretKey
+	masterPubKey    *bls.PublicKey
+	operatorsShares []*testShare
 }
 
 type testOperator struct {
@@ -1621,35 +1621,35 @@ func shareExist(accounts []ekmcore.ValidatorAccount, sharePubKey []byte) bool {
 	return false
 }
 
+// createNewValidator returns a fresh validator key split over ops by a polynomial of degree quorum-1, the
+// split that ValidateSharePublicKeys accepts for any valid committee size.
 func createNewValidator(ops []*testOperator) (*testValidatorData, error) {
-	validatorData := &testValidatorData{}
-	sharesCount := uint64(len(ops))
 	threshold.Init()
 
-	msk, mpk := blskeygen.GenBLSKeyPair()
-	secVec := msk.GetMasterSecretKey(int(sharesCount))
-	pubKeys := bls.GetMasterPublicKey(secVec)
-	splitKeys, err := threshold.Create(msk.Serialize(), sharesCount-1, sharesCount)
-	if err != nil {
-		return nil, err
+	quorum, _ := ssvtypes.ComputeQuorumAndPartialQuorum(uint64(len(ops)))
+	poly := make([]bls.SecretKey, quorum)
+	for i := range poly {
+		poly[i].SetByCSPRNG()
 	}
+	return splitByPolynomial(poly, ops)
+}
 
-	validatorData.operatorsShares = make([]*testShare, sharesCount)
-
-	// derive a `sharesCount` number of shares
-	for i := uint64(1); i <= sharesCount; i++ {
-		validatorData.operatorsShares[i-1] = &testShare{
-			opId: i,
-			sec:  splitKeys[i],
-			pub:  splitKeys[i].GetPublicKey(),
+// splitByPolynomial returns the validator whose key is poly's free coefficient and whose share for each
+// operator is poly at the operator's ID.
+func splitByPolynomial(poly []bls.SecretKey, ops []*testOperator) (*testValidatorData, error) {
+	vd := &testValidatorData{masterKey: &poly[0], masterPubKey: poly[0].GetPublicKey()}
+	for _, op := range ops {
+		var id bls.ID
+		if err := id.SetDecString(strconv.FormatUint(op.id, 10)); err != nil {
+			return nil, err
 		}
+		sec := &bls.SecretKey{}
+		if err := sec.Set(poly, &id); err != nil {
+			return nil, err
+		}
+		vd.operatorsShares = append(vd.operatorsShares, &testShare{opId: op.id, sec: sec, pub: sec.GetPublicKey()})
 	}
-
-	validatorData.masterKey = msk
-	validatorData.masterPubKey = mpk
-	validatorData.masterPublicKeys = pubKeys
-
-	return validatorData, nil
+	return vd, nil
 }
 
 func createOperators(num uint64, idOffset uint64) ([]*testOperator, error) {
