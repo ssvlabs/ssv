@@ -148,9 +148,9 @@ func (n *p2pNetwork) SetupHost() error {
 
 	limitsCfg := rcmgr.DefaultLimits.AutoScale()
 	// TODO: enable and extract resource manager params as config
-	// Its per-peer connection limit (8 by default) is the only bound on connections per peer: SSV's own limits
-	// count peers, and the connection handler leaves a connected peer's extra connections open. Raising it raises
-	// the number of inbound connections the node may hold.
+	// The resource manager's per-peer connection limit (8 by default) is the only bound on connections per peer:
+	// SSV's own limits count peers, and the connection handler leaves a connected peer's extra connections open.
+	// Raising it raises the number of inbound connections the node may hold.
 	rmgr, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limitsCfg))
 	if err != nil {
 		return fmt.Errorf("could not create resource manager: %w", err)
@@ -457,10 +457,10 @@ type connStats struct {
 	inboundConns, outboundConns int
 }
 
-// hostConnStats counts host's peers and connections from a single snapshot of its connections, which takes the
-// swarm's lock once (the connection gater calls it on every incoming connection) and keeps the counts consistent:
-// a peer that disconnects meanwhile can't drop out of them. libp2p can keep several connections to a peer (e.g.
-// when both sides dial at once); the peer still counts once, in the direction peerDirection gives it.
+// hostConnStats counts host's peers and connections from one snapshot of its connections, so it takes the swarm's
+// lock once (the connection gater calls it on every incoming connection) and the counts agree with each other. A
+// peer with several connections (e.g. when both sides dial at once) counts once, in the direction peerDirection
+// gives it.
 func hostConnStats(host host.Host) connStats {
 	conns := host.Network().Conns()
 	connsByPeer := make(map[peer.ID][]network.Conn, len(conns))

@@ -408,12 +408,12 @@ func (n *p2pNetwork) peersTrimming() func() {
 		// Trim once the peer count is within maxPeersToDrop of MaxPeers, not only at MaxPeers
 		// exactly, so fluctuations at that boundary don't skip a trim round.
 		connectedPeers = hostNetwork.Peers()
+		inboundBefore, outboundBefore := n.peerStats()
 		if len(connectedPeers) <= n.cfg.MaxPeers-maxPeersToDrop {
 			// There is room for more peers, so only rotate inbound peers, and only once they reach the
 			// inbound limit. Rotating them helps find valuable peers less than rotating outbound ones
 			// does, so do it in 1 of 5 rounds.
-			in, _ := n.peerStats()
-			if in < n.inboundLimit() {
+			if inboundBefore < n.inboundLimit() {
 				return // skip trim iteration
 			}
 			if rand.Intn(5) > 0 { //nolint: gosec
@@ -422,7 +422,6 @@ func (n *p2pNetwork) peersTrimming() func() {
 			trimInboundOnly = true
 		}
 
-		inboundBefore, outboundBefore := n.peerStats()
 		peersToTrim := n.choosePeersToTrim(maxPeersToDrop, trimInboundOnly)
 		if len(peersToTrim) == 0 {
 			n.logger.Debug(
@@ -453,8 +452,8 @@ func (n *p2pNetwork) peersTrimming() func() {
 }
 
 // choosePeersToTrim returns up to trimCnt peers that are least-valuable to us based on how much
-// (dead/solo/duo) they contribute to us. With trimInboundOnly, it only picks peers peerDirection
-// counts as inbound.
+// (dead/solo/duo) they contribute to us. With trimInboundOnly, it skips peers peerDirection
+// counts as outbound.
 func (n *p2pNetwork) choosePeersToTrim(trimCnt int, trimInboundOnly bool) map[peer.ID]struct{} {
 	myPeers, err := n.topicsCtrl.Peers("")
 	if err != nil {
@@ -491,7 +490,7 @@ func (n *p2pNetwork) choosePeersToTrim(trimCnt int, trimInboundOnly bool) map[pe
 		if len(pConns) > 1 {
 			n.logger.Debug(
 				"choosePeersToTrim: encountered peer we have multiple open connections with",
-				zap.String("peer_id", p.String()),
+				fields.PeerID(p),
 				zap.Int("connections_count", len(pConns)),
 			)
 		}
@@ -499,7 +498,7 @@ func (n *p2pNetwork) choosePeersToTrim(trimCnt int, trimInboundOnly bool) map[pe
 		if connDir == p2pnet.DirUnknown {
 			n.logger.Error(
 				"choosePeersToTrim: encountered peer with direction Unknown",
-				zap.String("peer_id", p.String()),
+				fields.PeerID(p),
 			)
 		}
 		if connDir == p2pnet.DirOutbound && trimInboundOnly {
