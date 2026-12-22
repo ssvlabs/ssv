@@ -194,39 +194,37 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 	require.NotNil(t, runner.State.RunningInstance)
 }
 
-// The value the runner proposes carries the beacon node's Version before the Gloas fork, and Gloas from it on
-// (SIP #94 §2), whatever the beacon node names. The contributions encode the same under both.
+// The value the runner proposes carries the beacon node's Version before the Gloas fork, and Gloas from its first
+// slot on (SIP #94 §2), whatever the beacon node names. The contributions encode the same under both.
 func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 	t.Parallel()
 
-	// The duty's slot is in epoch 0.
+	netCfg := networkconfig.TestNetworkWithGloas(1)
+	gloasSlot := netCfg.FirstSlotAtEpoch(1)
 	for name, tc := range map[string]struct {
-		gloasEpoch phase0.Epoch
-		version    spec.DataVersion
+		slot    phase0.Slot
+		version spec.DataVersion
 	}{
-		"fork an epoch away": {1, spec.DataVersionAltair},
-		"from the fork":      {0, networkconfig.DataVersionGloas},
+		"last slot before the fork": {gloasSlot - 1, spec.DataVersionAltair},
+		"first slot of the fork":    {gloasSlot, networkconfig.DataVersionGloas},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			ctx, logger := t.Context(), zap.NewNop()
 			// The beacon node names Altair at any slot, as the beacon client does.
-			netCfg := networkconfig.TestNetworkWithGloas(tc.gloasEpoch)
 			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, netCfg, newSyncCommitteeContributionPreConsensusCaptureBeacon())
 			duty := &spectypes.ValidatorDuty{
 				Type:                          spectypes.BNRoleSyncCommitteeContribution,
 				PubKey:                        spectestingutils.TestingValidatorPubKey,
-				Slot:                          spectestingutils.TestingDutySlot,
+				Slot:                          tc.slot,
 				ValidatorIndex:                spectestingutils.TestingValidatorIndex,
-				ValidatorSyncCommitteeIndices: syncCommitteeContributionValidatorSyncCommitteeIndices,
+				ValidatorSyncCommitteeIndices: spectestingutils.TestingContributionProofIndexes,
 			}
 			require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
 			for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
-				msg := spectestingutils.PreConsensusContributionProofWithValidatorSyncCommitteeIndices(
-					keySet.Shares[operatorID], keySet.Shares[operatorID], operatorID, operatorID,
-					syncCommitteeContributionValidatorSyncCommitteeIndices,
-				)
+				share := keySet.Shares[operatorID]
+				msg := spectestingutils.PreConsensusCustomSlotContributionProofMsg(share, share, operatorID, operatorID, tc.slot)
 				require.NoError(t, runner.ProcessPreConsensus(ctx, logger, msg))
 			}
 			require.NotNil(t, runner.State.RunningInstance)
