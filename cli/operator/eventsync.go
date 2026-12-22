@@ -7,7 +7,9 @@ import (
 	"math"
 	"math/big"
 
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ssvlabs/ssv/eth/eventhandler"
 	"github.com/ssvlabs/ssv/eth/eventparser"
@@ -92,8 +94,21 @@ func syncContractEvents(
 		return eventSyncer, nil, nil
 	}
 
-	// A fee recipient history that misses some of the processed blocks is rebuilt before the sync goes on.
-	if err := eventHandler.BackfillFeeRecipientHistory(ctx, executionClient.FetchHistoricalLogs); err != nil {
+	// If a previous run's background verification flagged a resync (or an earlier repair was
+	// interrupted), drop/keep registry state as appropriate and rebuild below with inline
+	// verification (verify=true).
+	resyncing, err := prepareRegistryResync(logger, nodeStorage)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A fee recipient history that misses some of the processed blocks is rebuilt before the sync goes on. Its logs
+	// are verified as a catch-up's are: an update the execution client drops would make the node sign other proposer
+	// preferences than its peers.
+	fetchVerifiedLogs := func(ctx context.Context, fromBlock uint64) (<-chan executionclient.BlockLogs, <-chan error, error) {
+		return executionClient.FetchHistoricalLogs(ctx, fromBlock, true)
+	}
+	if err := eventHandler.BackfillFeeRecipientHistory(ctx, fetchVerifiedLogs); err != nil {
 		return nil, nil, fmt.Errorf("could not backfill the fee recipient history: %w", err)
 	}
 
@@ -111,9 +126,15 @@ func syncContractEvents(
 		fromBlock = new(big.Int).SetUint64(fromBlock.Uint64() + 1)
 	}
 
-	// Sync historical registry events.
-	logger.Debug("syncing historical registry events", zap.Uint64("fromBlock", fromBlock.Uint64()))
-	lastProcessedBlock, err := eventSyncer.SyncHistory(ctx, fromBlock.Uint64())
+	// Decide whether to verify the historical sync inline. A restart catch-up small enough to
+	// bloom-check cheaply is verified inline, so the node starts with verified state; a large cold
+	// sync from the registry offset stays optimistic and is checked afterwards by the background
+	// verifier. The resync-repair path always verifies inline.
+	verify := resyncing || shouldVerifyCatchUpInline(ctx, logger, executionClient, fromBlock.Uint64())
+
+	logger.Debug("syncing historical registry events",
+		zap.Uint64("fromBlock", fromBlock.Uint64()), zap.Bool("verify_inline", verify))
+	lastProcessedBlock, err := eventSyncer.SyncHistory(ctx, fromBlock.Uint64(), verify)
 	switch {
 	case errors.Is(err, executionclient.ErrNothingToSync):
 		// Nothing was synced, keep fromBlock as is.
@@ -129,6 +150,18 @@ func syncContractEvents(
 		fromBlock = new(big.Int).SetUint64(lastProcessedBlock + 1)
 	default:
 		return nil, nil, fmt.Errorf("failed to sync historical registry events: %w", err)
+	}
+
+	// The verified resync finished (we only reach here on success); clear both resync flags so the
+	// next start is a normal boot. Clearing them only now — after completion — is what lets an
+	// interrupted repair resume from the marker instead of restarting from scratch.
+	if resyncing {
+		if err := nodeStorage.ClearResyncRequired(nil); err != nil {
+			return nil, nil, fmt.Errorf("failed to clear resync-required flag: %w", err)
+		}
+		if err := nodeStorage.ClearResyncInProgress(nil); err != nil {
+			return nil, nil, fmt.Errorf("failed to clear resync-in-progress flag: %w", err)
+		}
 	}
 
 	// Print registry stats.
@@ -165,14 +198,130 @@ func syncContractEvents(
 	// cancellation returns nil; any other error is returned as a startupError carrying
 	// last_processed_block.
 	startOngoingSync := func(ctx context.Context) error {
-		if err := eventSyncer.SyncOngoing(ctx, fromBlock.Uint64()); err != nil && !errors.Is(err, context.Canceled) {
-			return startupError{
-				err:    fmt.Errorf("failed syncing ongoing registry events: %w", err),
-				fields: []zap.Field{zap.Uint64("last_processed_block", lastProcessedBlock)},
+		g, ctx := errgroup.WithContext(ctx)
+
+		// Verify in the background, off the critical path, for as long as the node runs:
+		// optimistically-synced ranges (large cold syncs) are checked against chain data, and blocks
+		// no source could settle yet — including ones streaming records later — are re-checked
+		// until they settle. It runs concurrently with ongoing sync (below vs. above the
+		// last-processed marker) and retries transient failures in-process. If it finds the sync
+		// missed events it returns ErrResyncRequired: we surface that so the node terminates and
+		// restarts into the clean, inline-verified resync (the flag is already persisted).
+		g.Go(func() error {
+			err := eventSyncer.RunVerifier(ctx)
+			switch {
+			case errors.Is(err, context.Canceled):
+				return nil
+			case errors.Is(err, eventsyncer.ErrResyncRequired):
+				return startupError{
+					err:    err,
+					fields: []zap.Field{zap.Uint64("last_processed_block", lastProcessedBlock)},
+				}
+			default:
+				// RunVerifier only returns ErrResyncRequired or a context error, so this is
+				// unexpected; log it and let the node keep running rather than crash.
+				logger.Error("background verification stopped unexpectedly", zap.Error(err))
+				return nil
 			}
-		}
-		return nil
+		})
+
+		g.Go(func() error {
+			if err := eventSyncer.SyncOngoing(ctx, fromBlock.Uint64()); err != nil && !errors.Is(err, context.Canceled) {
+				return startupError{
+					err:    fmt.Errorf("failed syncing ongoing registry events: %w", err),
+					fields: []zap.Field{zap.Uint64("last_processed_block", lastProcessedBlock)},
+				}
+			}
+			return nil
+		})
+
+		return g.Wait()
 	}
 
 	return eventSyncer, startOngoingSync, nil
+}
+
+// prepareRegistryResync decides whether the node should rebuild registry state with inline
+// verification, and gets storage ready for it. Registry events are order-dependent and carry
+// per-owner nonces, so they can't be patched in place — a full rebuild is the remedy.
+//
+// It handles two cases:
+//   - A resync was flagged (a background-verification miss) but not yet started: drop registry
+//     state, which drops the stale verification journal with it, then mark the resync in
+//     progress. The drop happens before the mark, so a crash in between just re-drops and
+//     restarts cleanly.
+//   - A resync is already in progress (a previous repair was interrupted): do NOT drop again —
+//     everything synced so far was inline-verified, so resume from the last-processed marker.
+//
+// Either way it returns true (rebuild with verify=true). The flags are cleared by the caller
+// only once the resync completes, which is what makes an interrupted repair resumable.
+func prepareRegistryResync(logger *zap.Logger, nodeStorage operatorstorage.Storage) (bool, error) {
+	inProgress, err := nodeStorage.IsResyncInProgress(nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to check resync-in-progress flag: %w", err)
+	}
+	if inProgress {
+		logger.Warn("resuming an interrupted registry resync from the last processed block (its progress was inline-verified)")
+		return true, nil
+	}
+
+	required, err := nodeStorage.IsResyncRequired(nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to check resync-required flag: %w", err)
+	}
+	if !required {
+		return false, nil
+	}
+
+	logger.Warn("registry resync required: background verification previously found missing events; dropping registry state and resyncing from scratch with inline verification")
+	if err := nodeStorage.DropRegistryData(); err != nil {
+		return false, fmt.Errorf("failed to drop registry data for resync: %w", err)
+	}
+	if err := nodeStorage.SetResyncInProgress(nil); err != nil {
+		return false, fmt.Errorf("failed to mark resync in progress: %w", err)
+	}
+	return true, nil
+}
+
+// maxInlineVerifyCatchUp is the largest historical catch-up (in blocks) we bloom-check inline
+// on startup rather than syncing optimistically. Sized at roughly a week of mainnet blocks: it
+// covers all but the most prolonged restarts — which then start with verified state instead of
+// an optimistic window — while a cold sync from the registry offset stays optimistic
+// (background-verified) so a fresh node isn't blocked on it. Tunable.
+const maxInlineVerifyCatchUp = 50_000
+
+// shouldVerifyCatchUpInline reports whether the historical catch-up from fromBlock is small
+// enough to bloom-check inline, so the node starts with verified registry state, rather than sync
+// it optimistically and rely on the background verifier. It also stays optimistic when no client
+// can serve receipts: inline verification would then fall back to slow timed re-requests for
+// every bloom match, delaying startup. On any error it returns false: optimistic is the safe,
+// always-available default.
+func shouldVerifyCatchUpInline(ctx context.Context, logger *zap.Logger, ec executionclient.Provider, fromBlock uint64) bool {
+	head, err := ec.HeaderByNumber(ctx, nil)
+	if err != nil || head == nil || head.Number == nil {
+		logger.Debug("could not size historical catch-up; syncing optimistically", zap.Error(err))
+		return false
+	}
+
+	headBlock := head.Number.Uint64()
+	if headBlock < executionclient.FollowDistance {
+		return true // below the follow distance there is nothing to sync; inline is trivially cheap
+	}
+	toBlock := headBlock - executionclient.FollowDistance
+	if toBlock < fromBlock {
+		return true // nothing to sync
+	}
+	if toBlock-fromBlock+1 > maxInlineVerifyCatchUp {
+		return false
+	}
+
+	// Probe for a receipts source on the head block, which (with transactions) must have receipts.
+	if head.TxHash != ethtypes.EmptyTxsHash {
+		if _, available, err := ec.BlockContractLogs(ctx, headBlock); err != nil || !available {
+			logger.Info("found no execution client serving receipts; syncing the catch-up optimistically for the background verifier to check",
+				zap.Error(err))
+			return false
+		}
+	}
+	return true
 }

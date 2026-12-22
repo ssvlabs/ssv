@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/ethereum/go-ethereum/common"
@@ -41,6 +42,28 @@ type Storage interface {
 	GetRegistryForkSchedule(r basedb.Reader) (*RegistryForkSchedule, bool, error)
 	SaveRegistryForkSchedule(rw basedb.ReadWriter, schedule *RegistryForkSchedule) error
 	RegistryDropPending() (bool, error)
+
+	// Background-verification state (see the verifier in eth/eventsyncer): ranges synced
+	// optimistically that await verification, per-block log IDs to verify them against, blocks
+	// not yet authoritatively verified, and a flag requesting a full resync when a miss is found.
+	SaveUnverifiedRange(rw basedb.ReadWriter, r UnverifiedRange) error
+	ListUnverifiedRanges(r basedb.Reader) ([]UnverifiedRange, error)
+	DeleteUnverifiedRange(rw basedb.ReadWriter, from uint64) error
+	SaveBlockLogIDs(rw basedb.ReadWriter, block uint64, ids []byte) error
+	GetBlockLogIDs(r basedb.Reader, block uint64) ([]byte, bool, error)
+	DeleteBlockLogIDs(rw basedb.ReadWriter, block uint64) error
+	SaveUnsettledBlock(rw basedb.ReadWriter, block uint64) error
+	ListUnsettledBlocks(r basedb.Reader) ([]uint64, error)
+	CountUnsettledBlocks() (int, error)
+	DeleteUnsettledBlock(rw basedb.ReadWriter, block uint64) error
+	SetResyncRequired(rw basedb.ReadWriter) error
+	IsResyncRequired(r basedb.Reader) (bool, error)
+	ClearResyncRequired(rw basedb.ReadWriter) error
+	SetResyncInProgress(rw basedb.ReadWriter) error
+	IsResyncInProgress(r basedb.Reader) (bool, error)
+	ClearResyncInProgress(rw basedb.ReadWriter) error
+	SetLastResyncTime(rw basedb.ReadWriter, t time.Time) error
+	GetLastResyncTime(r basedb.Reader) (time.Time, bool, error)
 
 	GetConfig(rw basedb.ReadWriter) (*ConfigLock, bool, error)
 	SaveConfig(rw basedb.ReadWriter, config *ConfigLock) error
@@ -197,9 +220,10 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 }
 
 // DropRegistryData drops what the node builds from the contract's events: shares, operators, recipients
-// with their nonces, the last processed block and the fork schedule record. The drops are separate
-// writes, so a mark is set before the first and removed after the last: a node that stopped in between
-// finds it at the next start (RegistryDropPending) and has to drop again before it syncs.
+// with their nonces, the last processed block, the fork schedule record and the verification journal of
+// the sync that built them. The drops are separate writes, so a mark is set before the first and removed
+// after the last: a node that stopped in between finds it at the next start (RegistryDropPending) and has
+// to drop again before it syncs.
 func (s *storage) DropRegistryData() error {
 	err := s.db.Set(OperatorStoragePrefix, registryDropPendingKey, []byte{1})
 	if err != nil {
@@ -224,6 +248,10 @@ func (s *storage) DropRegistryData() error {
 	err = s.DropRecipients()
 	if err != nil {
 		return fmt.Errorf("drop recipients: %w", err)
+	}
+	err = s.dropVerificationJournal()
+	if err != nil {
+		return fmt.Errorf("drop verification journal: %w", err)
 	}
 	err = s.db.Delete(OperatorStoragePrefix, registryDropPendingKey)
 	if err != nil {

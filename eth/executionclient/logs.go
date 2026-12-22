@@ -1,21 +1,81 @@
 package executionclient
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 )
 
-// BlockLogs holds a block's number and its logs.
+// LogID identifies a log within its block: its transaction's index and its block-level log index.
+type LogID struct {
+	TxIndex uint64
+	Index   uint64
+}
+
+// BlockLogIDs returns the given logs' in-block identities, sorted and deduplicated so responses
+// compare as sets. Because eth_getLogs can only ever return a subset of a block's logs — it drops,
+// never invents — recorded IDs strictly contained in the receipts-derived ones prove the recorded
+// response was incomplete. The background verifier uses this to detect logs a sync silently
+// missed.
+func BlockLogIDs(logs []ethtypes.Log) []LogID {
+	ids := make([]LogID, len(logs))
+	for i, l := range logs {
+		ids[i] = LogID{TxIndex: uint64(l.TxIndex), Index: uint64(l.Index)}
+	}
+	slices.SortFunc(ids, func(a, b LogID) int {
+		return cmp.Or(cmp.Compare(a.TxIndex, b.TxIndex), cmp.Compare(a.Index, b.Index))
+	})
+	return slices.Compact(ids)
+}
+
+// EncodeLogIDs serializes log IDs for the verification journal.
+func EncodeLogIDs(ids []LogID) []byte {
+	b := make([]byte, 0, 4*len(ids))
+	for _, id := range ids {
+		b = binary.AppendUvarint(b, id.TxIndex)
+		b = binary.AppendUvarint(b, id.Index)
+	}
+	return b
+}
+
+var errMalformedLogIDs = errors.New("malformed log IDs")
+
+// DecodeLogIDs parses the output of EncodeLogIDs.
+func DecodeLogIDs(b []byte) ([]LogID, error) {
+	var ids []LogID
+	for len(b) > 0 {
+		txIndex, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, errMalformedLogIDs
+		}
+		b = b[n:]
+		index, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, errMalformedLogIDs
+		}
+		b = b[n:]
+		ids = append(ids, LogID{TxIndex: txIndex, Index: index})
+	}
+	return ids, nil
+}
+
+// BlockLogs holds a block's number and its logs. Unsettled marks a block whose bloom matches the
+// contract but whose logs couldn't be authoritatively established — the EL returned none and no
+// client could serve its receipts — so it carries no logs and must be verified later.
 type BlockLogs struct {
 	BlockNumber uint64
 	// Timestamp is the block's Unix timestamp, or zero when it isn't known: the execution client's logs
-	// didn't carry it and the block's header wasn't fetched (historical sync fetches no headers).
+	// didn't carry it and the block's header wasn't fetched (an optimistic historical sync fetches no headers).
 	Timestamp uint64
 	Logs      []ethtypes.Log
+	Unsettled bool
 }
 
 // sortLogsCanonical sorts logs in place into canonical on-chain order: block number, then
@@ -101,4 +161,18 @@ func fillBlockTimestamps(
 		log.BlockTimestamp = timestamp
 	}
 	return nil
+}
+
+// packWithUnsettled is PackLogs plus a log-less Unsettled entry for each unsettled block, in block
+// order.
+func packWithUnsettled(logs []ethtypes.Log, unsettled []uint64) []BlockLogs {
+	packed := PackLogs(logs)
+	if len(unsettled) == 0 {
+		return packed
+	}
+	for _, block := range unsettled {
+		packed = append(packed, BlockLogs{BlockNumber: block, Unsettled: true})
+	}
+	slices.SortFunc(packed, func(a, b BlockLogs) int { return cmp.Compare(a.BlockNumber, b.BlockNumber) })
+	return packed
 }
