@@ -243,3 +243,28 @@ func TestBootNodeHealth_LogRateLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestBootNodeHealth_LogLinesLimitedApart: each health log line has its own
+// limiter, so one going out doesn't hold the other back.
+func TestBootNodeHealth_LogLinesLimitedApart(t *testing.T) {
+	base := time.Now()
+	now := base
+	h := newTestHealth(fakeLister{count: 0}, freshSocket, func() time.Time { return now })
+	core, logs := observer.New(zap.WarnLevel)
+	h.logger = zap.New(core)
+	now = base.Add(bootEmptyTableGrace + time.Minute) // past the empty-table grace
+
+	probe := func(wantCode int) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		h.handler()(rr, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, wantCode, rr.Code)
+	}
+
+	probe(http.StatusOK) // empty table, drained socket: the error line
+	h.socket = staleSocket
+	probe(http.StatusServiceUnavailable) // undrained now, within the same interval: the warning
+
+	require.Equal(t, 1, logs.FilterMessageSnippet("restart cannot fix").Len())
+	require.Equal(t, 1, logs.FilterMessageSnippet("healthz check failed").Len())
+}
