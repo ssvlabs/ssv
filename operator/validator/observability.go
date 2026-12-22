@@ -32,6 +32,20 @@ const (
 	statusUnknown       validatorStatus = "unknown"
 )
 
+// allValidatorStatuses lists every status ReportValidatorStatuses counts.
+var allValidatorStatuses = []validatorStatus{
+	statusAttesting,
+	statusParticipating,
+	statusNotFound,
+	statusActive,
+	statusSlashed,
+	statusExiting,
+	statusNotActivated,
+	statusPending,
+	statusNoIndex,
+	statusUnknown,
+}
+
 // router drop reasons reported via routerDroppedMessagesCounter.
 const (
 	routerDropReasonContextCanceled = "context_canceled"
@@ -76,8 +90,14 @@ func validatorStatusAttribute(value validatorStatus) attribute.KeyValue {
 	return attribute.String(attrName, string(value))
 }
 
-func recordValidatorStatus(ctx context.Context, count uint32, status validatorStatus) {
-	validatorStatusGauge.Record(ctx, int64(count),
-		metric.WithAttributes(validatorStatusAttribute(status)),
-	)
+// recordValidatorStatusCounts records the count of every known status, including those
+// with no validators (count 0). The gauge keeps the last value of an attribute set until it
+// is overwritten, so skipping a status once its last validator leaves would leave its old
+// count reported until the node restarts.
+func recordValidatorStatusCounts(ctx context.Context, gauge metric.Int64Gauge, counts map[validatorStatus]uint32) {
+	for _, status := range allValidatorStatuses {
+		gauge.Record(ctx, int64(counts[status]),
+			metric.WithAttributes(validatorStatusAttribute(status)),
+		)
+	}
 }
