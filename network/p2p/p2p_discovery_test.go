@@ -1,13 +1,22 @@
 package p2pv1
 
 import (
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/p2p/enr"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/network/commons"
 	"github.com/ssvlabs/ssv/network/discovery"
+	"github.com/ssvlabs/ssv/network/peers"
+	"github.com/ssvlabs/ssv/utils/ttl"
 )
 
 // createSubnets creates a commons.Subnets with the specified subnets active.
@@ -418,3 +427,230 @@ func TestPeerSelectionScore(t *testing.T) {
 		require.Equal(t, 9.0, score)
 	})
 }
+
+func TestMarkTried(t *testing.T) {
+	addrA := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.1/tcp/13001")}
+	addrB := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.2/tcp/13001")}
+	discovered := func(addrs []ma.Multiaddr, seq uint64) discovery.DiscoveredPeer {
+		return discovery.DiscoveredPeer{AddrInfo: peer.AddrInfo{ID: "peer", Addrs: addrs}, Seq: seq}
+	}
+	newNetwork := func(t *testing.T) *p2pNetwork {
+		return &p2pNetwork{discoveredPeersPool: ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Hour, time.Hour)}
+	}
+
+	tests := []struct {
+		name     string
+		selected discovery.DiscoveredPeer
+		pooled   *discovery.DiscoveredPeer // the entry when markTried runs, nil if removed
+		tried    bool
+	}{
+		{
+			name:     "unchanged entry",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrA, 1)),
+			tried:    true,
+		},
+		{
+			name:     "newer record at the same address",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrA, 2)),
+			tried:    true,
+		},
+		{
+			name:     "newer record at another address",
+			selected: discovered(addrA, 1),
+			pooled:   new(discovered(addrB, 2)),
+		},
+		{
+			// As for a peer without a record, whose sequence number is always 0.
+			name:     "another address at the same sequence number",
+			selected: discovered(addrA, 0),
+			pooled:   new(discovered(addrB, 0)),
+		},
+		{
+			// No addresses, like the zero value Get returns for a missing entry, so that only markTried's check for
+			// a missing entry stops the write.
+			name:     "removed entry",
+			selected: discovered(nil, 1),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newNetwork(t)
+			if tt.pooled != nil {
+				n.discoveredPeersPool.Set(tt.pooled.ID, *tt.pooled)
+			}
+
+			require.Equal(t, tt.tried, n.markTried(tt.selected))
+
+			pooled, ok := n.discoveredPeersPool.Get(tt.selected.ID)
+			if tt.pooled == nil {
+				require.False(t, ok)
+				return
+			}
+			require.True(t, ok)
+			want := *tt.pooled
+			if tt.tried {
+				require.False(t, pooled.LastTry.IsZero())
+				want.Tries++
+				want.LastTry = pooled.LastTry
+			}
+			require.Equal(t, want, pooled)
+		})
+	}
+
+	t.Run("doesn't overwrite a newer record stored concurrently", func(t *testing.T) {
+		n := newNetwork(t)
+		selected := discovered(addrA, 1)
+		moved := discovered(addrB, 2)
+
+		// Without discoveredPeersMu, addDiscoveredPeer can store the newer record between markTried's read and write.
+		// Only some rounds hit that window, hence their number.
+		const rounds = 20_000
+		for i := range rounds {
+			n.discoveredPeersPool.Set(selected.ID, selected)
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			wg.Go(func() {
+				<-start
+				n.markTried(selected)
+			})
+			wg.Go(func() {
+				<-start
+				n.addDiscoveredPeer(moved)
+			})
+			close(start)
+			wg.Wait()
+
+			pooled, ok := n.discoveredPeersPool.Get(selected.ID)
+			require.True(t, ok)
+			require.Equal(t, moved, pooled, "round %d", i)
+		}
+	})
+}
+
+func TestAddDiscoveredPeer(t *testing.T) {
+	addrA := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.1/tcp/13001")}
+	addrB := []ma.Multiaddr{ma.StringCast("/ip4/10.0.0.2/tcp/13001")}
+	lastTry := time.Now().Add(-time.Minute)
+	discovered := func(addrs []ma.Multiaddr, seq uint64, tries int) discovery.DiscoveredPeer {
+		p := discovery.DiscoveredPeer{AddrInfo: peer.AddrInfo{ID: "peer", Addrs: addrs}, Seq: seq, Tries: tries}
+		if tries > 0 {
+			p.LastTry = lastTry
+		}
+		return p
+	}
+
+	tests := []struct {
+		name     string
+		pooled   *discovery.DiscoveredPeer
+		proposal discovery.DiscoveredPeer
+		want     discovery.DiscoveredPeer
+	}{
+		{
+			name:     "new peer",
+			proposal: discovered(addrA, 1, 0),
+			want:     discovered(addrA, 1, 0),
+		},
+		{
+			name:     "older record at another address",
+			pooled:   new(discovered(addrB, 2, 3)),
+			proposal: discovered(addrA, 1, 0),
+			want:     discovered(addrB, 2, 3),
+		},
+		{
+			name:     "older record at the same address",
+			pooled:   new(discovered(addrA, 2, 3)),
+			proposal: discovered(addrA, 1, 0),
+			want:     discovered(addrA, 2, 3),
+		},
+		{
+			name:     "newer record at the same address keeps the retry count",
+			pooled:   new(discovered(addrA, 1, 3)),
+			proposal: discovered(addrA, 2, 0),
+			want:     discovered(addrA, 2, 3),
+		},
+		{
+			name:     "newer record at another address resets the retry count",
+			pooled:   new(discovered(addrA, 1, 3)),
+			proposal: discovered(addrB, 2, 0),
+			want:     discovered(addrB, 2, 0),
+		},
+		{
+			name:     "peer without a record at another address",
+			pooled:   new(discovered(addrA, 0, 3)),
+			proposal: discovered(addrB, 0, 0),
+			want:     discovered(addrB, 0, 0),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := &p2pNetwork{discoveredPeersPool: ttl.New[peer.ID, discovery.DiscoveredPeer](t.Context(), time.Hour, time.Hour)}
+			if tt.pooled != nil {
+				n.discoveredPeersPool.Set(tt.pooled.ID, *tt.pooled)
+			}
+
+			n.addDiscoveredPeer(tt.proposal)
+
+			pooled, ok := n.discoveredPeersPool.Get(tt.proposal.ID)
+			require.True(t, ok)
+			require.Equal(t, tt.want, pooled)
+		})
+	}
+}
+
+// TestBootstrapDiscovery_RecordSeq checks that bootstrapDiscovery passes each peer on with its record's sequence
+// number, which checkPeer and addDiscoveredPeer compare records by, or with 0 for an mDNS peer, which has no record.
+func TestBootstrapDiscovery_RecordSeq(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	var record enr.Record
+	record.SetSeq(7)
+	require.NoError(t, enode.SignV4(&record, key))
+	node, err := enode.New(enode.V4ID{}, &record)
+	require.NoError(t, err)
+
+	events := []discovery.PeerEvent{
+		{AddrInfo: peer.AddrInfo{ID: "discv5-peer"}, Node: node},
+		{AddrInfo: peer.AddrInfo{ID: "mdns-peer"}},
+	}
+	n := &p2pNetwork{
+		logger: zap.NewNop(),
+		disc:   eventsDiscovery{events: events},
+		idx:    connectableIndex{},
+	}
+	connector := make(chan discovery.DiscoveredPeer, len(events))
+	n.bootstrapDiscovery(connector) // returns once Bootstrap does, closing connector
+
+	var proposed []discovery.DiscoveredPeer
+	for p := range connector {
+		proposed = append(proposed, p)
+	}
+	require.Equal(t, []discovery.DiscoveredPeer{
+		{AddrInfo: events[0].AddrInfo, Seq: 7},
+		{AddrInfo: events[1].AddrInfo},
+	}, proposed)
+}
+
+// eventsDiscovery is a discovery.Service whose Bootstrap passes its events to the handler and returns.
+// bootstrapDiscovery calls nothing else, so the embedded nil Service is never dereferenced.
+type eventsDiscovery struct {
+	discovery.Service
+	events []discovery.PeerEvent
+}
+
+func (d eventsDiscovery) Bootstrap(handler discovery.HandleNewPeer) error {
+	for _, e := range d.events {
+		handler(e)
+	}
+	return nil
+}
+
+// connectableIndex is a peers.Index that allows connecting to any peer. bootstrapDiscovery calls nothing else, so the
+// embedded nil Index is never dereferenced.
+type connectableIndex struct {
+	peers.Index
+}
+
+func (connectableIndex) CanConnect(peer.ID) error { return nil }
