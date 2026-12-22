@@ -332,7 +332,8 @@ func TestAggregatorCommitteeRunnerProcessConsensus_CanceledContextStopsSigning(t
 }
 
 // Signing goes on past a slow request the signer answered: a refusal never counts as a timeout, however long it
-// took.
+// took, and each request is timed on its own, so a slow aggregate doesn't make a prompt contribution failure count
+// as one.
 func TestAggregatorCommitteeRunnerProcessConsensus_SlowAnswerKeepsSigning(t *testing.T) {
 	t.Parallel() // each case takes slowSigningFailure
 
@@ -353,6 +354,15 @@ func TestAggregatorCommitteeRunnerProcessConsensus_SlowAnswerKeepsSigning(t *tes
 			},
 			wantErr:    "failed to sign aggregate and proof for validator 1",
 			wantSigned: []phase0.ValidatorIndex{1, 2}, // their contributions
+		},
+		{
+			name: "contribution fails at once after a slow aggregate",
+			signer: func(s ekm.BeaconSigner) ekm.BeaconSigner {
+				slow := slowSigner{BeaconSigner: s, domain: spectypes.DomainAggregateAndProof}
+				return &failingOnceSigner{BeaconSigner: slow, domain: spectypes.DomainContributionAndProof}
+			},
+			wantErr:    "failed to sign contribution and proof for validator 1",
+			wantSigned: []phase0.ValidatorIndex{1, 2}, // validator 1's aggregate, validator 2's contributions
 		},
 	}
 	for _, tt := range tests {
@@ -446,6 +456,28 @@ func (s slowSigner) SignBeaconObject(
 		if s.err != nil {
 			return nil, phase0.Root{}, s.err
 		}
+	}
+	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
+}
+
+// failingOnceSigner fails the first signing request under domain at once, and passes the others to the embedded
+// signer.
+type failingOnceSigner struct {
+	ekm.BeaconSigner
+	domain phase0.DomainType
+	failed atomic.Bool
+}
+
+func (s *failingOnceSigner) SignBeaconObject(
+	ctx context.Context,
+	obj spectypes.HashRoot,
+	domain phase0.Domain,
+	pubKey phase0.BLSPubKey,
+	slot phase0.Slot,
+	signatureDomain phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	if signatureDomain == s.domain && s.failed.CompareAndSwap(false, true) {
+		return nil, phase0.Root{}, errors.New("signing failed")
 	}
 	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
 }
