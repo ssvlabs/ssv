@@ -1236,6 +1236,50 @@ func TestSignSurfacesIntermediaryReason(t *testing.T) {
 	require.True(t, requests.HasStatusErr(err, http.StatusBadGateway))
 }
 
+// TestIsRefusal: a 4xx answer is a refusal, except 408 and 429, which report a slow or overloaded
+// server, as a 5xx or a failed connection does. It holds through the node's wrapping of the error.
+func TestIsRefusal(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		status int
+		want   bool
+	}{
+		{http.StatusBadRequest, true},
+		{http.StatusNotFound, true},
+		{http.StatusPreconditionFailed, true},
+		{http.StatusRequestTimeout, false},
+		{http.StatusTooManyRequests, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusGatewayTimeout, false},
+	} {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(`{"message":"no"}`))
+			}))
+			t.Cleanup(server.Close)
+
+			_, err := NewClient(server.URL).Sign(t.Context(), phase0.BLSPubKey{1}, web3signer.SignRequest{})
+			require.Error(t, err)
+			require.Equal(t, tt.want, IsRefusal(fmt.Errorf("remote signer: %w", err)))
+		})
+	}
+
+	t.Run("failed connection", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.NotFoundHandler())
+		server.Close()
+
+		_, err := NewClient(server.URL).Sign(t.Context(), phase0.BLSPubKey{1}, web3signer.SignRequest{})
+		require.Error(t, err)
+		require.False(t, IsRefusal(err))
+	})
+}
+
 // TestClientErrorOmitsHandledRecoveryPhrase guards against errBodyValidator reintroducing
 // the requests.ValidatorHandler "handled recovery from invalid response" phrase. Capturing
 // the error body is the normal failure path here, so the phrase would otherwise be prefixed
