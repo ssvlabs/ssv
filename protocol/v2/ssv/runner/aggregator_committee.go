@@ -730,9 +730,10 @@ func (r *AggregatorCommitteeRunner) ProcessConsensus(
 	}
 
 	// A failure to sign one entry skips only that entry. The decided value is processed once, so an entry dropped
-	// here is lost, and one role must not cost the other its partials: on Gloas the remote signer refuses every
-	// aggregate-and-proof (Web3Signer has no Gloas type for it) yet still signs contributions. The deferred join
-	// returns the failures alongside the outcome.
+	// here is lost, and one role must not cost the other its partials: a Web3Signer older than 26.9.0 refuses every
+	// Gloas aggregate-and-proof (AGGREGATE_AND_PROOF_V2) yet still signs contributions. The deferred join returns
+	// the failures alongside the outcome.
+	//
 	// A timeout (see isSignerTimeout), or the duty's context ending, stops signing instead (stopSigning): each
 	// remaining request would fail too, a timeout only after waiting out its own while holding up this slot's queue.
 	// The entries signed before the stop are still broadcast.

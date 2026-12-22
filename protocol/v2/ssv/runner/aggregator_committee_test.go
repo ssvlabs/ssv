@@ -205,8 +205,8 @@ func TestAggregatorCommitteeRunnerProcessConsensus_NotesFailureAfterDecision(t *
 	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
 }
 
-// A signing failure skips only its own entry: when every aggregate fails to sign, as with the remote signer on
-// Gloas, the contributions are still broadcast, and the failure is still returned and noted for the watcher.
+// A signing failure skips only its own entry: when every aggregate fails to sign, as on Gloas with a Web3Signer older
+// than 26.9.0, the contributions are still broadcast, and the failure is still returned and noted for the watcher.
 func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherPartials(t *testing.T) {
 	const version = spec.DataVersionElectra
 
