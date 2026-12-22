@@ -36,8 +36,12 @@ func (gc *GoClient) GetValidatorData(
 	return resp.Data, nil
 }
 
-// SubmitValidatorRegistrations submits validator registrations, chunking it if necessary.
+// SubmitValidatorRegistrations submits validator registrations in chunks of at most 500. An empty batch
+// sends and logs nothing.
 func (gc *GoClient) SubmitValidatorRegistrations(ctx context.Context, registrations []*api.VersionedSignedValidatorRegistration) error {
+	if len(registrations) == 0 {
+		return nil
+	}
 	start := time.Now()
 
 	for chunk := range slices.Chunk(registrations, 500) {
