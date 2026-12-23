@@ -24,7 +24,7 @@ type mockPeerHost struct {
 	onConnect func(peer.AddrInfo)
 }
 
-func (h mockPeerHost) ID() peer.ID           { return h.id }
+func (h mockPeerHost) ID() peer.ID             { return h.id }
 func (h mockPeerHost) Network() p2pnet.Network { return h.net }
 func (h mockPeerHost) Connect(_ context.Context, pi peer.AddrInfo) error {
 	if h.onConnect != nil {

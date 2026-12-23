@@ -540,14 +540,14 @@ func TestStartDiscovery_OutboundSlotsUseDistinctPeers(t *testing.T) {
 				require.NoError(t, n.startDiscovery())
 
 				// Before the 1-minute minDiscoveryTime gate, no candidates should be proposed.
-				time.Sleep(45 * time.Second)
+				waitWithContext(t, ctx, 45*time.Second)
 				synctest.Wait()
 				mu.Lock()
 				require.Empty(t, proposed)
 				mu.Unlock()
 
 				// Advance past the 1-minute gate so the 15s interval runs one selection pass.
-				time.Sleep(16 * time.Second)
+				waitWithContext(t, ctx, 16*time.Second)
 				synctest.Wait()
 
 				cancel()
@@ -569,5 +569,18 @@ func TestStartDiscovery_OutboundSlotsUseDistinctPeers(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func waitWithContext(t *testing.T, ctx context.Context, d time.Duration) {
+	t.Helper()
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		require.NoError(t, ctx.Err(), "context canceled while waiting")
+	case <-timer.C:
 	}
 }
