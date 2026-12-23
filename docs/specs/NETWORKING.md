@@ -46,7 +46,7 @@ Network peers must support the following transports:
 
 - `TCP` is used by libp2p for setting up communication channels between peers.
   default port: `12001`
-- `UDP` is used for discovery by[discv5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md).
+- `UDP` is used for discovery by[discv5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md).
   default port: `13001`
 
 [go-libp2p-noise](https://github.com/libp2p/go-libp2p-noise)
@@ -102,7 +102,7 @@ Exporter and Bootnode do not hold this key.
 
 ### Network Discovery
 
-[discv5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+[discv5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md)
 is used in `SSV.Network` as the discovery component.
 
 More information is available in [Discovery section](#discovery)
@@ -585,7 +585,7 @@ but might require a different approach to ensure deterministic mapping.
 
 ### Discovery
 
-[discv5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+[discv5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md)
 is a system for finding other participants in a peer-to-peer network,
 it is used in `SSV.network` to complement discovery.
 
@@ -596,7 +596,7 @@ In SSV, new nodes are filtered by score, that is calculated from past behavior a
 If the score is above threshold, the node tries to connect and handshake with the new node.
 
 As discv5 is standalone (i.e. not depends on libp2p), the communication is encrypted and authenticated using session keys,
-established in a separate [handshake process](https://github.com/ethereum/devp2p/blob/master/discv5/discv5-theory.md#sessions).
+established in a separate [handshake process](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5-theory.md#sessions).
 
 **Bootnode**
 
@@ -607,7 +607,7 @@ its role ends once a new peer finds existing peers in the network.
 
 #### ENR
 
-[Ethereum Node Records](https://github.com/ethereum/devp2p/blob/master/enr.md) is a format that holds peer information.
+[Ethereum Node Records](https://github.com/ethereum/network-specs/blob/master/discovery/enr.md) is a format that holds peer information.
 Records contain a signature, sequence (for republishing record) and arbitrary key/value pairs.
 
 `ENR` structure in `SSV.Network` consists of the following key/value pairs:
@@ -635,13 +635,13 @@ representing the assignment of subnets for an operator.
 Similar to how it implemented in Ethereum 2.0
 [phase 0](https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/p2p-interface.md#attestation-subnet-bitfield).
 
-[Discovery v5.2](https://github.com/ethereum/devp2p/milestone/3) will introduce
-[Topic Index](https://github.com/ethereum/devp2p/blob/master/discv5/discv5-rationale.md#the-topic-index)
+[Discovery v5.2](https://github.com/ethereum/network-specs/milestone/3) will introduce
+[Topic Index](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5-rationale.md#topic-based-service-discovery)
 which helps to lookup nodes by their advertised topics. In SSV these topics would be the operator's subnets. \
 For more information:
 
-- [DiscV5 Theory > Topic Advertisement](https://github.com/ethereum/devp2p/blob/master/discv5/discv5-theory.md#topic-advertisement)
-- [discv5: topic index design thread](https://github.com/ethereum/devp2p/issues/136)
+- [DiscV5 Theory > Topic Advertisement](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5-theory.md#topic-based-service-discovery)
+- [discv5: topic index design thread](https://github.com/ethereum/network-specs/issues/136)
 
 See [Consensus specs > phase 0 > p2p interface](https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/p2p-interface.md#why-are-we-using-discv5-and-not-libp2p-kademlia-dht)
 for details on why discv5 was chosen over libp2p Kad DHT in Ethereum.
@@ -680,7 +680,7 @@ the request to avoid redundant resources allocations.
 
 In addition, the discovery system is naturally a good candidate for security problems. \
 DiscV5 specs specifies potential vulnerabilities in their system and how they were (or will be) mitigated,
-see [DiscV5 Rationale > security-goals](https://github.com/ethereum/devp2p/blob/master/discv5/discv5-rationale.md#security-goals).
+see [DiscV5 Rationale > security-goals](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5-rationale.md#security-goals).
 The major ones includes routing table pollution, traffic redirection, spamming or replayed messages.
 Peers with bad scores will be filtered during discovery, ensuring that attacking peers are
 known and ignored all over the system.
