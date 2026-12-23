@@ -1,6 +1,7 @@
 package p2pv1
 
 import (
+	"context"
 	"testing"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -18,10 +19,19 @@ import (
 
 type mockPeerHost struct {
 	host.Host
-	net p2pnet.Network
+	id        peer.ID
+	net       p2pnet.Network
+	onConnect func(peer.AddrInfo)
 }
 
+func (h mockPeerHost) ID() peer.ID           { return h.id }
 func (h mockPeerHost) Network() p2pnet.Network { return h.net }
+func (h mockPeerHost) Connect(_ context.Context, pi peer.AddrInfo) error {
+	if h.onConnect != nil {
+		h.onConnect(pi)
+	}
+	return nil
+}
 
 type mockPeerNet struct {
 	p2pnet.Network

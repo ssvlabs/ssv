@@ -1,13 +1,25 @@
 package p2pv1
 
 import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/phase0"
+	p2pnet "github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	libp2pdiscbackoff "github.com/libp2p/go-libp2p/p2p/discovery/backoff"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/network/commons"
 	"github.com/ssvlabs/ssv/network/discovery"
+	"github.com/ssvlabs/ssv/utils/ttl"
 )
 
 // createSubnets creates a commons.Subnets with the specified subnets active.
@@ -417,4 +429,145 @@ func TestPeerSelectionScore(t *testing.T) {
 		require.True(t, ready)
 		require.Equal(t, 9.0, score)
 	})
+}
+
+type nopDiscoveryService struct {
+	discovery.Service
+}
+
+func (nopDiscoveryService) Bootstrap(discovery.HandleNewPeer) error { return nil }
+
+func TestStartDiscovery_OutboundSlotsUseDistinctPeers(t *testing.T) {
+	peerA := peer.ID("connected-a")
+	peerB := peer.ID("connected-b")
+
+	tests := []struct {
+		name           string
+		maxPeers       int
+		connectedPeers []peer.ID
+		conns          []p2pnet.Conn
+		wantExact      int
+		wantMax        int
+	}{
+		{
+			name:           "duplicate inbound and outbound connections to one peer consume one slot",
+			maxPeers:       2,
+			connectedPeers: []peer.ID{peerA},
+			conns: []p2pnet.Conn{
+				mockConn{dir: p2pnet.DirInbound},
+				mockConn{dir: p2pnet.DirOutbound},
+			},
+			wantExact: 1,
+		},
+		{
+			name:           "peer limit reached with duplicate connections proposes no candidates",
+			maxPeers:       2,
+			connectedPeers: []peer.ID{peerA, peerB},
+			conns: []p2pnet.Conn{
+				mockConn{dir: p2pnet.DirInbound},
+				mockConn{dir: p2pnet.DirOutbound},
+				mockConn{dir: p2pnet.DirInbound},
+			},
+			wantExact: 0,
+		},
+		{
+			name:           "remaining capacity with one connected peer proposes at most two candidates",
+			maxPeers:       3,
+			connectedPeers: []peer.ID{peerA},
+			conns: []p2pnet.Conn{
+				mockConn{dir: p2pnet.DirInbound},
+				mockConn{dir: p2pnet.DirOutbound},
+			},
+			wantExact: 2,
+			wantMax:   2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				var (
+					mu       sync.Mutex
+					proposed []peer.AddrInfo
+				)
+				h := mockPeerHost{
+					id: peer.ID("self"),
+					net: mockPeerNet{
+						peers: tt.connectedPeers,
+						conns: tt.conns,
+					},
+					onConnect: func(pi peer.AddrInfo) {
+						mu.Lock()
+						defer mu.Unlock()
+						proposed = append(proposed, pi)
+					},
+				}
+
+				backoffFactory := libp2pdiscbackoff.NewExponentialDecorrelatedJitter(
+					backoffLow,
+					backoffHigh,
+					backoffExponentBase,
+					rand.NewSource(1),
+				)
+				bc, err := newBackoffConnector(zap.NewNop(), h, backoffConnectorCacheSize, 5*time.Second, backoffFactory)
+				require.NoError(t, err)
+
+				netCfg := trimTestNetCfg(phase0.Epoch(math.MaxUint64))
+				// synctest's fake clock starts at 2000-01-01 UTC, before TestNetwork's genesis.
+				netCfg.Beacon.GenesisTime = time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+				n := newTrimTestNetworkWithConfig(netCfg, h, &testTopicsController{}, nil, createSubnets(1, 2, 3))
+				n.ctx = ctx
+				n.cfg.MaxPeers = tt.maxPeers
+				n.disc = nopDiscoveryService{}
+				n.backoffConnector = bc
+				n.discoveredPeersPool = ttl.New[peer.ID, discovery.DiscoveredPeer](ctx, 30*time.Minute, 3*time.Minute)
+				n.trimmedRecently = ttl.New[peer.ID, struct{}](ctx, 30*time.Minute, 3*time.Minute)
+
+				candidateIDs := make(map[peer.ID]struct{}, 3)
+				for i := 1; i <= 3; i++ {
+					id := peer.ID(fmt.Sprintf("candidate-%d", i))
+					candidateIDs[id] = struct{}{}
+					n.discoveredPeersPool.Set(id, discovery.DiscoveredPeer{
+						AddrInfo: peer.AddrInfo{ID: id},
+					})
+					n.PeersIndex().UpdatePeerSubnets(id, createSubnets(uint64(i)))
+				}
+
+				require.NoError(t, n.startDiscovery())
+
+				// Before the 1-minute minDiscoveryTime gate, no candidates should be proposed.
+				time.Sleep(45 * time.Second)
+				synctest.Wait()
+				mu.Lock()
+				require.Empty(t, proposed)
+				mu.Unlock()
+
+				// Advance past the 1-minute gate so the 15s interval runs one selection pass.
+				time.Sleep(16 * time.Second)
+				synctest.Wait()
+
+				cancel()
+				synctest.Wait()
+
+				mu.Lock()
+				defer mu.Unlock()
+				if tt.wantMax > 0 {
+					require.LessOrEqual(t, len(proposed), tt.wantMax)
+				}
+				require.Len(t, proposed, tt.wantExact)
+				seen := make(map[peer.ID]struct{}, len(proposed))
+				for _, pi := range proposed {
+					_, isCandidate := candidateIDs[pi.ID]
+					require.True(t, isCandidate, "unexpected proposed peer %s", pi.ID)
+					_, dup := seen[pi.ID]
+					require.False(t, dup, "duplicate proposed peer %s", pi.ID)
+					seen[pi.ID] = struct{}{}
+				}
+			})
+		})
+	}
 }
