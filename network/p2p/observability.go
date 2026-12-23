@@ -54,13 +54,13 @@ var (
 func recordPeerCount(ctx context.Context, logger *zap.Logger, h host.Host) func() {
 	return func() {
 		numOfInbound, numOfOutbound := connectionStats(h)
-		numTotal := numOfInbound + numOfOutbound
+		numOfPeers := len(h.Network().Peers())
 
 		logger.Debug(
 			"connected peers status",
-			zap.Int("peers_inbound", numOfInbound),
-			zap.Int("peers_outbound", numOfOutbound),
-			zap.Int("peers_total", numTotal),
+			zap.Int("connections_inbound", numOfInbound),
+			zap.Int("connections_outbound", numOfOutbound),
+			zap.Int("peers_total", numOfPeers),
 		)
 
 		connectionsGauge.Record(ctx, int64(numOfInbound), metric.WithAttributes(
@@ -69,7 +69,7 @@ func recordPeerCount(ctx context.Context, logger *zap.Logger, h host.Host) func(
 		connectionsGauge.Record(ctx, int64(numOfOutbound), metric.WithAttributes(
 			observability.NetworkDirectionAttribute(network.DirOutbound),
 		))
-		peersConnectedGauge.Record(ctx, int64(numTotal))
+		peersConnectedGauge.Record(ctx, int64(numOfPeers))
 	}
 }
 

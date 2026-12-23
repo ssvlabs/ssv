@@ -75,12 +75,11 @@ func (n *p2pNetwork) startDiscovery() error {
 		}
 
 		// Avoid connecting to more peers if we're already at the limit.
-		inbound, outbound := n.connectionStats()
-		vacantOutboundSlots := n.cfg.MaxPeers - (inbound + outbound)
+		connectedPeers := len(n.Host().Network().Peers())
+		vacantOutboundSlots := n.cfg.MaxPeers - connectedPeers
 		if vacantOutboundSlots <= 0 {
 			n.logger.Debug("no vacant outbound slots, skipping peer selection",
-				zap.Int("inbound_peers", inbound),
-				zap.Int("outbound_peers", outbound),
+				zap.Int("connected_peers", connectedPeers),
 				zap.Int("max_peers", n.cfg.MaxPeers),
 			)
 			return
