@@ -768,10 +768,10 @@ func buildDoppelganger(
 	return doppelganger.NoOpHandler{}
 }
 
-// logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot. "share PoP fork scheduled" keeps
-// its message and fields (epoch, chain_id), which devnet tooling greps. The SSV fork is meant to
+// logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot. The SSV fork is meant to
 // activate at the beacon Gloas epoch, but the two are configured separately (the SSV one in the
-// network config, the Gloas one by the beacon node), so a mismatch is surfaced as a warning.
+// network config, the Gloas one by the beacon node). A mismatch gets a warning, not an error: the
+// SSV rules don't depend on Gloas.
 func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network) {
 	fork := networkConfig.SSV.Forks.Glamsterdam
 	if fork == nil {
@@ -782,8 +782,6 @@ func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network
 		fields.Epoch(fork.Epoch),
 		zap.Uint64("chain_id", networkConfig.ChainID),
 		zap.Strings("rules", []string{"share_pop", "gossip_msg_id_v2"}))
-	// The SSV fork is meant to activate with the beacon chain's Gloas fork. Both mismatches are
-	// config mistakes worth a loud line, but neither is fatal: the SSV rules don't depend on Gloas.
 	switch gloasEpoch, _ := networkConfig.GloasForkEpoch(); {
 	case !networkConfig.GloasScheduled():
 		logger.Warn("SSV glamsterdam fork is scheduled but the beacon node has no Gloas fork scheduled; they are meant to coincide",

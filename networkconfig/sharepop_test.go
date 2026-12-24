@@ -127,20 +127,21 @@ func TestBuiltinNetworksChainID(t *testing.T) {
 		require.NoError(t, err, name)
 		require.Equal(t, chainID, cfg.ChainID, name)
 	}
+}
 
-	// The SSV Glamsterdam fork is at each network's Gloas fork epoch; hoodi-stage runs on the Hoodi
-	// chain, so it shares Hoodi's. Mainnet has none yet, and the other networks stay unscheduled.
-	forkEpochs := map[string]phase0.Epoch{
+// The SSV Glamsterdam fork is at each network's Gloas fork epoch; hoodi-stage runs on the Hoodi
+// chain, so it shares Hoodi's. The other networks stay unscheduled.
+func TestBuiltinNetworksGlamsterdamFork(t *testing.T) {
+	want := map[string]phase0.Epoch{
+		"mainnet":     505600,
 		"hoodi":       143616,
 		"hoodi-stage": 143616,
 		"sepolia":     353024,
 	}
 	require.Equal(t, HoodiSSV.Forks.Glamsterdam.Epoch, HoodiStageSSV.Forks.Glamsterdam.Epoch,
 		"hoodi-stage forks with the Hoodi chain")
-	for name := range want {
-		cfg, err := SSVConfigByName(name)
-		require.NoError(t, err, name)
-		epoch, scheduled := forkEpochs[name]
+	for name, cfg := range supportedSSVConfigs {
+		epoch, scheduled := want[name]
 		if !scheduled {
 			require.Nil(t, cfg.Forks.Glamsterdam, "%s must not schedule the Glamsterdam fork", name)
 			continue
