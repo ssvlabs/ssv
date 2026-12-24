@@ -33,6 +33,12 @@ var MainnetSSV = &SSV{
 	ChainID:                 1,
 	Forks: SSVForks{
 		Boole: math.MaxUint64,
-		// Glamsterdam is unscheduled until mainnet has a Gloas fork epoch; it is then set to that epoch.
+		// Mainnet's Gloas fork epoch (GLOAS_FORK_EPOCH), 2027-01-26 14:40:23 UTC.
+		Glamsterdam: &GlamsterdamFork{Epoch: 505600},
+	},
+	// Mainnet's GAS_LIMIT_SCHEDULE, copied from eth-clients/mainnet metadata/config.yaml: 200M from the Gloas fork
+	// epoch.
+	GasLimitSchedule: []GasLimitScheduleEntry{
+		{Epoch: 505600, GasLimit: 200_000_000},
 	},
 }
