@@ -367,6 +367,15 @@ func excludeValidatorsFromPostConsensusMsg(msg *spectypes.PartialSignatureMessag
 	}
 }
 
+func waitWatcherDone(t *testing.T, ctx context.Context, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("watcher did not exit: %v", ctx.Err())
+	}
+}
+
 func newObservedCommitteeEnv(t *testing.T, validatorIndices []int, guard CommitteeDutyGuard) (*committeeRunnerEnv, *observer.ObservedLogs, func()) {
 	t.Helper()
 	env := newCommitteeRunnerEnv(t, validatorIndices, guard, &doppelgangerStub{})
@@ -382,7 +391,7 @@ func newObservedCommitteeEnv(t *testing.T, validatorIndices []int, guard Committ
 		closeOnce.Do(func() {
 			close(deadlineCh)
 		})
-		<-env.runner.dutyOutcomeDone
+		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
 	}
 
 	return env, logs, triggerDeadline
@@ -475,7 +484,7 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		}
 
 		require.True(t, env.runner.State.Succeeded)
-		<-env.runner.dutyOutcomeDone
+		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
 		triggerDeadline()
 		require.Zero(t, logs.Len(), "succeeded duty must not warn partial or stuck")
 	})
@@ -516,7 +525,7 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4))
 		require.True(t, env.runner.State.Succeeded)
 
-		<-env.runner.dutyOutcomeDone
+		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
 		triggerDeadline()
 		require.Zero(t, logs.Len(), "completed recovery before deadline must conclude succeeded, not partial")
 	})
@@ -540,7 +549,9 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg3))
 
 		cancel()
-		<-env.runner.dutyOutcomeDone
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWait()
+		waitWatcherDone(t, waitCtx, env.runner.dutyOutcomeDone)
 		triggerDeadline()
 		require.Zero(t, logs.Len(), "canceled duty must not log partial or stuck")
 	})
@@ -667,7 +678,7 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		require.Zero(t, submitted)
 		require.Zero(t, expected)
 
-		<-env.runner.dutyOutcomeDone
+		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
 		triggerDeadline()
 		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len(), "not_required duty must not warn partial")
 		require.Zero(t, logs.FilterMessageSnippet(stuckSnippet).Len(), "not_required duty must not warn stuck")

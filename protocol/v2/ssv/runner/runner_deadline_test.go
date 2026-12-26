@@ -269,7 +269,11 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		}
 		b.dutyConcluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
 
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-b.dutyOutcomeDone:
+		case <-t.Context().Done():
+			t.Fatalf("watcher did not exit: %v", t.Context().Err())
+		}
 		require.Zero(t, logs.Len(), "a concluded duty must not warn partial or stuck")
 	})
 
