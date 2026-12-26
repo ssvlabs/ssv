@@ -23,6 +23,7 @@ import (
 // a duty that concluded successfully.
 func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 	const deadlineSnippet = "did not complete before slot end"
+	const partialSnippet = "committee duty partially completed before slot end"
 	const noQuorumSnippet = "did not reach signature quorum in time"
 	const failedSnippet = "duty failed"
 
@@ -173,6 +174,115 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 
 		time.Sleep(100 * time.Millisecond)
 		require.Zero(t, logs.Len(), "a duty aborted by cancellation must not be reported")
+	})
+
+	t.Run("committee: partial submissions at deadline report partial with counts", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.submitted.Store(8)
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "expected exactly one partial completion warning")
+		require.Zero(t, logs.FilterMessageSnippet(deadlineSnippet).Len(), "partial completion must not also warn stuck")
+
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(8), entry["submitted_duties"])
+		require.Equal(t, uint64(9), entry["expected_duties"])
+		require.Equal(t, uint64(1), entry["missing_duties"])
+	})
+
+	t.Run("committee: zero submissions at deadline still report stuck", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(deadlineSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "zero submissions must fall back to stuck")
+		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len())
+	})
+
+	t.Run("committee: 8 of 9 submitted with noted failure reports failed with original error", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.submitted.Store(8)
+		b.noteDutyFailure(errors.New("partial signature signing failed"))
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(failedSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "noted failure must take precedence over partial")
+		require.Equal(t, "partial signature signing failed", logs.FilterMessageSnippet(failedSnippet).All()[0].ContextMap()["error"])
+		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len(), "noted failure must not also report partial")
+		require.Zero(t, logs.FilterMessageSnippet(deadlineSnippet).Len(), "noted failure must not also report stuck")
+	})
+
+	t.Run("committee: 0 of 9 submitted with noted failure reports failed", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+		b.noteDutyFailure(errors.New("consensus failed"))
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(failedSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "noted failure must take precedence over stuck")
+		require.Equal(t, "consensus failed", logs.FilterMessageSnippet(failedSnippet).All()[0].ContextMap()["error"])
+		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len())
+		require.Zero(t, logs.FilterMessageSnippet(deadlineSnippet).Len())
+	})
+
+	t.Run("committee: concluding succeeded before deadline prevents partial", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.submitted.Store(8)
+		b.dutyProgress.submitted.Store(9)
+		b.dutyConcluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
+
+		time.Sleep(100 * time.Millisecond)
+		require.Zero(t, logs.Len(), "a concluded duty must not warn partial or stuck")
+	})
+
+	t.Run("previous duty watcher does not read progress from subsequent duty", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		// Duty 1 starts with 0 submissions and is never concluded.
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(9)
+
+		// Duty 2 starts immediately and records partial progress (1 of 2).
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.expected.Store(2)
+		b.dutyProgress.submitted.Store(1)
+
+		// Duty 1's watcher must report stuck (0 submitted), and Duty 2's watcher must report partial (1 of 2).
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(deadlineSnippet).Len() == 1 &&
+				logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "expected duty 1 stuck and duty 2 partial")
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(1), entry["submitted_duties"])
+		require.Equal(t, uint64(2), entry["expected_duties"])
+		require.Equal(t, uint64(1), entry["missing_duties"])
 	})
 }
 

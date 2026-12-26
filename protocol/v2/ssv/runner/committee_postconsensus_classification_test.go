@@ -12,7 +12,11 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/ssvlabs/ssv/networkconfig"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 )
@@ -342,5 +346,233 @@ func TestCommitteeRunnerProcessConsensus_DoneContextDoesNotConcludeNotRequired(t
 		b, concluded, err := decideUnder(t, ctx)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		requireNotedFailure(t, b, concluded, context.DeadlineExceeded.Error())
+	})
+}
+
+func excludeValidatorsFromPostConsensusMsg(msg *spectypes.PartialSignatureMessages, excluded ...phase0.ValidatorIndex) *spectypes.PartialSignatureMessages {
+	excludedSet := make(map[phase0.ValidatorIndex]struct{}, len(excluded))
+	for _, idx := range excluded {
+		excludedSet[idx] = struct{}{}
+	}
+	filtered := make([]*spectypes.PartialSignatureMessage, 0, len(msg.Messages))
+	for _, m := range msg.Messages {
+		if _, skip := excludedSet[m.ValidatorIndex]; !skip {
+			filtered = append(filtered, m)
+		}
+	}
+	return &spectypes.PartialSignatureMessages{
+		Type:     msg.Type,
+		Slot:     msg.Slot,
+		Messages: filtered,
+	}
+}
+
+func newObservedCommitteeEnv(t *testing.T, validatorIndices []int, guard CommitteeDutyGuard, slotDuration time.Duration) (*committeeRunnerEnv, *observer.ObservedLogs) {
+	t.Helper()
+	env := newCommitteeRunnerEnv(t, validatorIndices, guard, &doppelgangerStub{})
+	core, logs := observer.New(zapcore.WarnLevel)
+	env.logger = zap.New(core)
+
+	beaconCfg := *networkconfig.TestNetwork.Beacon
+	beaconCfg.GenesisTime = time.Now()
+	beaconCfg.SlotDuration = slotDuration
+	netCfg := *networkconfig.TestNetwork
+	netCfg.Beacon = &beaconCfg
+	env.runner.NetworkConfig = &netCfg
+
+	return env, logs
+}
+
+func startAndDecideObservedCommitteeDuty(t *testing.T, ctx context.Context, env *committeeRunnerEnv, duty *spectypes.CommitteeDuty) {
+	t.Helper()
+	require.NoError(t, env.runner.StartNewDuty(ctx, env.logger, duty, env.sampleKey.Threshold))
+	for _, msg := range ssvtestingutils.CommitteeInputForDuty(duty, duty.Slot, env.keySetMap, false) {
+		require.NoError(t, env.runner.ProcessConsensus(ctx, env.logger, msg))
+	}
+}
+
+// TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline covers issue #3303: when a committee
+// runner submits some, but not all, expected validator duties before the slot deadline, the
+// watcher reports partial with accurate counts instead of misclassifying the duty as stuck.
+func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
+	const partialSnippet = "committee duty partially completed before slot end"
+	const stuckSnippet = "did not complete before slot end"
+	const slotDuration = 120 * time.Millisecond
+
+	t.Run("eight of nine validators submitted reports partial", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		// Operator 3 omits validator 9, so validators 1..8 reach quorum and submit while 9 stays pending.
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			9,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+
+		require.False(t, env.runner.State.Succeeded)
+		for _, v := range vals[:8] {
+			require.True(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, phase0.ValidatorIndex(v)))
+		}
+		require.False(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 9))
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "expected partial completion warning at deadline")
+		require.Zero(t, logs.FilterMessageSnippet(stuckSnippet).Len(), "partial committee must not report stuck")
+		require.False(t, env.runner.State.Succeeded, "partial duty must not set State.Succeeded")
+
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(8), entry["submitted_duties"])
+		require.Equal(t, uint64(9), entry["expected_duties"])
+		require.Equal(t, uint64(1), entry["missing_duties"])
+	})
+
+	t.Run("some submitted and multiple missing reports partial", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			3, 4, 5,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond)
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(2), entry["submitted_duties"])
+		require.Equal(t, uint64(5), entry["expected_duties"])
+		require.Equal(t, uint64(3), entry["missing_duties"])
+	})
+
+	t.Run("all expected validator duties submitted concludes succeeded", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		for id := spectypes.OperatorID(1); id <= 3; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+
+		require.True(t, env.runner.State.Succeeded)
+		time.Sleep(slotDuration + 60*time.Millisecond)
+		require.Zero(t, logs.Len(), "succeeded duty must not warn partial or stuck")
+	})
+
+	t.Run("zero submissions at deadline reports stuck", func(t *testing.T) {
+		vals := []int{1, 2, 3}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(stuckSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "zero submissions must remain stuck")
+		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len())
+	})
+
+	t.Run("final submission immediately before deadline concludes succeeded not partial", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, 250*time.Millisecond)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			9,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+		require.False(t, env.runner.State.Succeeded)
+
+		// Operator 4 completes validator 9 before the deadline.
+		msg4 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 4)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4))
+		require.True(t, env.runner.State.Succeeded)
+
+		time.Sleep(320 * time.Millisecond)
+		require.Zero(t, logs.Len(), "completed recovery before deadline must conclude succeeded, not partial")
+	})
+
+	t.Run("context cancellation after partial progress produces no outcome", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		env, logs := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{}, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		startAndDecideObservedCommitteeDuty(t, ctx, env, duty)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg))
+		}
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			9,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg3))
+
+		cancel()
+		time.Sleep(slotDuration + 60*time.Millisecond)
+		require.Zero(t, logs.Len(), "canceled duty must not log partial or stuck")
+	})
+
+	t.Run("respects DutyGuard filtering and deduplicates RecordSubmission", func(t *testing.T) {
+		vals := []int{1, 2, 3}
+		guard := &committeeDutyGuardStub{}
+		env, logs := newObservedCommitteeEnv(t, vals, guard, slotDuration)
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+
+		// Invalidate validator 3 after consensus so expected duties drop from 3 to 2.
+		guard.validErrs = map[string]error{
+			guard.validKey(duty.ValidatorDuties[2].Type, spectypes.ValidatorPK(duty.ValidatorDuties[2].PubKey), duty.ValidatorDuties[2].DutySlot()): errors.New("invalidated"),
+		}
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			2, 3,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+
+		// Duplicate RecordSubmission for validator 1 must not increment submitted count again.
+		env.runner.RecordSubmission(spectypes.BNRoleAttester, 1)
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond)
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(1), entry["submitted_duties"])
+		require.Equal(t, uint64(2), entry["expected_duties"])
+		require.Equal(t, uint64(1), entry["missing_duties"])
 	})
 }

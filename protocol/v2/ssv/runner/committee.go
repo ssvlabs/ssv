@@ -576,6 +576,9 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		span.AddEvent(dutyFinishedNoBeaconObjectsEvent)
 		return ErrNoValidDutiesToExecute
 	}
+	if r.dutyProgress != nil {
+		r.dutyProgress.expected.Store(uint64(len(attestationMap) + len(committeeMap)))
+	}
 
 	attestationsToSubmit := make(map[phase0.ValidatorIndex]*spec.VersionedAttestation)
 	syncCommitteeMessagesToSubmit := make(map[phase0.ValidatorIndex]*altair.SyncCommitteeMessage)
@@ -948,7 +951,13 @@ func (r *CommitteeRunner) RecordSubmission(role spectypes.BeaconRole, valIdx pha
 	if _, ok := r.submittedDuties[role]; !ok {
 		r.submittedDuties[role] = make(map[phase0.ValidatorIndex]struct{})
 	}
+	if _, ok := r.submittedDuties[role][valIdx]; ok {
+		return
+	}
 	r.submittedDuties[role][valIdx] = struct{}{}
+	if r.dutyProgress != nil {
+		r.dutyProgress.submitted.Add(1)
+	}
 }
 
 // HasSubmitted -- Returns true if there is a record of submission for the (role, validator index, slot) tuple

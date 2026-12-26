@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -161,6 +162,9 @@ type BaseRunner struct {
 	// which reports it only if nothing concludes the duty by its deadline. Buffered(1) and handled like
 	// dutyConcluded.
 	dutyFailureNoted chan error `json:"-"`
+	// dutyProgress tracks per-duty submission counts safely across the message-processing goroutine
+	// and watchDutyOutcome. Each duty gets its own instance, captured by its watcher.
+	dutyProgress *dutyProgress `json:"-"`
 
 	// highestDecidedSlot holds the highest decided duty slot and gets updated after each decided is reached
 	highestDecidedSlot phase0.Slot
@@ -363,6 +367,7 @@ type dutyOutcome string
 
 const (
 	dutyOutcomeSucceeded    dutyOutcome = "succeeded"     // full successful cycle with quorum, submitted to the beacon node
+	dutyOutcomePartial      dutyOutcome = "partial"       // some, but not all, expected committee validator duties submitted before slot end
 	dutyOutcomeNotRequired  dutyOutcome = "not_required"  // completed with nothing to submit (e.g. not selected as aggregator)
 	dutyOutcomeFailed       dutyOutcome = "failed"        // terminated by a non-recoverable error
 	dutyOutcomeStuck        dutyOutcome = "stuck"         // not concluded before the end of the current wall-clock slot
@@ -370,11 +375,20 @@ const (
 	dutyOutcomeNotPublished dutyOutcome = "not_published" // couldn't submit a decided pre-Gloas block another operator's beacon node produced (expected)
 )
 
+// dutyProgress tracks per-duty submission counts safely across the single-threaded message loop
+// and the duty's outcome watcher goroutine.
+type dutyProgress struct {
+	submitted atomic.Uint64
+	expected  atomic.Uint64
+}
+
 // dutyConclusion is handed by a marker (markDutySucceeded / markDutyNotRequired / markDutyFailed /
 // markDutyNotPublished) to the duty's watcher (watchDutyOutcome), which reports it.
 type dutyConclusion struct {
-	outcome dutyOutcome
-	reason  error // populated for dutyOutcomeFailed and dutyOutcomeNotPublished
+	outcome   dutyOutcome
+	reason    error // populated for dutyOutcomeFailed and dutyOutcomeNotPublished
+	submitted uint64
+	expected  uint64
 }
 
 // watchDutyOutcome reports a duty's terminal outcome exactly once: it records the
@@ -390,6 +404,8 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 	b.dutyConcluded = concluded
 	noted := make(chan error, 1)
 	b.dutyFailureNoted = noted
+	progress := &dutyProgress{}
+	b.dutyProgress = progress
 
 	deadline := b.dutyOutcomeDeadline()
 
@@ -412,6 +428,12 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 			logger.Warn("⚠️ duty did not complete before slot end (likely stuck)")
 		case dutyOutcomeNoQuorum:
 			logger.Warn("⚠️ duty did not reach signature quorum in time (operators did not converge)")
+		case dutyOutcomePartial:
+			logger.Warn("⚠️ committee duty partially completed before slot end",
+				zap.Uint64("submitted_duties", c.submitted),
+				zap.Uint64("expected_duties", c.expected),
+				zap.Uint64("missing_duties", c.expected-c.submitted),
+			)
 		case dutyOutcomeSucceeded, dutyOutcomeNotRequired:
 			logger.Debug("duty concluded", zap.String("outcome", string(c.outcome)))
 		case dutyOutcomeNotPublished:
@@ -436,6 +458,18 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 				case reason := <-noted:
 					report(dutyConclusion{outcome: dutyOutcomeFailed, reason: reason})
 				default:
+					if b.RunnerRoleType == spectypes.RoleCommittee {
+						submitted := progress.submitted.Load()
+						expected := progress.expected.Load()
+						if submitted > 0 && submitted < expected {
+							report(dutyConclusion{
+								outcome:   dutyOutcomePartial,
+								submitted: submitted,
+								expected:  expected,
+							})
+							return
+						}
+					}
 					report(dutyConclusion{outcome: deadlineOutcome})
 				}
 			}
