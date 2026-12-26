@@ -560,6 +560,9 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 	if err != nil {
 		return fmt.Errorf("could not get expected post consensus roots and beacon objects: %w", err)
 	}
+	if r.dutyProgress != nil {
+		r.dutyProgress.setExpected(attestationMap, committeeMap)
+	}
 	if len(beaconObjects) == 0 {
 		// Benign terminal: the committee reached consensus but this operator has no beacon objects to
 		// submit (divergent validator sets across the committee's operators — every duty was skipped
@@ -575,9 +578,6 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		)
 		span.AddEvent(dutyFinishedNoBeaconObjectsEvent)
 		return ErrNoValidDutiesToExecute
-	}
-	if r.dutyProgress != nil {
-		r.dutyProgress.expected.Store(uint64(len(attestationMap) + len(committeeMap)))
 	}
 
 	attestationsToSubmit := make(map[phase0.ValidatorIndex]*spec.VersionedAttestation)
@@ -956,7 +956,7 @@ func (r *CommitteeRunner) RecordSubmission(role spectypes.BeaconRole, valIdx pha
 	}
 	r.submittedDuties[role][valIdx] = struct{}{}
 	if r.dutyProgress != nil {
-		r.dutyProgress.submitted.Add(1)
+		r.dutyProgress.recordSubmission(role, valIdx)
 	}
 }
 

@@ -176,14 +176,24 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		require.Zero(t, logs.Len(), "a duty aborted by cancellation must not be reported")
 	})
 
+	attesterMap := func(count int) map[phase0.ValidatorIndex][32]byte {
+		m := make(map[phase0.ValidatorIndex][32]byte, count)
+		for i := 1; i <= count; i++ {
+			m[phase0.ValidatorIndex(i)] = [32]byte{byte(i)}
+		}
+		return m
+	}
+
 	t.Run("committee: partial submissions at deadline report partial with counts", func(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
 		b := newRunner()
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
-		b.dutyProgress.submitted.Store(8)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
+		for i := 1; i <= 8; i++ {
+			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
+		}
 
 		require.Eventually(t, func() bool {
 			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
@@ -202,7 +212,7 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
 
 		require.Eventually(t, func() bool {
 			return logs.FilterMessageSnippet(deadlineSnippet).Len() == 1
@@ -216,8 +226,10 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
-		b.dutyProgress.submitted.Store(8)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
+		for i := 1; i <= 8; i++ {
+			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
+		}
 		b.noteDutyFailure(errors.New("partial signature signing failed"))
 
 		require.Eventually(t, func() bool {
@@ -234,7 +246,7 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
 		b.noteDutyFailure(errors.New("consensus failed"))
 
 		require.Eventually(t, func() bool {
@@ -251,13 +263,42 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
-		b.dutyProgress.submitted.Store(8)
-		b.dutyProgress.submitted.Store(9)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
+		for i := 1; i <= 9; i++ {
+			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
+		}
 		b.dutyConcluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
 
 		time.Sleep(100 * time.Millisecond)
 		require.Zero(t, logs.Len(), "a concluded duty must not warn partial or stuck")
+	})
+
+	t.Run("committee: invalidating a previously submitted duty excludes it from submitted count", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		b := newRunner()
+		b.RunnerRoleType = spectypes.RoleCommittee
+
+		b.watchDutyOutcome(context.Background(), zap.New(core))
+		b.dutyProgress.setExpected(attesterMap(4), nil)
+		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 1)
+		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 2)
+
+		// Invalidate validator 1 (already submitted), then submit validator 3; validator 4 remains pending.
+		expected := attesterMap(4)
+		delete(expected, 1)
+		b.dutyProgress.setExpected(expected, nil)
+		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 3)
+
+		// Repeated submission of validator 2 must not inflate the count.
+		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 2)
+
+		require.Eventually(t, func() bool {
+			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
+		}, time.Second, 5*time.Millisecond, "expected partial completion warning")
+		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
+		require.Equal(t, uint64(2), entry["submitted_duties"])
+		require.Equal(t, uint64(3), entry["expected_duties"])
+		require.Equal(t, uint64(1), entry["missing_duties"])
 	})
 
 	t.Run("previous duty watcher does not read progress from subsequent duty", func(t *testing.T) {
@@ -267,12 +308,12 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 
 		// Duty 1 starts with 0 submissions and is never concluded.
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(9)
+		b.dutyProgress.setExpected(attesterMap(9), nil)
 
 		// Duty 2 starts immediately and records partial progress (1 of 2).
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.expected.Store(2)
-		b.dutyProgress.submitted.Store(1)
+		b.dutyProgress.setExpected(attesterMap(2), nil)
+		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 1)
 
 		// Duty 1's watcher must report stuck (0 submitted), and Duty 2's watcher must report partial (1 of 2).
 		require.Eventually(t, func() bool {

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -165,6 +165,10 @@ type BaseRunner struct {
 	// dutyProgress tracks per-duty submission counts safely across the message-processing goroutine
 	// and watchDutyOutcome. Each duty gets its own instance, captured by its watcher.
 	dutyProgress *dutyProgress `json:"-"`
+	// dutyOutcomeTimerF overrides the real slot timer in tests for deterministic deadline triggering.
+	dutyOutcomeTimerF func(time.Time) <-chan time.Time `json:"-"`
+	// dutyOutcomeDone is closed when the current duty's watchDutyOutcome goroutine exits.
+	dutyOutcomeDone chan struct{} `json:"-"`
 
 	// highestDecidedSlot holds the highest decided duty slot and gets updated after each decided is reached
 	highestDecidedSlot phase0.Slot
@@ -375,11 +379,58 @@ const (
 	dutyOutcomeNotPublished dutyOutcome = "not_published" // couldn't submit a decided pre-Gloas block another operator's beacon node produced (expected)
 )
 
-// dutyProgress tracks per-duty submission counts safely across the single-threaded message loop
-// and the duty's outcome watcher goroutine.
+type dutyID struct {
+	role           spectypes.BeaconRole
+	validatorIndex phase0.ValidatorIndex
+}
+
+// dutyProgress tracks per-duty expected and submitted duty identities safely across the
+// single-threaded message loop and the duty's outcome watcher goroutine.
 type dutyProgress struct {
-	submitted atomic.Uint64
-	expected  atomic.Uint64
+	mu        sync.Mutex
+	expected  map[dutyID]struct{}
+	submitted map[dutyID]struct{}
+}
+
+func newDutyProgress() *dutyProgress {
+	return &dutyProgress{
+		expected:  make(map[dutyID]struct{}),
+		submitted: make(map[dutyID]struct{}),
+	}
+}
+
+func (p *dutyProgress) setExpected(attestationMap, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) {
+	expected := make(map[dutyID]struct{}, len(attestationMap)+len(syncCommitteeMap))
+	for valIdx := range attestationMap {
+		expected[dutyID{role: spectypes.BNRoleAttester, validatorIndex: valIdx}] = struct{}{}
+	}
+	for valIdx := range syncCommitteeMap {
+		expected[dutyID{role: spectypes.BNRoleSyncCommittee, validatorIndex: valIdx}] = struct{}{}
+	}
+	p.mu.Lock()
+	p.expected = expected
+	p.mu.Unlock()
+}
+
+func (p *dutyProgress) recordSubmission(role spectypes.BeaconRole, valIdx phase0.ValidatorIndex) {
+	p.mu.Lock()
+	if p.submitted == nil {
+		p.submitted = make(map[dutyID]struct{})
+	}
+	p.submitted[dutyID{role: role, validatorIndex: valIdx}] = struct{}{}
+	p.mu.Unlock()
+}
+
+func (p *dutyProgress) counts() (submitted, expected uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	expected = uint64(len(p.expected))
+	for id := range p.expected {
+		if _, ok := p.submitted[id]; ok {
+			submitted++
+		}
+	}
+	return submitted, expected
 }
 
 // dutyConclusion is handed by a marker (markDutySucceeded / markDutyNotRequired / markDutyFailed /
@@ -404,10 +455,18 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 	b.dutyConcluded = concluded
 	noted := make(chan error, 1)
 	b.dutyFailureNoted = noted
-	progress := &dutyProgress{}
+	progress := newDutyProgress()
 	b.dutyProgress = progress
+	done := make(chan struct{})
+	b.dutyOutcomeDone = done
 
 	deadline := b.dutyOutcomeDeadline()
+	var deadlineCh <-chan time.Time
+	if b.dutyOutcomeTimerF != nil {
+		deadlineCh = b.dutyOutcomeTimerF(deadline)
+	} else {
+		deadlineCh = time.After(time.Until(deadline))
+	}
 
 	// A PTC attestation (SIP #94 §3) has no consensus phase, and every other way it can end already
 	// marks the duty — abstain → not_required, beacon-node/sign/broadcast failure → failed. So
@@ -442,12 +501,13 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 	}
 
 	go func() {
+		defer close(done)
 		select {
 		case c := <-concluded:
 			report(c)
 		case <-ctx.Done():
 			return // node/validator shutting down
-		case <-time.After(time.Until(deadline)):
+		case <-deadlineCh:
 			// Prefer a conclusion that landed right at the deadline over reporting a false miss, and a noted
 			// failure's reason over the generic miss.
 			select {
@@ -459,8 +519,7 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 					report(dutyConclusion{outcome: dutyOutcomeFailed, reason: reason})
 				default:
 					if b.RunnerRoleType == spectypes.RoleCommittee {
-						submitted := progress.submitted.Load()
-						expected := progress.expected.Load()
+						submitted, expected := progress.counts()
 						if submitted > 0 && submitted < expected {
 							report(dutyConclusion{
 								outcome:   dutyOutcomePartial,
