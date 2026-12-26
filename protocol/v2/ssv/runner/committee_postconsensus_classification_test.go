@@ -391,9 +391,6 @@ func startAndDecideObservedCommitteeDuty(t *testing.T, ctx context.Context, env 
 	}
 }
 
-// TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline covers issue #3303: when a committee
-// runner submits some, but not all, expected validator duties before the slot deadline, the
-// watcher reports partial with accurate counts instead of misclassifying the duty as stuck.
 func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 	const partialSnippet = "committee duty partially completed before slot end"
 	const stuckSnippet = "did not complete before slot end"
