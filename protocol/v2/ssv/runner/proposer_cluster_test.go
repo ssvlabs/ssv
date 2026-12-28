@@ -56,11 +56,10 @@ type clusterBeacon struct {
 
 	mu          sync.Mutex
 	blocks      []*gloas.SignedBeaconBlock
-	envelopes   []*gloas.SignedExecutionPayloadEnvelopeContents // accepted ones only
-	refusals    []time.Time                                     // when it refused an envelope
+	envelopes   []*gloas.SignedExecutionPayloadEnvelopeContents
+	retryUntil  time.Time // the last envelope submit's
 	blockErr    error
-	blockDelay  time.Duration // how long the block's import takes, on the bubble's clock
-	importedAt  time.Time     // when that import ends
+	blockDelay  time.Duration // how long the block submit takes, on the bubble's clock
 	envelopeErr error
 }
 
@@ -68,37 +67,20 @@ func (b *clusterBeacon) GetGloasBeaconBlock(_ context.Context, _ phase0.Slot, _,
 	return &gloas.ProducedBlock{Block: b.block, Envelope: b.envelope}, nil
 }
 
-// SubmitGloasBeaconBlock imports the block on the first submit, and returns once that is done. A repeat returns
-// at once, even during the import, as on Prysm (ssvlabs/ssv#3264).
 func (b *clusterBeacon) SubmitGloasBeaconBlock(_ context.Context, block *gloas.SignedBeaconBlock, _ string) error {
+	time.Sleep(b.blockDelay)
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.blocks = append(b.blocks, block)
-	first := len(b.blocks) == 1
-	if first {
-		b.importedAt = time.Now().Add(b.blockDelay)
-	}
-	b.mu.Unlock()
-	if first {
-		time.Sleep(b.blockDelay)
-	}
 	return b.blockErr
 }
 
-// SubmitExecutionPayloadEnvelope refuses the envelope while its block is being imported, or if envelopeErr is
-// set.
-func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	err := b.envelopeErr
-	if time.Now().Before(b.importedAt) {
-		err = errors.New("envelope beacon block root is unknown")
-	}
-	if err != nil {
-		b.refusals = append(b.refusals, time.Now())
-		return err
-	}
 	b.envelopes = append(b.envelopes, contents)
-	return nil
+	b.retryUntil = retryUntil
+	return b.envelopeErr
 }
 
 // newClusterBeacon is a beacon node whose self-build produce differs from every other seed's: the block's
@@ -735,88 +717,39 @@ func TestProposerClusterGloasEnvelopeBuilderWithoutQuorum(t *testing.T) {
 	})
 }
 
-// When the builder's beacon node keeps refusing the envelope, the builder retries until the payload is due, 50%
-// into the slot, then reports the failure once and releases its payload. An attempt refused later than that isn't
-// retried. No other operator publishes in the builder's place: they hold no payload. The block is submitted by
-// all, and the duty's outcome is the block's.
+// The builder has its beacon client retry a refused envelope until the payload is due, 50% into the slot. When
+// that fails, the builder reports it and releases the payload, and no other operator publishes in its place:
+// they hold no payload. The block is submitted by all, and the duty's outcome is the block's.
 func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		blockDelay time.Duration // the clock starts 1 s into the 12 s slot, so 5 s puts the first attempt at 50%
-		retried    bool
-	}{
-		{name: "refused until the payload is due", retried: true},
-		{name: "refused once the payload is due", blockDelay: 5 * time.Second, retried: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			inBubble(t, func(t *testing.T) {
-				const builder = spectypes.OperatorID(4)
-				beacons := ownBeacons(t)
-				beacons[builder-1].blockDelay = tt.blockDelay
-				beacons[builder-1].envelopeErr = errors.New("beacon node refused the envelope")
-				cluster := newProposerCluster(t, beacons)
-				cluster.startAndProduce(t)
-				cluster.decide(t, builder)
-				cluster.deliverAll(t)
-
-				b := cluster.op(builder)
-				require.Zero(t, cluster.totalEnvelopes())
-				refusals := b.beacon.refusals
-				if tt.retried {
-					due := cluster.cfg.SlotStartTime(clusterSlot).Add(cluster.cfg.SlotDuration / 2)
-					last := len(refusals) - 1
-					require.Greater(t, last, 1)
-					require.Equal(t, envelopeRetryDelay, refusals[1].Sub(refusals[0]))
-					require.Equal(t, envelopeMaxRetryDelay, refusals[last].Sub(refusals[last-1]), "the delay grows to its maximum")
-					require.True(t, refusals[last].Before(due), "no attempt once the payload is due")
-					require.LessOrEqual(t, due.Sub(refusals[last]), envelopeMaxRetryDelay, "retried for as long as the payload can be in time")
-				} else {
-					require.Len(t, refusals, 1)
-				}
-				require.Nil(t, b.runner.gloasDuty.producedEnvelope, "the reveal data is released after the last attempt")
-				require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
-				require.Len(t, b.beacon.blocks, 1)
-				failures := b.postFailures(t)
-				require.Len(t, failures, 1, "the refused publish is reported once")
-				require.ErrorContains(t, failures[0], clusterPublishFailLog)
-
-				for id := spectypes.OperatorID(1); id < builder; id++ {
-					o := cluster.op(id)
-					o.requireNoPostErrors(t)
-					require.Empty(t, o.beacon.refusals, "operator %d does not publish in the builder's place", id)
-					require.True(t, o.runner.State.Succeeded)
-					require.Len(t, o.beacon.blocks, 1)
-				}
-				cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {atError(clusterPublishFailLog)}}, 1, 2, 3, 4)
-			})
-		})
-	}
-}
-
-// A builder shutting down stops retrying its envelope.
-func TestProposerClusterGloasEnvelopeRetryStopsOnShutdown(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		const builder = spectypes.OperatorID(1)
+		const builder = spectypes.OperatorID(4)
 		beacons := ownBeacons(t)
 		beacons[builder-1].envelopeErr = errors.New("beacon node refused the envelope")
 		cluster := newProposerCluster(t, beacons)
 		cluster.startAndProduce(t)
 		cluster.decide(t, builder)
-		cluster.deliver(t, builder, 1, 2)
+		cluster.deliverAll(t)
 
-		ctx, shutdown := context.WithCancel(t.Context())
-		defer shutdown()
-		const upFor = envelopeRetryDelay / 2
-		time.AfterFunc(upFor, shutdown)
-		start := time.Now()
 		b := cluster.op(builder)
-		err := b.runner.ProcessPostConsensus(ctx, b.logger, cluster.op(3).postConsensusPacket(t))
-		require.ErrorIs(t, err, b.beacon.envelopeErr)
-		require.Len(t, b.beacon.refusals, 1)
-		require.Equal(t, upFor, time.Since(start), "it doesn't wait out the retry delay")
+		require.Len(t, b.beacon.envelopes, 1, "the builder tried to publish, once")
+		require.Equal(t, cluster.cfg.SlotStartTime(clusterSlot).Add(cluster.cfg.SlotDuration/2), b.beacon.retryUntil)
+		require.Nil(t, b.runner.gloasDuty.producedEnvelope, "the reveal data is released")
+		require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
+		require.Len(t, b.beacon.blocks, 1)
+		failures := b.postFailures(t)
+		require.Len(t, failures, 1, "the refused publish is reported")
+		require.ErrorContains(t, failures[0], clusterPublishFailLog)
+
+		for id := spectypes.OperatorID(1); id < builder; id++ {
+			require.Empty(t, cluster.op(id).beacon.envelopes, "operator %d does not publish in the builder's place", id)
+		}
+		for id := spectypes.OperatorID(1); id < builder; id++ {
+			o := cluster.op(id)
+			o.requireNoPostErrors(t)
+			require.True(t, o.runner.State.Succeeded)
+			require.Len(t, o.beacon.blocks, 1)
+		}
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {atError(clusterPublishFailLog)}}, 1, 2, 3, 4)
 	})
 }
 
@@ -930,58 +863,6 @@ func TestProposerClusterGloasEnvelopeSharedBeaconNode(t *testing.T) {
 			cluster.requireLogsAfterSlot(t, nil, 1, 2, 3, 4)
 		})
 	})
-
-	// The shared node answers operator 1's block submit while it is still importing the block from operator 2's,
-	// so it refuses operator 1's envelope. Operator 1 retries until the import is over, and its reveal lands
-	// with no warning or error. That holds even if operator 2, whose submit waited for the import, gets no
-	// envelope quorum: it then warns, as it can't tell that operator 1 revealed the payload.
-	for _, tt := range []struct {
-		name              string
-		op2EnvelopeQuorum bool
-		envelopes         int
-		want              map[spectypes.OperatorID][]string
-	}{
-		{name: "shared node still importing the block", op2EnvelopeQuorum: true, envelopes: 2},
-		{name: "shared node still importing the block, one publisher", op2EnvelopeQuorum: false, envelopes: 1,
-			want: map[spectypes.OperatorID][]string{2: {atWarn(clusterRevealMissLog)}}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			inBubble(t, func(t *testing.T) {
-				cluster, nodes := setup(t)
-				nodes[0].blockDelay = 240 * time.Millisecond
-				value := cluster.decide(t, 2)
-
-				packets := []*spectypes.PartialSignatureMessages{cluster.op(2).postConsensusPacket(t), cluster.op(1).postConsensusPacket(t)}
-				if tt.op2EnvelopeQuorum {
-					packets = append(packets, cluster.op(3).postConsensusPacket(t))
-				} else {
-					packets = append(packets, cluster.blockOnly(t, 3))
-				}
-				var op2 sync.WaitGroup
-				op2.Go(func() {
-					for _, packet := range packets {
-						cluster.op(2).process(t, packet)
-					}
-				})
-				synctest.Wait() // operator 2's block submit is waiting for the import
-				cluster.deliver(t, 1, 1, 2, 3)
-				op2.Wait()
-
-				require.Len(t, nodes[0].blocks, 2)
-				require.NotEmpty(t, nodes[0].refusals, "operator 1's first attempt comes before the import is over")
-				require.Len(t, nodes[0].envelopes, tt.envelopes)
-				for _, published := range nodes[0].envelopes {
-					cluster.verifyEnvelopeSignature(t, published, value)
-				}
-				require.Equal(t, 1, cluster.op(1).logs.FilterMessage(clusterPublishedLog).Len(), "operator 1 publishes")
-				for _, id := range []spectypes.OperatorID{1, 2} {
-					cluster.op(id).requireNoPostErrors(t)
-					require.True(t, cluster.op(id).runner.State.Succeeded, "operator %d", id)
-				}
-				cluster.requireLogsAfterSlot(t, tt.want, 1, 2)
-			})
-		})
-	}
 
 	t.Run("own node's block decided", func(t *testing.T) {
 		inBubble(t, func(t *testing.T) {

@@ -150,6 +150,18 @@ func TestFastestClientResult_LogsTheWinner(t *testing.T) {
 	})
 }
 
+// multiClientSubmit asks each client once, even if all fail: only multiClientSubmitUntil retries.
+func TestMultiClientSubmit_DoesNotRetry(t *testing.T) {
+	gc := &GoClient{log: zap.NewNop(), clients: []Client{clientAt("http://first:5052"), clientAt("http://second:5052")}}
+	var attempts atomic.Int32
+	err := gc.multiClientSubmit(t.Context(), "Route", func(context.Context, Client) error {
+		attempts.Add(1)
+		return errors.New("down")
+	})
+	require.ErrorContains(t, err, "all clients failed to submit")
+	require.EqualValues(t, len(gc.clients), attempts.Load())
+}
+
 func TestHealthy(t *testing.T) {
 	t.Parallel()
 

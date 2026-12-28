@@ -1,13 +1,19 @@
 package goclient
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
@@ -48,7 +54,7 @@ func TestSubmitExecutionPayloadEnvelope(t *testing.T) {
 	failing := newStatusNode(t, envelopesRoute, http.StatusInternalServerError)
 	client := newFakeNodeClient(t, accepting[0], failing, accepting[1])
 
-	require.NoError(t, client.SubmitExecutionPayloadEnvelope(t.Context(), contents))
+	require.NoError(t, client.SubmitExecutionPayloadEnvelope(t.Context(), contents, time.Time{}))
 
 	want, err := contents.MarshalSSZ()
 	require.NoError(t, err)
@@ -68,14 +74,14 @@ func TestSubmitExecutionPayloadEnvelope(t *testing.T) {
 
 // An envelope the beacon node already knows is a successful publish: the builder operator publishes to each
 // of its beacon nodes, and operators sharing a beacon node publish the identical reveal (the §6 analog of
-// the §4 block submit). Any other refusal is an error, including the one from a node that doesn't have the
-// block yet, which the proposer runner retries.
+// the §4 block submit). Any other refusal is an error, and so retried, including the one from a node that
+// doesn't have the block yet.
 func TestSubmitExecutionPayloadEnvelopeRejections(t *testing.T) {
 	var resp mocks.Response
 	client := newFakeNodeClient(t, newFakeNodeFunc(t, envelopesRoute, func(*http.Request) mocks.Response { return resp }))
 	publish := func(status int, message string) error {
 		resp = mocks.NewResponse(json.RawMessage(message), mocks.WithStatusCode(status))
-		return client.SubmitExecutionPayloadEnvelope(t.Context(), testEnvelopeContents())
+		return client.SubmitExecutionPayloadEnvelope(t.Context(), testEnvelopeContents(), time.Time{})
 	}
 
 	// Lodestar's response before v1.46.
@@ -92,5 +98,126 @@ func TestSubmitExecutionPayloadEnvelopeRejections(t *testing.T) {
 		"Lighthouse":                 "BAD_REQUEST: envelope failed gossip verification: BlockRootUnknown { block_root: 0x01 }",
 	} {
 		require.ErrorContains(t, publish(http.StatusBadRequest, `{"code":400,"message":"`+message+`"}`), message, name)
+	}
+}
+
+// envelopeNode is a beacon node that answers an envelope submit by the time since start, and records when each
+// one came.
+type envelopeNode struct {
+	addressedClient
+	start  time.Time
+	answer func(ctx context.Context, at time.Duration) error
+	asked  []time.Duration
+}
+
+func (n *envelopeNode) SubmitExecutionPayloadEnvelope(ctx context.Context, _ *api.SubmitExecutionPayloadEnvelopeOpts) error {
+	at := time.Since(n.start)
+	n.asked = append(n.asked, at)
+	return n.answer(ctx, at)
+}
+
+// A beacon node that refuses the envelope gets it again, after a delay that doubles from 50 ms to 500 ms, until a
+// node accepts it or retryUntil passes. Each node is retried on its own: one that hangs, up to the common
+// timeout, doesn't hold back the others.
+func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
+	type answer = func(ctx context.Context, at time.Duration) error
+	refused := errors.New("envelope beacon block root is unknown")
+	refuse := func(context.Context, time.Duration) error { return refused }
+	importBlockFor := func(d time.Duration) answer { // refuses until the block is imported
+		return func(_ context.Context, at time.Duration) error {
+			if at < d {
+				return refused
+			}
+			return nil
+		}
+	}
+	acceptIn := func(d time.Duration) answer {
+		return func(context.Context, time.Duration) error {
+			time.Sleep(d)
+			return nil
+		}
+	}
+	hang := func(ctx context.Context, _ time.Duration) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	at := func(ms ...int) []time.Duration {
+		times := make([]time.Duration, len(ms))
+		for i, m := range ms {
+			times[i] = time.Duration(m) * time.Millisecond
+		}
+		return times
+	}
+
+	const commonTimeout = time.Second
+	for _, tt := range []struct {
+		name     string
+		nodes    []answer
+		retryFor time.Duration
+		shutdown time.Duration // when the caller's context is canceled, if it is
+		asked    [][]time.Duration
+		took     time.Duration
+		err      error
+	}{
+		{
+			name:     "accepted once the block is imported, while another node hangs",
+			nodes:    []answer{importBlockFor(300 * time.Millisecond), hang},
+			retryFor: 2500 * time.Millisecond,
+			asked:    [][]time.Duration{at(0, 50, 150, 350), at(0)},
+			took:     commonTimeout,
+		},
+		{
+			name:     "accepted by another node",
+			nodes:    []answer{refuse, acceptIn(100 * time.Millisecond)},
+			retryFor: 2500 * time.Millisecond,
+			asked:    [][]time.Duration{at(0, 50), at(0)},
+			took:     100 * time.Millisecond,
+		},
+		{
+			name:     "refused until retryUntil",
+			nodes:    []answer{refuse, refuse},
+			retryFor: 2500 * time.Millisecond,
+			asked:    [][]time.Duration{at(0, 50, 150, 350, 750, 1250, 1750, 2250), at(0, 50, 150, 350, 750, 1250, 1750, 2250)},
+			took:     2250 * time.Millisecond,
+			err:      refused,
+		},
+		{
+			name:     "refused after retryUntil",
+			nodes:    []answer{refuse},
+			retryFor: -time.Millisecond,
+			asked:    [][]time.Duration{at(0)},
+			err:      refused,
+		},
+		{
+			name:     "shut down",
+			nodes:    []answer{refuse},
+			retryFor: 2500 * time.Millisecond,
+			shutdown: 60 * time.Millisecond,
+			asked:    [][]time.Duration{at(0, 50)},
+			took:     60 * time.Millisecond,
+			err:      refused,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				gc := &GoClient{log: zap.NewNop(), commonTimeout: commonTimeout}
+				for _, node := range tt.nodes {
+					gc.clients = append(gc.clients, &envelopeNode{start: start, answer: node})
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.shutdown > 0 {
+					time.AfterFunc(tt.shutdown, cancel)
+				}
+
+				err := gc.SubmitExecutionPayloadEnvelope(ctx, testEnvelopeContents(), start.Add(tt.retryFor))
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, tt.took, time.Since(start))
+				for i, client := range gc.clients {
+					require.Equal(t, tt.asked[i], client.(*envelopeNode).asked, "node %d", i)
+				}
+			})
+		})
 	}
 }

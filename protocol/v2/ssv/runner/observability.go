@@ -221,10 +221,9 @@ func recordEnvelopeBuildMatch(ctx context.Context, self bool) {
 	envelopeBuildMatchCounter.Add(ctx, 1, metric.WithAttributes(observability.EnvelopeBuildMatchAttribute(match)))
 }
 
-// recordEnvelopePublish counts the builder operator's §6 envelope publish by its final outcome: a refused
-// attempt that a retry makes good is no failure (see submitEnvelope). It is kept apart from the proposer's
-// submission metrics: the block and the envelope are two publishes of one duty, and a reveal that fails
-// after the block landed is its own signal.
+// recordEnvelopePublish counts the builder operator's §6 envelope publish by its final outcome: a refusal that
+// a retry makes good is no failure. It is kept apart from the proposer's submission metrics: the block and the
+// envelope are two publishes of one duty, and a reveal that fails after the block landed is its own signal.
 func recordEnvelopePublish(ctx context.Context, success bool) {
 	envelopePublishCounter.Add(ctx, 1, metric.WithAttributes(observability.SubmitOutcomeAttribute(success)))
 }

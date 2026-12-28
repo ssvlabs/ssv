@@ -2,6 +2,7 @@ package beacon
 
 import (
 	"context"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
@@ -130,8 +131,10 @@ type GloasProposerCalls interface {
 
 // GloasEnvelopeCalls is the beacon-node surface for publishing the §6 reveal (SIP #94 §6).
 type GloasEnvelopeCalls interface {
-	// SubmitExecutionPayloadEnvelope publishes the threshold-signed envelope with its blobs and KZG proofs.
-	SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error
+	// SubmitExecutionPayloadEnvelope publishes the threshold-signed envelope with its blobs and KZG proofs. A
+	// beacon node that refuses it, for example because it hasn't imported the block yet, gets it again until
+	// retryUntil.
+	SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error
 }
 
 type DomainCalls interface {

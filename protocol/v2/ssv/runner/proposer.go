@@ -854,8 +854,11 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 		return errors.New(errMsg)
 	}
 
-	// The quorum fires once, so this is the reveal data's last use either way.
-	submitErr := r.submitEnvelope(ctx, logger, cd.Duty.Slot, r.gloasDuty.producedEnvelope.Signed(sig))
+	// The quorum fires once, so this is the reveal data's last use either way. A refused envelope is retried until
+	// the payload is due, as the PTC votes a later one absent. That can hold the message loop for seconds, which
+	// is fine: it has nothing else left to do for this duty.
+	retryUntil := r.NetworkConfig.PayloadDueCutoff(cd.Duty.Slot)
+	submitErr := r.GetBeaconNode().SubmitExecutionPayloadEnvelope(ctx, r.gloasDuty.producedEnvelope.Signed(sig), retryUntil)
 	r.releaseProducedEnvelope()
 	if submitErr != nil {
 		recordEnvelopePublish(ctx, false)
@@ -866,40 +869,6 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 	recordEnvelopePublish(ctx, true)
 	logger.Info("✅ published execution payload envelope", fields.Slot(cd.Duty.Slot))
 	return nil
-}
-
-// submitEnvelope waits envelopeRetryDelay before its first retry and twice as long before each further one, up
-// to envelopeMaxRetryDelay, as every attempt sends the blobs again.
-const (
-	envelopeRetryDelay    = 50 * time.Millisecond
-	envelopeMaxRetryDelay = 500 * time.Millisecond
-)
-
-// submitEnvelope submits the signed reveal, retrying until a beacon node accepts it or the payload is due
-// (PayloadDueCutoff), as the PTC votes a later one absent.
-//
-// A node may refuse the envelope because it hasn't imported the block yet (SIP #94 §6), even after this
-// operator's block submit: Prysm answers that submit at once if it is already importing the block, received
-// from another operator or over gossip, and after a failed submit the block has yet to arrive over gossip.
-// Clients word the refusal differently, so any failure is retried.
-//
-// The retry runs in place: runner state belongs to the message loop, which has nothing else left to do for
-// this duty.
-func (r *ProposerRunner) submitEnvelope(ctx context.Context, logger *zap.Logger, slot phase0.Slot, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
-	cutoff := r.NetworkConfig.PayloadDueCutoff(slot)
-	for delay := envelopeRetryDelay; ; delay = min(2*delay, envelopeMaxRetryDelay) {
-		err := r.GetBeaconNode().SubmitExecutionPayloadEnvelope(ctx, contents)
-		if err == nil || time.Until(cutoff) <= delay {
-			return err
-		}
-		logger.Debug("no beacon node accepted the execution payload envelope yet, retrying",
-			fields.Slot(slot), zap.Duration("retry_in", delay), zap.Error(err))
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(delay):
-		}
-	}
 }
 
 // watchEnvelopeReveal warns and counts a reveal miss if the envelope signature hasn't reconstructed by

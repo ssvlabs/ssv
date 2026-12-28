@@ -101,7 +101,7 @@ func (b *proposerTestBeacon) SubmitGloasBeaconBlock(_ context.Context, block *gl
 	return b.submitErr
 }
 
-func (b *proposerTestBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+func (b *proposerTestBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, _ time.Time) error {
 	b.submittedEnvelopes = append(b.submittedEnvelopes, contents)
 	b.submitOrder = append(b.submitOrder, "envelope")
 	return nil
