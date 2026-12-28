@@ -31,16 +31,23 @@ The `generate-config` command allows you to generate a YAML configuration file b
 | `--execution-client`                 | string | _Mandatory_                       | Address of the execution client (e.g., `http://localhost:8545`).           |
 | `--operator-private-key`             | string |                                   | Secret key for the operator.                                               |
 | `--metrics-api-port`                 | int    | `0`                               | Port number for the Metrics API (set to `0` to disable).                   |
+| `--ssv-network-name`                 | string | Derived from local testnet config | Name of the network.                                                       |
 | `--ssv-domain`                       | string | Derived from local testnet config | Hex-encoded domain type (prefixed with `0x`).                              |
+| `--ssv-next-domain`                  | string | Derived from local testnet config | Hex-encoded domain type used from the Boole fork on (prefixed with `0x`).  |
 | `--ssv-registry-sync-offset`         | uint64 | Derived from local testnet config | Registry sync offset for the network.                                      |
 | `--ssv-registry-contract-addr`       | string | Derived from local testnet config | Ethereum address of the network registry contract (e.g., `0xYourAddress`). |
 | `--ssv-bootnodes`                    | string | Derived from local testnet config | Comma-separated list of network bootnodes.                                 |
 | `--ssv-discovery-protocol-id`        | string | Derived from local testnet config | Hex-encoded discovery protocol ID (prefixed with `0x`).                    |
-| `--ssv-alan-fork-epoch`              | uint64 | Derived from local testnet config | Epoch at which the Alan fork occurs in the network.                        |
-| `--ssv-max-validators-per-committee` | int    | Derived from local testnet config | Max validators per committee.                                              |
+| `--ssv-chain-id`                     | uint64 | Derived from local testnet config | Execution-layer chain ID of the network.                                   |
+| `--ssv-boole-fork-epoch`             | uint64 | Unscheduled (max uint64)          | Epoch at which the Boole fork occurs in the network.                       |
+| `--ssv-glamsterdam-fork-epoch`       | uint64 | Unscheduled (max uint64)          | Epoch at which the SSV Glamsterdam fork occurs in the network.             |
 
 
 **Note:** The `--consensus-client` and `--execution-client` flags are mandatory and must be provided when running the CLI.
+
+**Note:** The SSV Glamsterdam fork is meant to activate at the chain's Gloas fork epoch, but the node doesn't pick that epoch up from the beacon node. On a chain with Gloas scheduled, set `--ssv-glamsterdam-fork-epoch` to the Gloas fork epoch and `--ssv-chain-id` to the execution-layer chain ID, with the same values on every node. With the fork scheduled, the node refuses to start if its execution client reports a different chain ID.
+
+**Note:** A custom network should have its own `--ssv-network-name`, the same on every node. The name is part of the gossip topics from the Boole fork on, and it keeps a node from starting on another network's database.
 
 ## Examples
 
@@ -88,17 +95,20 @@ Customize network settings such as bootnodes, discovery protocol ID, fork epoch,
 ssvnode generate-config \
   --consensus-client "http://consensus.example.com:9000" \
   --execution-client "http://execution.example.com:8545" \
+  --ssv-network-name "my-network" \
   --ssv-domain "0x12345678" \
+  --ssv-next-domain "0x12345679" \
   --ssv-registry-sync-offset 50 \
-  --ssv-registry-contract-addr "0xYourRegistryContractAddress" \
+  --ssv-registry-contract-addr "0x1234567890abcdef1234567890abcdef12345678" \
   --ssv-bootnodes "enode://bootnode1@127.0.0.1:30303,enode://bootnode2@127.0.0.1:30304" \
   --ssv-discovery-protocol-id "0x1234567890ab" \
-  --ssv-max-validators-per-committee 560
+  --ssv-chain-id 12345 \
+  --ssv-glamsterdam-fork-epoch 10
 ```
 
 ## Configuration
 
-The generated YAML configuration file (`config.local.yaml` by default) follows the structure defined by the `Config` struct. Below is an overview of each section and its corresponding fields:
+The generated YAML configuration file (`config.local.yaml` by default) follows the structure defined by the `SSVConfig` struct. Below is an overview of each section and its corresponding fields:
 
 ### YAML Structure
 
@@ -114,15 +124,19 @@ eth1:
 p2p:
   Discovery: mdns
 ssv:
-  Network: LocalTestnetSSV
   CustomNetwork:
+    Name: my-network
     DomainType: "0x12345678"
-    RegistrySyncOffset: 0
-    RegistryContractAddr: "0xYourRegistryContractAddress"
+    NextDomainType: "0x12345679"
+    RegistrySyncOffset: "50"
+    RegistryContractAddr: "0x1234567890abcdef1234567890abcdef12345678"
     Bootnodes:
       - "enode://bootnode1@127.0.0.1:30303"
       - "enode://bootnode2@127.0.0.1:30304"
     DiscoveryProtocolID: "0x1234567890ab"
+    ChainID: 12345
+    Forks:
+      Glamsterdam: 10
 OperatorPrivateKey: your-operator-private-key
 MetricsAPIPort: 8080
 ```
@@ -145,13 +159,18 @@ MetricsAPIPort: 8080
     - `Discovery`: Peer-to-peer discovery method: `discv5` (default), `mdns`, or `none`. A `none` node runs no discovery: it has only its `TrustedPeers` and the peers that dial it. Trusted peers are dialed once, at startup, so one that disconnects stays disconnected unless it dials back. Any other value stops the node at startup.
 
 - **ssv**
-    - `Network`: Name of the network.
     - `CustomNetwork`: Contains custom network parameters.
+        - `Name`: Name of the network.
         - `DomainType`: Hex-encoded domain type (prefixed with `0x`).
+        - `NextDomainType`: Hex-encoded domain type used from the Boole fork on (prefixed with `0x`).
         - `RegistrySyncOffset`: Registry sync offset for the network.
         - `RegistryContractAddr`: Ethereum address of the network registry contract.
         - `Bootnodes`: List of network bootnodes.
         - `DiscoveryProtocolID`: Hex-encoded discovery protocol ID (prefixed with `0x`).
+        - `ChainID`: Execution-layer chain ID of the network.
+        - `Forks`: Epochs of the SSV forks. An unscheduled fork is left out.
+            - `Boole`: Epoch at which the Boole fork occurs in the network.
+            - `Glamsterdam`: Epoch at which the SSV Glamsterdam fork occurs in the network.
 
 - **OperatorPrivateKey**
     - `OperatorPrivateKey`: Secret key for the operator.

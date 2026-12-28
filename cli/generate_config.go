@@ -42,13 +42,16 @@ var (
 	executionClient         string
 	operatorPrivateKey      string
 	metricsAPIPort          int
+	ssvNetworkName          string
 	ssvDomain               string
 	ssvNextDomain           string
 	ssvRegistrySyncOffset   uint64
 	ssvRegistryContractAddr string
 	ssvBootnodes            string
 	ssvDiscoveryProtocolID  string
+	ssvChainID              uint64
 	ssvBooleForkEpoch       uint64
+	ssvGlamsterdamForkEpoch uint64
 )
 
 type SSVConfig struct {
@@ -68,8 +71,7 @@ type SSVConfig struct {
 		Discovery string `yaml:"Discovery,omitempty"`
 	} `yaml:"p2p,omitempty"`
 	SSV struct {
-		NetworkName   string             `yaml:"Network,omitempty" env:"NETWORK" env-description:"Network is the network of this node,omitempty"`
-		CustomNetwork *networkconfig.SSV `yaml:"CustomNetwork,omitempty" env:"CUSTOM_NETWORK" env-description:"Custom network parameters,omitempty"`
+		CustomNetwork *networkconfig.SSV `yaml:"CustomNetwork,omitempty"`
 	} `yaml:"ssv,omitempty"`
 	OperatorPrivateKey string `yaml:"OperatorPrivateKey,omitempty"`
 	MetricsAPIPort     int    `yaml:"MetricsAPIPort,omitempty"`
@@ -84,35 +86,9 @@ var generateConfigCmd = &cobra.Command{
 			log.Fatalf("Invalid discovery: %v", err)
 		}
 
-		parsedDomain, err := hex.DecodeString(strings.TrimPrefix(ssvDomain, "0x"))
+		network, err := networkFromFlags()
 		if err != nil {
-			log.Fatalf("Failed to decode network domain: %v", err)
-		}
-		if len(parsedDomain) != 4 {
-			log.Fatalf("Invalid network domain length: expected 4 bytes, got %d", len(parsedDomain))
-		}
-
-		parsedNextDomain, err := hex.DecodeString(strings.TrimPrefix(ssvNextDomain, "0x"))
-		if err != nil {
-			log.Fatalf("Failed to decode next network domain: %v", err)
-		}
-		if len(parsedNextDomain) != 4 {
-			log.Fatalf("Invalid next network domain length: expected 4 bytes, got %d", len(parsedNextDomain))
-		}
-
-		parsedDiscoveryProtocolID, err := hex.DecodeString(strings.TrimPrefix(ssvDiscoveryProtocolID, "0x"))
-		if err != nil {
-			log.Fatalf("Failed to decode discovery protocol ID: %v", err)
-		}
-
-		var parsedDiscoveryProtocolIDArr [6]byte
-		if len(parsedDiscoveryProtocolID) != 0 {
-			parsedDiscoveryProtocolIDArr = [6]byte(parsedDiscoveryProtocolID)
-		}
-
-		var bootnodes []string
-		if ssvBootnodes != "" {
-			bootnodes = strings.Split(ssvBootnodes, sliceSeparator)
+			log.Fatalf("Failed to build network config: %v", err)
 		}
 
 		var config SSVConfig
@@ -123,17 +99,7 @@ var generateConfigCmd = &cobra.Command{
 		config.P2P.Discovery = discovery
 		config.OperatorPrivateKey = operatorPrivateKey
 		config.MetricsAPIPort = metricsAPIPort
-		config.SSV.CustomNetwork = &networkconfig.SSV{
-			DomainType:           spectypes.DomainType(parsedDomain),
-			NextDomainType:       spectypes.DomainType(parsedNextDomain),
-			RegistrySyncOffset:   new(big.Int).SetUint64(ssvRegistrySyncOffset),
-			RegistryContractAddr: ethcommon.HexToAddress(ssvRegistryContractAddr),
-			Bootnodes:            bootnodes,
-			DiscoveryProtocolID:  parsedDiscoveryProtocolIDArr,
-			Forks: networkconfig.SSVForks{
-				Boole: phase0.Epoch(ssvBooleForkEpoch),
-			},
-		}
+		config.SSV.CustomNetwork = network
 
 		data, err := yaml.Marshal(&config)
 		if err != nil {
@@ -150,6 +116,61 @@ var generateConfigCmd = &cobra.Command{
 	},
 }
 
+// networkFromFlags builds the network config from the --ssv-* flags.
+func networkFromFlags() (*networkconfig.SSV, error) {
+	domain, err := decodeHex(ssvDomain, 4)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --ssv-domain: %w", err)
+	}
+	nextDomain, err := decodeHex(ssvNextDomain, 4)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --ssv-next-domain: %w", err)
+	}
+	registryContractAddr, err := decodeHex(ssvRegistryContractAddr, ethcommon.AddressLength)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --ssv-registry-contract-addr: %w", err)
+	}
+	discoveryProtocolID, err := decodeHex(ssvDiscoveryProtocolID, 6)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --ssv-discovery-protocol-id: %w", err)
+	}
+
+	var bootnodes []string
+	if ssvBootnodes != "" {
+		bootnodes = strings.Split(ssvBootnodes, sliceSeparator)
+	}
+
+	forks := networkconfig.SSVForks{Boole: phase0.Epoch(ssvBooleForkEpoch)}
+	// math.MaxUint64, the flag's default, means unscheduled, so the fork stays nil; 0 is a fork at genesis.
+	if ssvGlamsterdamForkEpoch != math.MaxUint64 {
+		forks.Glamsterdam = &networkconfig.GlamsterdamFork{Epoch: phase0.Epoch(ssvGlamsterdamForkEpoch)}
+	}
+
+	return &networkconfig.SSV{
+		Name:                 ssvNetworkName,
+		DomainType:           spectypes.DomainType(domain),
+		NextDomainType:       spectypes.DomainType(nextDomain),
+		RegistrySyncOffset:   new(big.Int).SetUint64(ssvRegistrySyncOffset),
+		RegistryContractAddr: ethcommon.Address(registryContractAddr),
+		Bootnodes:            bootnodes,
+		DiscoveryProtocolID:  [6]byte(discoveryProtocolID),
+		ChainID:              ssvChainID,
+		Forks:                forks,
+	}, nil
+}
+
+// decodeHex decodes a hex value of exactly size bytes, with or without the 0x prefix.
+func decodeHex(value string, size int) ([]byte, error) {
+	decoded, err := hex.DecodeString(strings.TrimPrefix(value, "0x"))
+	if err != nil {
+		return nil, err
+	}
+	if len(decoded) != size {
+		return nil, fmt.Errorf("expected %d bytes, got %d", size, len(decoded))
+	}
+	return decoded, nil
+}
+
 func init() {
 	generateConfigCmd.Flags().StringVarP(&outputPath, "output-path", "o", defaultOutputPath, "Output path for generated config")
 	generateConfigCmd.Flags().StringVar(&logLevel, "log-level", defaultLogLevel, "Log level")
@@ -162,6 +183,7 @@ func init() {
 	generateConfigCmd.Flags().StringVar(&operatorPrivateKey, "operator-private-key", "", "Secret key")
 	generateConfigCmd.Flags().IntVar(&metricsAPIPort, "metrics-api-port", 0, "Metrics API port")
 
+	generateConfigCmd.Flags().StringVar(&ssvNetworkName, "ssv-network-name", defaultNetwork.Name, "SSV network name")
 	ssvDomainDefault := "0x" + hex.EncodeToString(defaultNetwork.DomainType[:])
 	generateConfigCmd.Flags().StringVar(&ssvDomain, "ssv-domain", ssvDomainDefault, "SSV domain type")
 	ssvNextDomainDefault := "0x" + hex.EncodeToString(defaultNetwork.NextDomainType[:])
@@ -171,7 +193,9 @@ func init() {
 	generateConfigCmd.Flags().StringVar(&ssvBootnodes, "ssv-bootnodes", strings.Join(defaultNetwork.Bootnodes, sliceSeparator), "SSV bootnodes (comma-separated)")
 	ssvDiscoveryProtocolIDDefault := "0x" + hex.EncodeToString(defaultNetwork.DiscoveryProtocolID[:])
 	generateConfigCmd.Flags().StringVar(&ssvDiscoveryProtocolID, "ssv-discovery-protocol-id", ssvDiscoveryProtocolIDDefault, "SSV discovery protocol ID")
-	generateConfigCmd.Flags().Uint64Var(&ssvBooleForkEpoch, "ssv-boole-fork-epoch", math.MaxUint64, "Epoch at which the Boole fork occurs in the network")
+	generateConfigCmd.Flags().Uint64Var(&ssvChainID, "ssv-chain-id", defaultNetwork.ChainID, "Execution-layer chain ID of the network")
+	generateConfigCmd.Flags().Uint64Var(&ssvBooleForkEpoch, "ssv-boole-fork-epoch", math.MaxUint64, "Epoch at which the Boole fork occurs in the network (max uint64 means unscheduled)")
+	generateConfigCmd.Flags().Uint64Var(&ssvGlamsterdamForkEpoch, "ssv-glamsterdam-fork-epoch", math.MaxUint64, "Epoch at which the SSV Glamsterdam fork occurs in the network, meant to be the chain's Gloas fork epoch (max uint64 means unscheduled)")
 
 	RootCmd.AddCommand(generateConfigCmd)
 }
