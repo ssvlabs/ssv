@@ -104,11 +104,8 @@ func (km *RemoteKeyManager) AddShare(
 		PubKey:           pubKey,
 	}
 
-	// Register the share remotely first, then bump slashing protection (below). A malformed share
-	// fails here and returns before the bump, leaving no orphan slashing rows — matching
-	// LocalKeyManager's validate-first order. AddValidators is idempotent, so if the event handler's
-	// transaction is later rolled back the node crashes, re-runs the block, and re-adds the same
-	// share harmlessly.
+	// Add the share to the signer before bumping its slashing records (below): a malformed share fails
+	// here and leaves no records, as in LocalKeyManager, which validates first.
 	statuses, err := km.signerClient.AddValidators(ctx, shareKeys)
 	if err != nil {
 		return fmt.Errorf("add validator: %w", err)
@@ -117,17 +114,12 @@ func (km *RemoteKeyManager) AddShare(
 	for _, status := range statuses {
 		switch status {
 		case web3signer.StatusImported:
-			// Imported successfully; nothing to do.
 
 		case web3signer.StatusDuplicated:
-			// A failed request does not guarantee that the keys were not added.
-			// It's possible that the ssv-signer successfully added the keys,
-			// but a network error occurred before a response could be received.
-			// Or, if ssv-signer is behind a load balancer, the load balancer may return an error.
-			// In such cases, the node would crash and, upon restarting, encounter a duplicate key error.
-			// To handle this gracefully, we allow returning a duplicate key error without treating it as a failure.
-			km.logger.Warn("Attempted to add already existing share to the remote signer. " +
-				"This is expected in the first block after failed sync")
+			// Not a failure: the signer already has the key. The node adds a share again when it repeats a
+			// block (the response or the event handler's transaction was lost) or syncs the registry from
+			// scratch.
+			km.logger.Debug("the remote signer already has the share key", zap.Stringer("share_pubkey", pubKey))
 
 		default:
 			return fmt.Errorf("unexpected status %s", status)
@@ -145,9 +137,6 @@ func (km *RemoteKeyManager) AddShare(
 // fails, returns an error. The share's local slashing records are kept on purpose
 // (see KeyManager.RemoveShare).
 func (km *RemoteKeyManager) RemoveShare(ctx context.Context, pubKey phase0.BLSPubKey) error {
-	// As with AddShare, if the event handler's transaction rolls back after this, the node restarts
-	// and removes the share again, which is harmless: RemoveValidators doesn't fail for a missing
-	// share.
 	statuses, err := km.signerClient.RemoveValidators(ctx, pubKey)
 	if err != nil {
 		return fmt.Errorf("remove validator: %w", err)
@@ -157,15 +146,11 @@ func (km *RemoteKeyManager) RemoveShare(ctx context.Context, pubKey phase0.BLSPu
 		switch status {
 		case web3signer.StatusDeleted:
 
-		case web3signer.StatusNotFound:
-			// A failed request does not guarantee that the keys were not deleted.
-			// It's possible that the ssv-signer successfully deleted the keys,
-			// but a network error occurred before a response could be received.
-			// Or, if ssv-signer is behind a load balancer, the load balancer may return an error.
-			// In such cases, the node would crash and, upon restarting, encounter a not found key error.
-			// To handle this gracefully, we allow returning a not found key error without treating it as a failure.
-			km.logger.Warn("Attempted to delete non-existing share from the remote signer. " +
-				"This is expected in the first block after failed sync")
+		case web3signer.StatusNotFound, web3signer.StatusNotActive:
+			// Not a failure: the signer doesn't have the key any more. The node removes a share again when it
+			// repeats a block (see AddShare). Web3Signer answers not_active instead of not_found if it holds
+			// slashing protection data for the key, as it does for every key that has signed.
+			km.logger.Debug("the remote signer doesn't have the share key to remove", zap.Stringer("share_pubkey", pubKey))
 
 		default:
 			return fmt.Errorf("unexpected status %s", status)

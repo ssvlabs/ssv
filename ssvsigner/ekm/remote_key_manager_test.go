@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/ssvsigner"
 	"github.com/ssvlabs/ssv/ssvsigner/internal/beacontest"
@@ -1346,6 +1347,52 @@ func (s *RemoteKeyManagerTestSuite) TestRemoveShareErrorCases() {
 		clientMock.AssertExpectations(s.T())
 		slashingMock.AssertExpectations(s.T())
 	})
+}
+
+// TestRepeatedAddAndRemove covers a signer that already has the share to add, or no longer has the one to remove.
+// That's normal when the node repeats a block, and for every share when it syncs the registry from scratch, so it
+// is neither an error nor logged above debug level.
+func (s *RemoteKeyManagerTestSuite) TestRepeatedAddAndRemove() {
+	pubKey := phase0.BLSPubKey{1, 2, 3}
+
+	s.Run("Add", func() {
+		core, logs := observer.New(zap.InfoLevel)
+		clientMock := new(MockRemoteSigner)
+		slashingMock := new(MockSlashingProtector)
+		rm := &RemoteKeyManager{
+			logger:            zap.New(core),
+			signerClient:      clientMock,
+			slashingProtector: slashingMock,
+			signLocks:         map[signKey]*sync.RWMutex{},
+		}
+		encShare := []byte("encrypted_share_data")
+
+		clientMock.On("AddValidators", mock.Anything, ssvsigner.ShareKeys{
+			PubKey:           pubKey,
+			EncryptedPrivKey: encShare,
+		}).Return([]web3signer.Status{web3signer.StatusDuplicated}, nil).Once()
+		slashingMock.On("BumpSlashingProtection", pubKey).Return(nil).Once()
+
+		s.NoError(rm.AddShare(s.T().Context(), encShare, pubKey))
+		s.Empty(logs.All())
+		clientMock.AssertExpectations(s.T())
+		slashingMock.AssertExpectations(s.T())
+	})
+
+	for _, status := range []web3signer.Status{web3signer.StatusNotFound, web3signer.StatusNotActive} {
+		s.Run("Remove "+string(status), func() {
+			core, logs := observer.New(zap.InfoLevel)
+			clientMock := new(MockRemoteSigner)
+			rm := &RemoteKeyManager{logger: zap.New(core), signerClient: clientMock}
+
+			clientMock.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
+				Return([]web3signer.Status{status}, nil).Once()
+
+			s.NoError(rm.RemoveShare(s.T().Context(), pubKey))
+			s.Empty(logs.All())
+			clientMock.AssertExpectations(s.T())
+		})
+	}
 }
 
 func (s *RemoteKeyManagerTestSuite) TestPublic() {
