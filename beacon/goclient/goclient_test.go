@@ -440,3 +440,17 @@ func TestTimeouts(t *testing.T) {
 		require.NotEmpty(t, duties)
 	}
 }
+
+func TestParseNodeClient(t *testing.T) {
+	for version, want := range map[string]NodeClient{
+		"Lighthouse/v9.0.0-67da032/x86_64-linux":                                   NodeLighthouse,
+		"Prysm/v7.4.0-67da032 (linux amd64)":                                       NodePrysm,
+		"Nimbus/v26.12.1-67da03-stateofus":                                         NodeNimbus,
+		"teku/v26.12.1/linux-x86_64/-eclipseadoptium-openjdk64bitservervm-java-25": NodeTeku,
+		"Lodestar/v2.1.1/67da032":                                                  NodeLodestar,
+		"Grandine/3.0.0-67da0321/x86_64-linux":                                     NodeGrandine,
+		"other/v1.0.0":                                                             NodeUnknown,
+	} {
+		require.Equal(t, want, parseNodeClient(version), version)
+	}
+}

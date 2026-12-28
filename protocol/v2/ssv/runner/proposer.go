@@ -79,7 +79,7 @@ type ProposerRunner struct {
 type gloasDutyState struct {
 	// producedRoot, builderURL and producedEnvelope are this operator's own §4 produce output: the block
 	// root, the winning builder's URL, and a self-build's reveal data. Eth-Builder-Url is echoed only when
-	// the decided block is this operator's own (decidedBuilderURL), and only the operator whose envelope the
+	// the decided block is this operator's own (decidedBuilderURL), and only an operator whose envelope the
 	// decided value commits to publishes the reveal (publishEnvelope). The reveal data (payload, blobs,
 	// proofs) is released once it can no longer be published (releaseProducedEnvelope).
 	producedRoot     [32]byte
@@ -362,8 +362,8 @@ func (r *ProposerRunner) gloasProposalInput(
 			return nil, fmt.Errorf("hash tree root of produced execution payload: %w", err)
 		}
 		proposalData.PayloadRoot = payloadRoot
-		// The reveal data belongs to the builder operator alone: it is published only if this block is
-		// decided (see publishEnvelope).
+		// The reveal data of this operator's own block, published only if that block is decided (see
+		// publishEnvelope).
 		r.gloasDuty.producedEnvelope = produced.Envelope
 	}
 
@@ -766,9 +766,8 @@ func (r *ProposerRunner) gloasPostConsensusSigningRoots(ctx context.Context, pro
 
 // submitGloasBlock reconstructs the block signature from the quorum over signingRoot and publishes the
 // decided Gloas (ePBS) block, finishing the duty. Every operator submits it — the ePBS block is bid-only so
-// all hold it, keeping the pre-Gloas all-submit redundancy. That relies on the BN deduping duplicate
-// submissions by root (battle-tested pre-Gloas; still to be confirmed against a real Gloas BN). A failure
-// here fails the duty, except a recoverable reconstruct failure (see reconstructQuorumSig).
+// all hold it, keeping the pre-Gloas all-submit redundancy — and beacon nodes dedupe the repeats by root. A
+// failure here fails the duty, except a recoverable reconstruct failure (see reconstructQuorumSig).
 func (r *ProposerRunner) submitGloasBlock(ctx context.Context, logger *zap.Logger, span trace.Span, cd *spectypes.ProposerConsensusData, proposalData *gloas.GloasProposalData, signingRoot [32]byte) (err error) {
 	defer func() {
 		if err != nil && !isRecoverableReconstructError(err) {
@@ -817,9 +816,10 @@ func (r *ProposerRunner) submitGloasBlock(ctx context.Context, logger *zap.Logge
 // publishEnvelope reconstructs the §6 envelope signature from the quorum over signingRoot and publishes
 // the reveal — but only on the builder operator, the one whose own produceBlockV4 response holds the
 // decided block, so that its produced envelope is the one the decided value commits to. Every other
-// operator reconstructs and publishes nothing (SIP #94 §6). The duty's outcome is the block's, already
-// recorded; a failure here is logged and counted (recordEnvelopePublish, or watchEnvelopeReveal for a lost
-// reconstruct) but does not re-conclude the duty.
+// operator reconstructs and publishes nothing (SIP #94 §6). Operators sharing a beacon node may get the same
+// block from it: each is then a builder operator and publishes the identical reveal. The duty's outcome is
+// the block's, already recorded; a failure here is logged and counted (recordEnvelopePublish, or
+// watchEnvelopeReveal for a lost reconstruct) but does not re-conclude the duty.
 func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger, cd *spectypes.ProposerConsensusData, proposalData *gloas.GloasProposalData, signingRoot [32]byte) error {
 	sig, err := r.reconstructPostConsensusSig(signingRoot)
 	if err != nil {
@@ -854,8 +854,8 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 		return errors.New(errMsg)
 	}
 
-	// The quorum fires once, so this attempt is the reveal data's last use either way.
-	submitErr := r.GetBeaconNode().SubmitExecutionPayloadEnvelope(ctx, r.gloasDuty.producedEnvelope.Signed(sig))
+	// The quorum fires once, so this is the reveal data's last use either way.
+	submitErr := r.submitEnvelope(ctx, logger, cd.Duty.Slot, r.gloasDuty.producedEnvelope.Signed(sig))
 	r.releaseProducedEnvelope()
 	if submitErr != nil {
 		recordEnvelopePublish(ctx, false)
@@ -868,11 +868,46 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 	return nil
 }
 
+// submitEnvelope waits envelopeRetryDelay before its first retry and twice as long before each further one, up
+// to envelopeMaxRetryDelay, as every attempt sends the blobs again.
+const (
+	envelopeRetryDelay    = 50 * time.Millisecond
+	envelopeMaxRetryDelay = 500 * time.Millisecond
+)
+
+// submitEnvelope submits the signed reveal, retrying until a beacon node accepts it or the payload is due
+// (PayloadDueCutoff), as the PTC votes a later one absent.
+//
+// A node may refuse the envelope because it hasn't imported the block yet (SIP #94 §6), even after this
+// operator's block submit: Prysm answers that submit at once if it is already importing the block, received
+// from another operator or over gossip, and after a failed submit the block has yet to arrive over gossip.
+// Clients word the refusal differently, so any failure is retried.
+//
+// The retry runs in place: runner state belongs to the message loop, which has nothing else left to do for
+// this duty.
+func (r *ProposerRunner) submitEnvelope(ctx context.Context, logger *zap.Logger, slot phase0.Slot, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+	cutoff := r.NetworkConfig.PayloadDueCutoff(slot)
+	for delay := envelopeRetryDelay; ; delay = min(2*delay, envelopeMaxRetryDelay) {
+		err := r.GetBeaconNode().SubmitExecutionPayloadEnvelope(ctx, contents)
+		if err == nil || time.Until(cutoff) <= delay {
+			return err
+		}
+		logger.Debug("no beacon node accepted the execution payload envelope yet, retrying",
+			fields.Slot(slot), zap.Duration("retry_in", delay), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+	}
+}
+
 // watchEnvelopeReveal warns and counts a reveal miss if the envelope signature hasn't reconstructed by
 // deadline, the end of the reveal window (see awaitingEnvelope): the self-built block then lands without its
-// payload. The signature may have reached no quorum (as when more than f operators sign remotely or are
-// offline), failed to reconstruct for good, or still been waiting on the block submit. Only the builder
-// operator, the one that would publish the reveal, starts it, just before submitting the block.
+// payload, unless another operator on the same beacon node revealed it. The signature may have reached no
+// quorum (as when more than f operators sign remotely or are offline), failed to reconstruct for good, or
+// still been waiting on the block submit. Only the builder operator, the one that would publish the reveal,
+// starts it, just before submitting the block.
 func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Logger, slot phase0.Slot, deadline time.Time) {
 	r.gloasDuty.revealWatch = time.AfterFunc(time.Until(deadline), func() {
 		if ctx.Err() != nil {
@@ -901,7 +936,7 @@ const (
 )
 
 // matchProducedEnvelope establishes, once per duty, whether this operator's produced envelope is the one
-// the decided value commits to — which makes it the builder operator, the only holder of the payload —
+// the decided value commits to — which makes it the builder operator, holding the payload to reveal —
 // and releases the reveal data when it is not, or cannot be shown to be. Evaluated when the value is
 // decided; publishEnvelope reads the cached outcome.
 func (r *ProposerRunner) matchProducedEnvelope(logger *zap.Logger, proposalData *gloas.GloasProposalData) envelopeMatch {
@@ -945,14 +980,14 @@ func (r *ProposerRunner) warnOwnBlockWithoutReveal(logger *zap.Logger, proposalD
 // releaseProducedEnvelope drops the reveal data — the payload, blobs and proofs behind a self-build
 // produce — once this operator can no longer publish it: the decided value is not its own, the reveal has
 // been attempted, or the duty failed with no reveal to follow. A duty that never concludes keeps it until
-// the next proposal resets the runner (#3043 tracks a slot-end release for that case).
+// the next proposal resets the runner.
 func (r *ProposerRunner) releaseProducedEnvelope() {
 	r.gloasDuty.producedEnvelope = nil
 }
 
 // builtDecidedEnvelope reports whether this operator's own produced envelope is the one the decided value
 // commits to — its blinded form hashes to the envelope derived from the decided value — which makes this
-// operator the builder operator, the only holder of the payload behind the reconstructed signature.
+// operator the builder operator, holding the payload behind the reconstructed signature.
 func (r *ProposerRunner) builtDecidedEnvelope(proposalData *gloas.GloasProposalData) (bool, error) {
 	if r.gloasDuty.producedEnvelope == nil {
 		return false, nil

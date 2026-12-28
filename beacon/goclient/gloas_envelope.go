@@ -15,7 +15,8 @@ import (
 // that built the block, so the reveal has the same all-node redundancy as the §4 block publish (SIP #94 §6).
 // Re-publishing is safe — nodes dedupe by block root — and an already-known answer counts as success (see
 // isAlreadyKnown): the builder operator publishes to each of its beacon nodes, and operators sharing a
-// beacon node both publish the identical reveal, so a node can receive it twice.
+// beacon node both publish the identical reveal, so a node can receive it twice. A node that doesn't have
+// the block yet may refuse the envelope: that is an error here, and the proposer runner retries it.
 func (gc *GoClient) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
 	opts := &api.SubmitExecutionPayloadEnvelopeOpts{
 		SignedExecutionPayloadEnvelope: &spec.VersionedSignedExecutionPayloadEnvelope{

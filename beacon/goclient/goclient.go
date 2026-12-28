@@ -51,6 +51,9 @@ const (
 	NodeLighthouse NodeClient = "lighthouse"
 	NodePrysm      NodeClient = "prysm"
 	NodeNimbus     NodeClient = "nimbus"
+	NodeTeku       NodeClient = "teku"
+	NodeLodestar   NodeClient = "lodestar"
+	NodeGrandine   NodeClient = "grandine"
 	NodeUnknown    NodeClient = "unknown"
 )
 
@@ -64,6 +67,12 @@ func parseNodeClient(version string) NodeClient {
 		return NodePrysm
 	case strings.Contains(version, "nimbus"):
 		return NodeNimbus
+	case strings.Contains(version, "teku"):
+		return NodeTeku
+	case strings.Contains(version, "lodestar"):
+		return NodeLodestar
+	case strings.Contains(version, "grandine"):
+		return NodeGrandine
 	default:
 		return NodeUnknown
 	}

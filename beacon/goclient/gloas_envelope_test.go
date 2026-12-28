@@ -68,14 +68,29 @@ func TestSubmitExecutionPayloadEnvelope(t *testing.T) {
 
 // An envelope the beacon node already knows is a successful publish: the builder operator publishes to each
 // of its beacon nodes, and operators sharing a beacon node publish the identical reveal (the §6 analog of
-// the §4 block submit). A genuine rejection still fails.
+// the §4 block submit). Any other refusal is an error, including the one from a node that doesn't have the
+// block yet, which the proposer runner retries.
 func TestSubmitExecutionPayloadEnvelopeRejections(t *testing.T) {
+	var resp mocks.Response
+	client := newFakeNodeClient(t, newFakeNodeFunc(t, envelopesRoute, func(*http.Request) mocks.Response { return resp }))
 	publish := func(status int, message string) error {
-		node := newFakeNode(t, envelopesRoute, mocks.NewResponse(json.RawMessage(message), mocks.WithStatusCode(status)))
-		return newFakeNodeClient(t, node).SubmitExecutionPayloadEnvelope(t.Context(), testEnvelopeContents())
+		resp = mocks.NewResponse(json.RawMessage(message), mocks.WithStatusCode(status))
+		return client.SubmitExecutionPayloadEnvelope(t.Context(), testEnvelopeContents())
 	}
 
 	// Lodestar's response before v1.46.
 	require.NoError(t, publish(http.StatusInternalServerError, `{"code":500,"message":"EXECUTION_PAYLOAD_ENVELOPE_ERROR_ALREADY_KNOWN"}`))
-	require.Error(t, publish(http.StatusBadRequest, `{"code":400,"message":"invalid envelope"}`))
+	// Teku's response.
+	require.NoError(t, publish(http.StatusBadRequest, `{"code":400,"message":"Failed broadcast validation: Already received execution payload envelope with block root 0x01 from builder with index 18446744073709551615"}`))
+	require.ErrorContains(t, publish(http.StatusBadRequest, `{"code":400,"message":"invalid envelope"}`), "invalid envelope")
+
+	// The responses of nodes that haven't imported the block yet.
+	for name, message := range map[string]string{
+		"Prysm":                      "gossip validation failed: envelope beacon block root is unknown",
+		"Prysm, stored but not head": "gossip validation failed: envelope beacon block root is not canonical head",
+		"Teku":                       "Failed broadcast validation",
+		"Lighthouse":                 "BAD_REQUEST: envelope failed gossip verification: BlockRootUnknown { block_root: 0x01 }",
+	} {
+		require.ErrorContains(t, publish(http.StatusBadRequest, `{"code":400,"message":"`+message+`"}`), message, name)
+	}
 }
