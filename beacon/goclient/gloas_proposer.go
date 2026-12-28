@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
@@ -56,6 +57,10 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 	})
 }
 
+// blockSubmitGrace is how long the other beacon nodes get to answer a block submit once one has accepted it:
+// normally enough for a healthy node to import the block, yet little of the time until the payload is due.
+const blockSubmitGrace = 500 * time.Millisecond
+
 // SubmitGloasBeaconBlock publishes a signed Gloas (ePBS) block to all configured beacon nodes concurrently,
 // succeeding if at least one accepts it; go-eth2-client sends it as SSZ. Re-publishing a signed block to
 // multiple BNs is safe — they dedupe by block root — and an already-known answer counts as success (see
@@ -63,21 +68,19 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 // submit legitimately races the canonical one. A non-empty builderURL is echoed as the Eth-Builder-Url
 // header so the beacon node forwards the block to the winning builder (beacon-APIs#630); forwarding is
 // idempotent, so echoing it to every node is safe.
+//
+// The §6 reveal waits for this call, so a slow or hung node must not hold it up: it returns at most
+// blockSubmitGrace after the first node has accepted the block. It doesn't return at once, as a node should
+// have the block before the envelope: Teku and Nimbus, which answer once they have imported the block,
+// otherwise publish the envelope without its blobs.
 func (gc *GoClient) SubmitGloasBeaconBlock(ctx context.Context, block *gloas.SignedBeaconBlock, builderURL string) error {
 	opts := &api.SubmitProposalOpts{
 		Proposal:   &api.VersionedSignedProposal{Version: spec.DataVersionGloas, Gloas: block},
 		BuilderURL: builderURL,
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
-	defer cancel()
-
-	return gc.multiClientSubmit(ctx, "SubmitGloasBeaconBlock", func(ctx context.Context, client Client) error {
-		err := client.SubmitProposal(ctx, opts)
-		if isAlreadyKnown(err) {
-			return nil
-		}
-		return err
+	return gc.fastestClientSubmit(ctx, "SubmitGloasBeaconBlock", blockSubmitGrace, time.Time{}, func(ctx context.Context, client Client) error {
+		return client.SubmitProposal(ctx, opts)
 	})
 }
 

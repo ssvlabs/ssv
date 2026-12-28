@@ -126,6 +126,8 @@ type GloasProposerCalls interface {
 	GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error)
 	// SubmitGloasBeaconBlock publishes a signed Gloas block. A non-empty builderURL is echoed as the
 	// Eth-Builder-Url header so the beacon node forwards the block to the winning builder (beacon-APIs#630).
+	// Once a beacon node has accepted the block this doesn't wait long for the others: their requests go on
+	// under ctx, so block must not change afterwards.
 	SubmitGloasBeaconBlock(ctx context.Context, block *gloas.SignedBeaconBlock, builderURL string) error
 }
 
@@ -133,7 +135,8 @@ type GloasProposerCalls interface {
 type GloasEnvelopeCalls interface {
 	// SubmitExecutionPayloadEnvelope publishes the threshold-signed envelope with its blobs and KZG proofs. A
 	// beacon node that refuses it, for example because it hasn't imported the block yet, gets it again until
-	// retryUntil.
+	// retryUntil. Once one has accepted it this returns, and the others' requests go on under ctx, so contents
+	// must not change afterwards.
 	SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error
 }
 

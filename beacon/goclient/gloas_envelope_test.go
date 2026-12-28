@@ -58,7 +58,7 @@ func TestSubmitExecutionPayloadEnvelope(t *testing.T) {
 
 	want, err := contents.MarshalSSZ()
 	require.NoError(t, err)
-	require.Equal(t, 1, failing.requestCount())
+	waitForRequests(t, accepting[0], failing, accepting[1])
 	for _, node := range accepting {
 		req, body := node.lastRequest(t)
 		require.Equal(t, http.MethodPost, req.Method)
@@ -116,9 +116,9 @@ func (n *envelopeNode) SubmitExecutionPayloadEnvelope(ctx context.Context, _ *ap
 	return n.answer(ctx, at)
 }
 
-// A beacon node that refuses the envelope gets it again, after a delay that doubles from 50 ms to 500 ms, until a
-// node accepts it or retryUntil passes. Each node is retried on its own: one that hangs, up to the common
-// timeout, doesn't hold back the others.
+// A beacon node that refuses the envelope, or hangs until the common timeout, gets it again until it accepts it
+// or retryUntil passes, after a delay that doubles from 50 ms to 500 ms. Each node is retried on its own,
+// whatever the others answer, and the call returns once one has accepted.
 func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
 	type answer = func(ctx context.Context, at time.Duration) error
 	refused := errors.New("envelope beacon block root is unknown")
@@ -128,12 +128,6 @@ func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
 			if at < d {
 				return refused
 			}
-			return nil
-		}
-	}
-	acceptIn := func(d time.Duration) answer {
-		return func(context.Context, time.Duration) error {
-			time.Sleep(d)
 			return nil
 		}
 	}
@@ -160,18 +154,18 @@ func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
 		err      error
 	}{
 		{
-			name:     "accepted once the block is imported, while another node hangs",
+			name:     "one accepts once it has the block, the other hangs",
 			nodes:    []answer{importBlockFor(300 * time.Millisecond), hang},
 			retryFor: 2500 * time.Millisecond,
-			asked:    [][]time.Duration{at(0, 50, 150, 350), at(0)},
-			took:     commonTimeout,
+			asked:    [][]time.Duration{at(0, 50, 150, 350), at(0, 1050, 2150)},
+			took:     350 * time.Millisecond,
 		},
 		{
-			name:     "accepted by another node",
-			nodes:    []answer{refuse, acceptIn(100 * time.Millisecond)},
+			// The first may have taken it without its blobs.
+			name:     "one accepts at once, the other once it has the block",
+			nodes:    []answer{importBlockFor(0), importBlockFor(300 * time.Millisecond)},
 			retryFor: 2500 * time.Millisecond,
-			asked:    [][]time.Duration{at(0, 50), at(0)},
-			took:     100 * time.Millisecond,
+			asked:    [][]time.Duration{at(0), at(0, 50, 150, 350)},
 		},
 		{
 			name:     "refused until retryUntil",
@@ -190,10 +184,10 @@ func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
 		},
 		{
 			name:     "shut down",
-			nodes:    []answer{refuse},
+			nodes:    []answer{refuse, hang},
 			retryFor: 2500 * time.Millisecond,
 			shutdown: 60 * time.Millisecond,
-			asked:    [][]time.Duration{at(0, 50)},
+			asked:    [][]time.Duration{at(0, 50), at(0)},
 			took:     60 * time.Millisecond,
 			err:      refused,
 		},
@@ -214,6 +208,9 @@ func TestSubmitExecutionPayloadEnvelopeRetries(t *testing.T) {
 				err := gc.SubmitExecutionPayloadEnvelope(ctx, testEnvelopeContents(), start.Add(tt.retryFor))
 				require.ErrorIs(t, err, tt.err)
 				require.Equal(t, tt.took, time.Since(start))
+
+				time.Sleep(time.Minute) // by then the retries in the background are over
+				synctest.Wait()
 				for i, client := range gc.clients {
 					require.Equal(t, tt.asked[i], client.(*envelopeNode).asked, "node %d", i)
 				}

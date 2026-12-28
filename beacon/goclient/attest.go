@@ -563,58 +563,24 @@ func (gc *GoClient) multiClientSubmit(
 	routeName string,
 	submitFunc func(ctx context.Context, client Client) error,
 ) error {
-	return gc.multiClientSubmitUntil(ctx, routeName, time.Time{}, submitFunc) // the zero time: no retries
-}
-
-// multiClientSubmitUntil waits submitRetryDelay before a client's first retry and twice as long before each
-// further one, up to submitMaxRetryDelay, as every attempt sends the data again.
-const (
-	submitRetryDelay    = 50 * time.Millisecond
-	submitMaxRetryDelay = 500 * time.Millisecond
-)
-
-// multiClientSubmitUntil is multiClientSubmit with retries: a client that fails gets the data again until a
-// client accepts it or retryUntil passes. Each client is retried on its own, so one that hangs doesn't hold
-// back the others. ctx spans all attempts, so submitFunc sets each one's timeout.
-func (gc *GoClient) multiClientSubmitUntil(
-	ctx context.Context,
-	routeName string,
-	retryUntil time.Time,
-	submitFunc func(ctx context.Context, client Client) error,
-) error {
 	if len(gc.clients) == 0 {
 		// No clients to submit to. Guard explicitly: WithMaxGoroutines(0) below would panic, and
 		// returning nil would break the "nil only on success" contract — callers such as the
 		// attested-data-root cache would then treat a non-submission as a success.
 		return errMultiClient(fmt.Errorf("no clients available to submit"), routeName)
 	}
-	// Done once a client has accepted the data: the others aren't retried then.
-	retryCtx, stopRetries := context.WithCancel(ctx)
-	defer stopRetries()
-
 	submissions := atomic.Int32{}
 	p := pool.New().WithErrors().WithContext(ctx).WithMaxGoroutines(len(gc.clients))
 	for _, client := range gc.clients {
 		p.Go(func(ctx context.Context) error {
-			for delay := submitRetryDelay; ; delay = min(2*delay, submitMaxRetryDelay) {
-				start := time.Now()
-				err := submitFunc(ctx, client)
-				recordRequest(ctx, gc.log, routeName, client, http.MethodPost, false, time.Since(start), err)
-				if err == nil {
-					submissions.Add(1)
-					stopRetries()
-					return nil
-				}
-				err = errSingleClient(fmt.Errorf("failed to submit: %w", err), client.Address(), routeName)
-				if time.Until(retryUntil) <= delay {
-					return err
-				}
-				select {
-				case <-retryCtx.Done():
-					return err
-				case <-time.After(delay):
-				}
+			start := time.Now()
+			err := submitFunc(ctx, client)
+			recordRequest(ctx, gc.log, routeName, client, http.MethodPost, false, time.Since(start), err)
+			if err != nil {
+				return errSingleClient(fmt.Errorf("failed to submit: %w", err), client.Address(), routeName)
 			}
+			submissions.Add(1)
+			return nil
 		})
 	}
 	err := p.Wait()

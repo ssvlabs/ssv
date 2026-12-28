@@ -87,6 +87,15 @@ func (n *fakeNode) lastRequest(t *testing.T) (*http.Request, []byte) {
 	return n.requests[len(n.requests)-1], n.bodies[len(n.bodies)-1]
 }
 
+// waitForRequests waits until each node has got a request to its route, as fastestClientSubmit may return before
+// a slow node has.
+func waitForRequests(t *testing.T, nodes ...*fakeNode) {
+	t.Helper()
+	for i, node := range nodes {
+		require.Eventually(t, func() bool { return node.requestCount() == 1 }, time.Second, time.Millisecond, "node %d", i)
+	}
+}
+
 // newFakeNodeClient returns a GoClient on the given fake beacon nodes, in order.
 func newFakeNodeClient(t *testing.T, nodes ...*fakeNode) *GoClient {
 	t.Helper()
