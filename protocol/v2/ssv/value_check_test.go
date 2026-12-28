@@ -750,3 +750,27 @@ func TestProposerChecker_GloasVersionMismatch(t *testing.T) {
 		require.ErrorContains(t, checker.CheckValue(value), "does not match slot fork", "version %d", version)
 	}
 }
+
+// A sync committee contribution value is accepted under either Version. SIP #94 §2 has it stamped Gloas at Gloas
+// slots, but an operator on an earlier release, or another client, may still stamp Altair, and rejecting that would
+// fail every round it leads. The contributions decode the same under both.
+func TestSyncCommitteeContributionChecker_AcceptsEitherVersion(t *testing.T) {
+	cfg := networkconfig.TestNetworkWithGloas(0).Beacon
+	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
+		spectestingutils.TestingValidatorIndex)
+	for _, version := range []spec.DataVersion{spec.DataVersionAltair, networkconfig.DataVersionGloas} {
+		cd := &spectypes.ProposerConsensusData{
+			Duty: spectypes.ValidatorDuty{
+				Type:           spectypes.BNRoleSyncCommitteeContribution,
+				PubKey:         spectestingutils.TestingValidatorPubKey,
+				ValidatorIndex: spectestingutils.TestingValidatorIndex,
+				Slot:           spectestingutils.TestingDutySlot,
+			},
+			Version: version,
+			DataSSZ: spectestingutils.TestingContributionsDataBytes,
+		}
+		value, err := cd.Encode()
+		require.NoError(t, err)
+		require.NoError(t, checker.CheckValue(value), "version %s", version)
+	}
+}
