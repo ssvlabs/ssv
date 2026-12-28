@@ -67,25 +67,70 @@ func ensureNoMissingKeys(
 		return nil
 	}
 
-	localKeys := make([]phase0.BLSPubKey, 0, len(shares))
-	for _, share := range shares {
-		localKeys = append(localKeys, phase0.BLSPubKey(share.SharePubKey))
-	}
-
-	missingKeys, err := fetchMissingKeysWithRetry(ctx, logger, ssvSignerClient, localKeys, missingKeysRetryBackoff)
+	missingKeys, err := fetchMissingKeysWithRetry(ctx, logger, ssvSignerClient, sharePubKeys(shares), missingKeysRetryBackoff)
 	if err != nil {
 		return fmt.Errorf("failed to check for missing keys: %w", err)
 	}
 
 	if len(missingKeys) > 0 {
-		// >50 keys: log only the count to keep the line readable; otherwise list them.
-		keysField := zap.Stringers("keys", missingKeys)
-		if len(missingKeys) > 50 {
-			keysField = zap.Int("count", len(missingKeys))
-		}
-		return startupError{err: fmt.Errorf("remote signer misses keys"), fields: []zap.Field{keysField}}
+		return startupError{err: fmt.Errorf("remote signer misses keys"), fields: []zap.Field{keysField(missingKeys)}}
 	}
 	return nil
+}
+
+// leftoverKeysTimeout limits how long removeLeftoverKeys can hold up the start. It's enough for some 500 keys,
+// as Web3Signer takes about 0.2s to delete one. The next start removes the rest.
+const leftoverKeysTimeout = 2 * time.Minute
+
+// removeLeftoverKeys removes from the remote signer the share keys that the node added for validators which
+// are no longer in its registry (see ekm.RemoteKeyManager.RemoveLeftoverShares). The node doesn't use them,
+// so a failure is only logged, and the next start tries again.
+//
+// Call it between the historical event sync, which completes the registry, and the ongoing one, which can add
+// shares.
+func removeLeftoverKeys(
+	ctx context.Context,
+	logger *zap.Logger,
+	nodeStorage operatorstorage.Storage,
+	operatorDataStore operatordatastore.OperatorDataStore,
+	keyManager *ekm.RemoteKeyManager,
+) {
+	// Without its operator ID the node can't tell which shares are its own, and every key would look left over.
+	if !operatorDataStore.OperatorIDReady() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, leftoverKeysTimeout)
+	defer cancel()
+
+	// Liquidated validators count as well: a reactivation doesn't add their keys again.
+	shares := nodeStorage.Shares().List(nil, registrystorage.ByOperatorID(operatorDataStore.GetOperatorID()))
+
+	removed, err := keyManager.RemoveLeftoverShares(ctx, sharePubKeys(shares))
+	if len(removed) > 0 {
+		logger.Info("removed leftover share keys from the remote signer: their validators are no longer in the registry",
+			keysField(removed))
+	}
+	if err != nil {
+		logger.Warn("could not clean up leftover share keys in the remote signer, trying again at the next start",
+			zap.Error(err))
+	}
+}
+
+func sharePubKeys(shares []*types.SSVShare) []phase0.BLSPubKey {
+	pubKeys := make([]phase0.BLSPubKey, 0, len(shares))
+	for _, share := range shares {
+		pubKeys = append(pubKeys, phase0.BLSPubKey(share.SharePubKey))
+	}
+	return pubKeys
+}
+
+// keysField logs the keys, or only their count if there are more than 50, to keep the line readable.
+func keysField(pubKeys []phase0.BLSPubKey) zap.Field {
+	if len(pubKeys) > 50 {
+		return zap.Int("count", len(pubKeys))
+	}
+	return zap.Stringers("keys", pubKeys)
 }
 
 // fetchMissingKeysWithRetry calls MissingKeys on the remote signer, retrying failed

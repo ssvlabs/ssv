@@ -75,6 +75,8 @@ With the introduction of ssv-signer, a third option will be added with `SSVSigne
 - Get ssv-signer operator public key and persist it to database. Crash if it already exists and is different (changing operators with same DB is not allowed, like today).
 - Probe `/v1/operator/encrypt` and `/v1/operator/decrypt`. If they are available, use them to protect the persisted P2P network key with the same encrypted-at-rest format used by local operator-key deployments. If the signer explicitly reports that these endpoints are unsupported, preserve legacy plaintext-at-rest behavior for backwards compatibility. If the database already contains an encrypted P2P network key, startup must fail until the original local operator key or the `ssv-signer` version that encrypted it is restored, since these endpoints now use a different key. Other fetch failures should be treated as startup errors rather than silently downgrading protection.
 - Check that all the keys its supposed to have are available. (ssv-signer checks in web3signer)
+- Remove leftover keys: those that the node added for validators that are no longer in its registry. A key is left over when the registry is dropped and the next sync refuses its validator. The node recognizes the keys it added by its own slashing records, so the keys of other users of the signer stay. A failure only delays this until the next startup.
+- Do both before the ongoing event sync starts, as it changes the registry and the keys.
 
 #### Startup (with remote signing disabled)
 - Check ConfigLock to make sure remote signing is disabled in existing database, if any.

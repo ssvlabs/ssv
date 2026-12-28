@@ -48,6 +48,7 @@ type RemoteKeyManager struct {
 }
 
 type signerClient interface {
+	ListValidators(ctx context.Context) ([]phase0.BLSPubKey, error)
 	AddValidators(ctx context.Context, shares ...ssvsigner.ShareKeys) ([]web3signer.Status, error)
 	RemoveValidators(ctx context.Context, pubKeys ...phase0.BLSPubKey) (statuses []web3signer.Status, err error)
 	Sign(ctx context.Context, sharePubKey phase0.BLSPubKey, payload web3signer.SignRequest) (phase0.BLSSignature, error)
@@ -158,6 +159,68 @@ func (km *RemoteKeyManager) RemoveShare(ctx context.Context, pubKey phase0.BLSPu
 	}
 
 	return nil
+}
+
+// RemoveLeftoverShares removes the share keys that this key manager added to the remote signer, except those
+// in registered: the operator's shares in the registry, including the ones of liquidated validators. It
+// returns the removed keys, even along with an error.
+//
+// A key is left over when the registry is dropped and the next sync refuses its validator: no event removes
+// the share then.
+//
+// Local slashing records tell which keys this key manager added: AddShare writes them, and RemoveShare keeps
+// them. Keys without them belong to other users of the signer and stay. Nodes that run the same operator on
+// one signer can't be told apart this way: if one drops a validator, it removes the key for all of them.
+//
+// Call it only while no registry event is handled: a share added after registered was read would lose its
+// key.
+func (km *RemoteKeyManager) RemoveLeftoverShares(ctx context.Context, registered []phase0.BLSPubKey) ([]phase0.BLSPubKey, error) {
+	remoteKeys, err := km.signerClient.ListValidators(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list validators: %w", err)
+	}
+
+	isRegistered := make(map[phase0.BLSPubKey]bool, len(registered))
+	for _, pubKey := range registered {
+		isRegistered[pubKey] = true
+	}
+
+	var leftover []phase0.BLSPubKey
+	for _, pubKey := range remoteKeys {
+		if isRegistered[pubKey] {
+			continue
+		}
+		_, added, err := km.slashingProtector.RetrieveHighestAttestation(pubKey)
+		if err != nil {
+			return nil, fmt.Errorf("retrieve highest attestation of share %s: %w", pubKey, err)
+		}
+		if added {
+			leftover = append(leftover, pubKey)
+		}
+	}
+
+	// A key that can't be removed doesn't stop the rest: Web3Signer, for example, refuses to delete a key that
+	// it didn't get through its key manager API.
+	var removed []phase0.BLSPubKey
+	var firstErr error
+	for _, pubKey := range leftover {
+		if err := km.RemoveShare(ctx, pubKey); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("share %s: %w", pubKey, err)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		km.logger.Debug("removed a leftover share key from the remote signer", zap.Stringer("share_pubkey", pubKey))
+		removed = append(removed, pubKey)
+	}
+
+	if firstErr != nil {
+		return removed, fmt.Errorf("removed %d of %d leftover shares, first error: %w", len(removed), len(leftover), firstErr)
+	}
+	return removed, nil
 }
 
 func (km *RemoteKeyManager) IsAttestationSlashable(pubKey phase0.BLSPubKey, attData *phase0.AttestationData) error {

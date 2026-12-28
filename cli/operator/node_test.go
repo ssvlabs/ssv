@@ -9,6 +9,7 @@ import (
 
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ssvlabs/eth2-key-manager/wallets/hd"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ssvlabs/ssv/doppelganger"
 	"github.com/ssvlabs/ssv/ekmadapter"
+	"github.com/ssvlabs/ssv/eth/contract"
 	"github.com/ssvlabs/ssv/eth/executionclient"
 	exporterconfig "github.com/ssvlabs/ssv/exporter/config"
 	"github.com/ssvlabs/ssv/hprobe"
@@ -24,6 +26,7 @@ import (
 	networkcommons "github.com/ssvlabs/ssv/network/commons"
 	"github.com/ssvlabs/ssv/networkconfig"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/ssvsigner/keys"
 	kv "github.com/ssvlabs/ssv/storage/badger"
@@ -382,6 +385,103 @@ func Test_newNode_dropsShareAccountsWithStaleRegistry(t *testing.T) {
 		require.NoError(t, err)
 		_, err = wallet.AccountByPublicKey(hex.EncodeToString(dropped[:]))
 		require.ErrorIs(t, err, hd.ErrAccountNotFound, "the saved wallet must not list the dropped share")
+	})
+}
+
+// eventlessExecutionClient is a headersExecutionClient that is healthy and has no registry events.
+type eventlessExecutionClient struct {
+	headersExecutionClient
+	historySynced bool
+}
+
+func (c *eventlessExecutionClient) Healthy(context.Context) error { return nil }
+
+func (c *eventlessExecutionClient) Filterer() (*contract.ContractFilterer, error) {
+	return contract.NewContractFilterer(common.Address{}, nil)
+}
+
+func (c *eventlessExecutionClient) FetchHistoricalLogs(context.Context, uint64) (<-chan executionclient.BlockLogs, <-chan error, error) {
+	c.historySynced = true
+	return nil, nil, executionclient.ErrNothingToSync
+}
+
+// healthyBeaconClient is a stubBeaconClient that is healthy and knows no validators.
+type healthyBeaconClient struct {
+	stubBeaconClient
+}
+
+func (healthyBeaconClient) Healthy(context.Context) error { return nil }
+
+func (healthyBeaconClient) GetValidatorData(context.Context, []phase0.BLSPubKey) (map[phase0.ValidatorIndex]*eth2apiv1.Validator, error) {
+	return nil, nil
+}
+
+// Test_node_start_removesLeftoverKeysBeforeOngoingSync restarts a node with a remote signer on its kept
+// database with another fork schedule. The registry is dropped, and the sync adds only one of its two
+// validators back. The other one's share key must be gone from the signer once the ongoing sync starts,
+// which can add the same key again.
+func Test_node_start_removesLeftoverKeysBeforeOngoingSync(t *testing.T) {
+	const lastBlock = uint64(5_000)
+	accepted, refused, foreign := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}, phase0.BLSPubKey{3}
+	operatorPrivKey, err := keys.GeneratePrivateKey()
+	require.NoError(t, err)
+	signer := newFakeSSVSigner(t, operatorPrivKey.Public(), foreign)
+	dbPath := t.TempDir()
+
+	// runNode assembles a node on the database with the fork, runs f on it, and closes it.
+	runNode := func(fork *networkconfig.GlamsterdamFork, el *eventlessExecutionClient, f func(ctx context.Context, n *node)) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		cfg := &config{}
+		cfg.SSVSigner.Endpoint = signer.URL
+		cfg.DBOptions.Path = dbPath
+		n, err := newNode(ctx, cfg, zap.NewNop(), resolved{mode: modeOperator, usingSSVSigner: true},
+			sharePoPNetwork(fork, 560048), healthyBeaconClient{}, el)
+		require.NoError(t, err)
+		f(ctx, n)
+		cancel()
+		require.NoError(t, n.close())
+	}
+
+	el := &eventlessExecutionClient{headersExecutionClient: headersExecutionClient{fakeHeaders: &fakeHeaders{}}}
+	runNode(nil, el, func(ctx context.Context, n *node) {
+		require.NoError(t, n.keyManager.AddShare(ctx, []byte{1}, accepted))
+		require.NoError(t, n.keyManager.AddShare(ctx, []byte{1}, refused))
+		require.NoError(t, n.nodeStorage.SaveLastProcessedBlock(nil, new(big.Int).SetUint64(lastBlock)))
+	})
+
+	fork := &networkconfig.GlamsterdamFork{Epoch: 100}
+	forkStart := uint64(sharePoPNetwork(fork, 560048).EpochStartTime(fork.Epoch).Unix()) // #nosec G115 -- test value
+	el.fakeHeaders = &fakeHeaders{timestamps: map[uint64]uint64{lastBlock: forkStart}}
+	runNode(fork, el, func(ctx context.Context, n *node) {
+		_, found, err := n.nodeStorage.GetLastProcessedBlock(nil)
+		require.NoError(t, err)
+		require.False(t, found, "the registry is dropped")
+		require.ElementsMatch(t, []phase0.BLSPubKey{accepted, refused, foreign}, signer.Keys(), "the drop doesn't touch the signer")
+
+		// Add back what the historical sync would: the operator and the validator that it accepts.
+		operator := &registrystorage.OperatorData{ID: 1, PublicKey: n.operatorDataStore.GetOperatorData().PublicKey}
+		_, err = n.nodeStorage.SaveOperatorData(nil, operator)
+		require.NoError(t, err)
+		n.operatorDataStore.SetOperatorData(operator)
+		require.NoError(t, n.keyManager.AddShare(ctx, []byte{1}, accepted))
+		require.NoError(t, n.nodeStorage.Shares().Save(nil, registryShare(operator.ID, spectypes.ValidatorPK{1}, accepted[:])))
+
+		p2pNetwork := n.p2pNetwork
+		defer func() { n.p2pNetwork = p2pNetwork }() // for close
+		n.p2pNetwork = &recordingP2PNetwork{}
+
+		// The first service that starts after the historical sync is the ongoing sync. None of them runs here.
+		el.historySynced = false
+		var keysAtOngoingSync []phase0.BLSPubKey
+		require.NoError(t, n.start(ctx, func(func() error) {
+			if el.historySynced && keysAtOngoingSync == nil {
+				keysAtOngoingSync = signer.Keys()
+			}
+		}))
+		require.ElementsMatch(t, []phase0.BLSPubKey{accepted, foreign}, keysAtOngoingSync)
 	})
 }
 

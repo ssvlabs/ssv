@@ -544,6 +544,16 @@ func (n *node) start(ctx context.Context, spawn func(func() error)) error {
 	if err != nil {
 		return err
 	}
+
+	// Before the ongoing sync starts, as it changes both the registry and the signer's keys. The check for
+	// missing keys goes first: it waits for a signer that is still starting up.
+	if n.usingSSVSigner {
+		if err := ensureNoMissingKeys(ctx, n.logger, n.nodeStorage, n.operatorDataStore, n.ssvSignerClient); err != nil {
+			return err
+		}
+		removeLeftoverKeys(ctx, n.logger, n.nodeStorage, n.operatorDataStore, n.keyManager.(*ekm.RemoteKeyManager))
+	}
+
 	if startOngoingSync != nil {
 		healthProber.AddComponent(eventSyncerComponentName, eventSyncer, proberHealthcheckTimeout, proberRetriesMax, proberRetryDelay)
 		spawn(func() error {
@@ -553,12 +563,6 @@ func (n *node) start(ctx context.Context, spawn func(func() error)) error {
 
 	if _, err := n.metadataSyncer.SyncAll(ctx); err != nil {
 		return fmt.Errorf("failed to sync metadata on startup: %w", err)
-	}
-
-	if n.usingSSVSigner {
-		if err := ensureNoMissingKeys(ctx, n.logger, n.nodeStorage, n.operatorDataStore, n.ssvSignerClient); err != nil {
-			return err
-		}
 	}
 
 	n.applyDynamicMaxPeers()

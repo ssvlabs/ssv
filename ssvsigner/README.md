@@ -384,6 +384,12 @@ The SSV node probes `/v1/operator/encrypt` and `/v1/operator/decrypt` on startup
 explicitly do not expose these endpoints remain supported for legacy plaintext network-key storage. Other fetch
 failures are treated as startup errors rather than downgrading protection silently.
 
+On startup, after syncing the registry, the SSV node removes from the signer the validator shares that it added itself
+and that are no longer in its registry. It recognizes them by the slashing records in its database, so shares that
+something else added stay, and so do its own from before the database was deleted. Nodes that run the same operator on
+one signer must run the same version with the same network configuration: a node whose registry lacks a validator that
+it had before removes the share for the others too.
+
 When upgrading from an `ssv-signer` version without the data protection key, upgrade every replica behind one endpoint
 before restarting nodes: the probe encrypts and decrypts in separate requests, so a node can fail to start against old
 and new replicas.

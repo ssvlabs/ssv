@@ -41,7 +41,7 @@ e2e/
 │   ├── proposer_test.go        # Block proposal slashing tests
 │   ├── gloas_test.go           # Gloas (ePBS) signing consistency tests
 │   ├── gloas_fork_info_test.go # Gloas signing through deployed Web3Signer setups
-│   ├── share_removal_test.go   # Repeated removal of shares
+│   ├── share_removal_test.go   # Removal of shares, repeated and of leftover ones
 │   └── ...                     # More tests to be implemented
 ├── testenv/                    # Container & environment management
 └── testdata/migrations/        # Web3Signer DB migrations
@@ -76,6 +76,8 @@ e2e/
 
 ### Share Removal (`TestShareRemoval`)
 - Removing a share twice is no error, whether it has signed (Web3Signer answers `not_active`) or not (`not_found`)
+- Only leftover shares are removed: those that the key manager added and that aren't registered
+- A removed share can be added again, with slashing protection intact
 
 ## Running Tests
 

@@ -207,7 +207,8 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 // again before it syncs.
 //
 // The share accounts go too because the next sync can refuse a validator that the last one accepted, and
-// no event would then remove its share key. Slashing records stay. So do share keys in a remote signer.
+// no event would then remove its share key. Slashing records stay. So do share keys in a remote signer:
+// the node removes the leftover ones after the sync (see ekm.RemoteKeyManager.RemoveLeftoverShares).
 //
 // Call it only before a key manager is created (see ekm.Storage).
 func (s *storage) DropRegistryData() error {

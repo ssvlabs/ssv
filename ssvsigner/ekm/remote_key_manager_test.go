@@ -25,6 +25,7 @@ import (
 	eth2gloas "github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/holiman/uint256"
+	slashingprotection "github.com/ssvlabs/eth2-key-manager/slashing_protection"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/ssvlabs/ssv-spec/types/testingutils"
 	"github.com/stretchr/testify/mock"
@@ -1393,6 +1394,120 @@ func (s *RemoteKeyManagerTestSuite) TestRepeatedAddAndRemove() {
 			clientMock.AssertExpectations(s.T())
 		})
 	}
+}
+
+func (s *RemoteKeyManagerTestSuite) TestRemoveLeftoverShares() {
+	registered, leftover1, leftover2 := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}, phase0.BLSPubKey{3}
+	foreign := phase0.BLSPubKey{4} // in the remote signer, but not added by the key manager
+	remoteKeys := []phase0.BLSPubKey{registered, leftover1, foreign, leftover2}
+
+	// setup returns a key manager that added every share but foreign, with real slashing records. The mock
+	// signer panics on a call that a test doesn't expect, such as the removal of another key.
+	setup := func() (*RemoteKeyManager, *MockRemoteSigner, *storage) {
+		db := newTestMemoryDB()
+		s.T().Cleanup(func() { _ = db.Close() })
+		signerStore := NewSignerStorage(db, testNetCfg.Name, s.logger).(*storage)
+
+		client := new(MockRemoteSigner)
+		rm := &RemoteKeyManager{
+			logger:            s.logger,
+			beaconConfig:      testNetCfg,
+			signerClient:      client,
+			slashingProtector: NewSlashingProtector(s.logger, testNetCfg, signerStore, slashingprotection.NewNormalProtection(signerStore)),
+			signLocks:         map[signKey]*sync.RWMutex{},
+		}
+		for pubKey, status := range map[phase0.BLSPubKey]web3signer.Status{
+			registered: web3signer.StatusImported,
+			leftover1:  web3signer.StatusImported,
+			leftover2:  web3signer.StatusDuplicated, // the signer kept the key when the node's database was wiped
+		} {
+			client.On("AddValidators", mock.Anything, ssvsigner.ShareKeys{PubKey: pubKey, EncryptedPrivKey: []byte{1}}).
+				Return([]web3signer.Status{status}, nil).Once()
+			s.Require().NoError(rm.AddShare(s.T().Context(), []byte{1}, pubKey))
+		}
+		return rm, client, signerStore
+	}
+	expectRemoval := func(client *MockRemoteSigner, pubKey phase0.BLSPubKey, status web3signer.Status) {
+		client.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
+			Return([]web3signer.Status{status}, nil).Once()
+	}
+
+	s.Run("RemovesOnlyAddedAndUnregistered", func() {
+		rm, client, signerStore := setup()
+		client.On("ListValidators", mock.Anything).Return(remoteKeys, nil).Once()
+		expectRemoval(client, leftover1, web3signer.StatusDeleted)
+		expectRemoval(client, leftover2, web3signer.StatusDeleted)
+
+		removed, err := rm.RemoveLeftoverShares(s.T().Context(), []phase0.BLSPubKey{registered})
+		s.Require().NoError(err)
+		s.Equal([]phase0.BLSPubKey{leftover1, leftover2}, removed)
+		client.AssertExpectations(s.T())
+
+		for _, pubKey := range removed {
+			_, found, err := signerStore.RetrieveHighestAttestation(pubKey[:])
+			s.Require().NoError(err)
+			s.True(found, "the slashing records are kept")
+		}
+	})
+
+	s.Run("NothingLeftOver", func() {
+		rm, client, _ := setup()
+		client.On("ListValidators", mock.Anything).Return([]phase0.BLSPubKey{registered, foreign}, nil).Once()
+
+		removed, err := rm.RemoveLeftoverShares(s.T().Context(), []phase0.BLSPubKey{registered, leftover1})
+		s.Require().NoError(err)
+		s.Empty(removed)
+		client.AssertExpectations(s.T())
+	})
+
+	s.Run("FailureDoesNotStopTheRest", func() {
+		rm, client, _ := setup()
+		client.On("ListValidators", mock.Anything).Return(remoteKeys, nil).Once()
+		expectRemoval(client, leftover1, web3signer.StatusError)
+		expectRemoval(client, leftover2, web3signer.StatusDeleted)
+
+		removed, err := rm.RemoveLeftoverShares(s.T().Context(), []phase0.BLSPubKey{registered})
+		s.Require().ErrorContains(err, "removed 1 of 2 leftover shares")
+		s.Require().ErrorContains(err, leftover1.String())
+		s.Equal([]phase0.BLSPubKey{leftover2}, removed)
+		client.AssertExpectations(s.T())
+	})
+
+	s.Run("StopsWhenContextIsDone", func() {
+		rm, client, _ := setup()
+		ctx, cancel := context.WithCancel(s.T().Context())
+		client.On("ListValidators", mock.Anything).Return(remoteKeys, nil).Once()
+		// No removal of leftover2 is expected.
+		client.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{leftover1}).
+			Run(func(mock.Arguments) { cancel() }).
+			Return(nil, context.Canceled).Once()
+
+		removed, err := rm.RemoveLeftoverShares(ctx, []phase0.BLSPubKey{registered})
+		s.Require().ErrorIs(err, context.Canceled)
+		s.Empty(removed)
+		client.AssertExpectations(s.T())
+	})
+
+	s.Run("ListError", func() {
+		rm, client, _ := setup()
+		client.On("ListValidators", mock.Anything).Return(nil, errors.New("signer is down")).Once()
+
+		removed, err := rm.RemoveLeftoverShares(s.T().Context(), []phase0.BLSPubKey{registered})
+		s.Require().ErrorContains(err, "signer is down")
+		s.Empty(removed)
+		client.AssertExpectations(s.T())
+	})
+
+	s.Run("UnreadableRecordRemovesNothing", func() {
+		rm, client, signerStore := setup()
+		client.On("ListValidators", mock.Anything).Return(remoteKeys, nil).Once()
+		s.Require().NoError(signerStore.db.Set(nil, signerStore.objPrefix(highestAttPrefix), leftover2[:], []byte("not SSZ")))
+
+		removed, err := rm.RemoveLeftoverShares(s.T().Context(), []phase0.BLSPubKey{registered})
+		s.Require().ErrorContains(err, leftover2.String())
+		s.Empty(removed)
+		client.AssertExpectations(s.T())
+	})
 }
 
 func (s *RemoteKeyManagerTestSuite) TestPublic() {
