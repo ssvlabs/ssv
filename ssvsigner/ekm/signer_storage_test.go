@@ -1,6 +1,7 @@
 package ekm
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/ssvlabs/ssv/ssvsigner/keys"
 )
 
 func _byteArray(input string) []byte {
@@ -49,6 +52,20 @@ func newFailingStorageForTest(t *testing.T) (Storage, error) {
 	db := &MockDatabase{}
 	db.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(nil, false, dbErr)
 	return NewSignerStorage(db, testBeaconConfig().Name, testLogger(t)), dbErr
+}
+
+// failDropPrefixDB fails to drop the prefixes that end with failing.
+type failDropPrefixDB struct {
+	*testDB
+	failing string
+	err     error
+}
+
+func (d *failDropPrefixDB) DropPrefix(prefix []byte) error {
+	if bytes.HasSuffix(prefix, []byte(d.failing)) {
+		return d.err
+	}
+	return d.testDB.DropPrefix(prefix)
 }
 
 func testWallet(t *testing.T) (core.Wallet, Storage, func()) {
@@ -365,11 +382,71 @@ func TestStorageUtilityFunctions(t *testing.T) {
 	})
 
 	t.Run("DropRegistryData", func(t *testing.T) {
-		_, signerStorage, done := testWallet(t)
-		defer done()
-
-		err := signerStorage.DropRegistryData()
+		logger := testLogger(t)
+		db, err := getBaseStorage(logger)
 		require.NoError(t, err)
+		defer db.Close()
+
+		initBLSTest()
+		operatorPrivateKey, err := keys.GeneratePrivateKey()
+		require.NoError(t, err)
+		addShare := func(km *LocalKeyManager, sk *bls.SecretKey) {
+			encrypted, err := operatorPrivateKey.Public().Encrypt([]byte(sk.SerializeToHexStr()))
+			require.NoError(t, err)
+			require.NoError(t, km.AddShare(t.Context(), encrypted, phase0.BLSPubKey(sk.GetPublicKey().Serialize())))
+		}
+
+		km, err := NewLocalKeyManager(logger, db, testBeaconConfig(), operatorPrivateKey)
+		require.NoError(t, err)
+		var addedBack, notAddedBack bls.SecretKey
+		addedBack.SetByCSPRNG()
+		notAddedBack.SetByCSPRNG()
+		addShare(km, &addedBack)
+		addShare(km, &notAddedBack)
+
+		signerStorage := NewSignerStorage(db, testBeaconConfig().Name, logger)
+		require.NoError(t, signerStorage.DropRegistryData())
+
+		accounts, err := signerStorage.ListAccounts()
+		require.NoError(t, err)
+		require.Empty(t, accounts)
+		_, err = signerStorage.OpenWallet()
+		require.ErrorIs(t, err, errWalletNotFound)
+		for _, sk := range []*bls.SecretKey{&addedBack, &notAddedBack} {
+			_, found, err := signerStorage.RetrieveHighestAttestation(sk.GetPublicKey().Serialize())
+			require.NoError(t, err)
+			require.True(t, found, "highest attestation is kept")
+			_, found, err = signerStorage.RetrieveHighestProposal(sk.GetPublicKey().Serialize())
+			require.NoError(t, err)
+			require.True(t, found, "highest proposal is kept")
+		}
+
+		// The key manager starts over with a new wallet, which lists only what is added back.
+		km, err = NewLocalKeyManager(logger, db, testBeaconConfig(), operatorPrivateKey)
+		require.NoError(t, err)
+		addShare(km, &addedBack)
+		_, err = km.wallet.AccountByPublicKey(addedBack.GetPublicKey().SerializeToHexStr())
+		require.NoError(t, err)
+		_, err = km.wallet.AccountByPublicKey(notAddedBack.GetPublicKey().SerializeToHexStr())
+		require.ErrorIs(t, err, hd.ErrAccountNotFound)
+	})
+
+	// Whichever drop fails, the wallet is still there: accounts that no wallet lists could never be removed.
+	t.Run("DropRegistryData failure keeps the wallet", func(t *testing.T) {
+		for _, failing := range []string{accountsPrefix, walletPrefix} {
+			t.Run(failing, func(t *testing.T) {
+				initBLSTest()
+				db := &failDropPrefixDB{testDB: newTestMemoryDB(), failing: failing, err: errors.New("drop failed")}
+				defer db.Close()
+
+				signerStorage := NewSignerStorage(db, testBeaconConfig().Name, testLogger(t))
+				require.NoError(t, signerStorage.SaveWallet(hd.NewWallet(&core.WalletContext{Storage: signerStorage})))
+
+				require.ErrorIs(t, signerStorage.DropRegistryData(), db.err)
+				_, err := signerStorage.OpenWallet()
+				require.NoError(t, err)
+			})
+		}
 	})
 
 	t.Run("SetEncryptionKey", func(t *testing.T) {

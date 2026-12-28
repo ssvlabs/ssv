@@ -70,6 +70,7 @@ func TestDropMovedRegistry(t *testing.T) {
 						require.NoError(t, nodeStorage.SaveConfig(nil, tt.config))
 					}
 					seedRegistry(t, nodeStorage)
+					createTestAccounts(t, opt.signerStorage(logger), 1)
 
 					completed := false
 					err = mt.migration.Run(t.Context(), logger, opt, []byte(mt.migration.Name), func(basedb.ReadWriter) error {
@@ -91,6 +92,9 @@ func TestDropMovedRegistry(t *testing.T) {
 						wantShares = 0
 					}
 					require.Len(t, nodeStorage.Shares().List(nil), wantShares)
+					accounts, err := opt.signerStorage(logger).ListAccounts()
+					require.NoError(t, err)
+					require.Len(t, accounts, wantShares, "share accounts")
 					_, found, err = nodeStorage.GetLastProcessedBlock(nil)
 					require.NoError(t, err)
 					require.Equal(t, !tt.wantDropped, found, "last processed block kept")

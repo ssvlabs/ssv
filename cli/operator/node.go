@@ -260,8 +260,9 @@ func newNode(
 		return nil, fmt.Errorf("failed to validate config: %w", err)
 	}
 
-	// Before anything reads the registry: one that was synced under another SSV fork schedule is
-	// dropped here and synced again from scratch by the event sync.
+	// Before anything reads the registry or opens the key manager's wallet: a registry that was synced
+	// under another SSV fork schedule is dropped here, with its share accounts, and synced again from
+	// scratch by the event sync.
 	if err := ensureRegistryForkSchedule(ctx, logger, networkConfig, nodeStorage, executionClient, true); err != nil {
 		return nil, err
 	}

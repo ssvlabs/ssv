@@ -2,15 +2,20 @@ package operator
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"math/big"
 	"testing"
 
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/ssvlabs/eth2-key-manager/wallets/hd"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/doppelganger"
+	"github.com/ssvlabs/ssv/ekmadapter"
 	"github.com/ssvlabs/ssv/eth/executionclient"
 	exporterconfig "github.com/ssvlabs/ssv/exporter/config"
 	"github.com/ssvlabs/ssv/hprobe"
@@ -19,6 +24,7 @@ import (
 	networkcommons "github.com/ssvlabs/ssv/network/commons"
 	"github.com/ssvlabs/ssv/networkconfig"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/ssvsigner/keys"
 	kv "github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
@@ -315,6 +321,68 @@ func Test_newNode_closesDBOnAssemblyFailure(t *testing.T) {
 	reopened, err := kv.New(zap.NewNop(), basedb.Options{Path: cfg.DBOptions.Path, Ctx: context.Background()})
 	require.NoError(t, err, "newNode must Close the db on assembly failure; a leaked handle keeps the badger dir locked")
 	require.NoError(t, reopened.Close())
+}
+
+// headersExecutionClient is a stubExecutionClient that serves block headers.
+type headersExecutionClient struct {
+	stubExecutionClient
+	*fakeHeaders
+}
+
+// Test_newNode_dropsShareAccountsWithStaleRegistry restarts a node on its kept database with another fork
+// schedule. newNode has to drop the registry's share accounts before it opens the key manager, whose wallet
+// would otherwise still list the dropped ones and save them again with the next share.
+func Test_newNode_dropsShareAccountsWithStaleRegistry(t *testing.T) {
+	const lastBlock = uint64(5_000)
+	logger := zap.NewNop()
+	operatorPrivKey, err := keys.GeneratePrivateKey()
+	require.NoError(t, err)
+	dbPath := t.TempDir()
+
+	// runNode starts a node on the database with the fork, runs f on it, and stops it.
+	runNode := func(fork *networkconfig.GlamsterdamFork, headers *fakeHeaders, f func(n *node, km *ekm.LocalKeyManager)) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		cfg := &config{}
+		cfg.OperatorPrivateKey = operatorPrivKey.Base64()
+		cfg.DBOptions.Path = dbPath
+		n, err := newNode(ctx, cfg, logger, resolved{mode: modeOperator, usingPrivKey: true},
+			sharePoPNetwork(fork, 560048), stubBeaconClient{}, headersExecutionClient{fakeHeaders: headers})
+		require.NoError(t, err)
+		f(n, n.keyManager.(*ekm.LocalKeyManager))
+		cancel()
+		require.NoError(t, n.close())
+	}
+
+	var dropped phase0.BLSPubKey
+	runNode(nil, &fakeHeaders{}, func(n *node, km *ekm.LocalKeyManager) {
+		dropped = addShare(t, km, operatorPrivKey.Public())
+		require.NoError(t, n.nodeStorage.SaveLastProcessedBlock(nil, new(big.Int).SetUint64(lastBlock)))
+	})
+
+	fork := &networkconfig.GlamsterdamFork{Epoch: 100}
+	forkStart := uint64(sharePoPNetwork(fork, 560048).EpochStartTime(fork.Epoch).Unix()) // #nosec G115 -- test value
+	runNode(fork, &fakeHeaders{timestamps: map[uint64]uint64{lastBlock: forkStart}}, func(n *node, km *ekm.LocalKeyManager) {
+		_, found, err := n.nodeStorage.GetLastProcessedBlock(nil)
+		require.NoError(t, err)
+		require.False(t, found, "the registry is dropped")
+		accounts, err := km.ListAccounts()
+		require.NoError(t, err)
+		require.Empty(t, accounts)
+		_, found, err = km.RetrieveHighestAttestation(dropped)
+		require.NoError(t, err)
+		require.True(t, found, "the slashing records are kept")
+
+		// The resync adds a share, which saves the wallet.
+		added := addShare(t, km, operatorPrivKey.Public())
+		requireSigns(t, km, added)
+		wallet, err := ekm.NewSignerStorage(ekmadapter.NewDatabaseAdapter(n.db), networkconfig.TestNetwork.Beacon.Name, logger).OpenWallet()
+		require.NoError(t, err)
+		_, err = wallet.AccountByPublicKey(hex.EncodeToString(dropped[:]))
+		require.ErrorIs(t, err, hd.ErrAccountNotFound, "the saved wallet must not list the dropped share")
+	})
 }
 
 // recordingP2PNetwork is a stub network.P2PNetwork that records Setup/Start instead of performing

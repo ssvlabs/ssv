@@ -23,11 +23,12 @@ type blockHeaders interface {
 // verdict than the configured one on a block it has processed is stale: with dropStale its data is
 // dropped, so that the event sync builds it again from the first block, and without it the call fails.
 //
-// The node calls it twice. First with dropStale, before anything has read the registry. Only the
-// registry is dropped (operatorstorage.DropRegistryData): the rest of the database, such as slashing
-// protection records, the p2p key and an exporter's duty history, isn't stale and stays. Then without
-// dropStale right before the event sync, where nothing is left to do unless the first call was skipped,
-// and where dropping would leave components holding what they read from the registry.
+// The node calls it twice. First with dropStale, before anything has read the registry or the key
+// manager's wallet. Only the registry and its share accounts are dropped
+// (operatorstorage.DropRegistryData): the rest of the database, such as slashing protection records, the
+// p2p key and an exporter's duty history, isn't stale and stays. Then without dropStale right before the
+// event sync, where nothing is left to do unless the first call was skipped, and where dropping would
+// leave components holding what they read from the registry.
 //
 // The registry records its schedule with every processed block (operatorstorage.RegistryForkSchedule).
 // Blocks processed by a version without the record, which includes every database from before it,
@@ -123,9 +124,10 @@ func ensureRegistryForkSchedule(
 				sp.upTo, ts, boundary)
 		}
 		logger.Warn("the registry was synced under another SSV Glamsterdam fork schedule, which can give "+
-			"different verdicts on validator registrations: dropping the registry data and syncing it again "+
-			"from scratch. The node runs no duties until the sync is done. Nothing else in the database is "+
-			"dropped (slashing protection records, the p2p key and an exporter's duty history stay)",
+			"different verdicts on validator registrations: dropping the registry data, including the share "+
+			"keys in the database, and syncing it again from scratch. The node runs no duties until the sync is "+
+			"done. Nothing else in the database is dropped (slashing protection records, the p2p key and an "+
+			"exporter's duty history stay)",
 			zap.Uint64("processed_up_to_block", sp.upTo),
 			zap.Uint64("block_timestamp", ts),
 			zap.String("processed_with_glamsterdam_fork", describeFork(sp.schedule.GlamsterdamEpoch)),
