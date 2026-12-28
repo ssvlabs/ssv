@@ -768,21 +768,25 @@ func buildDoppelganger(
 	return doppelganger.NoOpHandler{}
 }
 
-// logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot. The SSV fork is meant to
-// activate at the beacon Gloas epoch, but the two are configured separately (the SSV one in the
-// network config, the Gloas one by the beacon node). A mismatch gets a warning, not an error: the
-// SSV rules don't depend on Gloas.
+// logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot and warns if it doesn't match the
+// beacon node's Gloas fork: they are meant to coincide but are configured separately. A mismatch isn't
+// an error, since the SSV rules don't depend on Gloas.
 func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network) {
 	fork := networkConfig.SSV.Forks.Glamsterdam
+	gloasEpoch, _ := networkConfig.GloasForkEpoch()
 	if fork == nil {
 		logger.Debug("glamsterdam fork not scheduled")
+		if networkConfig.GloasScheduled() {
+			logger.Warn("SSV glamsterdam fork is not scheduled but the beacon node has a Gloas fork scheduled; they are meant to coincide",
+				zap.Uint64("gloas_epoch", uint64(gloasEpoch)))
+		}
 		return
 	}
 	logger.Info("glamsterdam fork scheduled",
 		fields.Epoch(fork.Epoch),
 		zap.Uint64("chain_id", networkConfig.ChainID),
 		zap.Strings("rules", []string{"share_pop", "gossip_msg_id_v2"}))
-	switch gloasEpoch, _ := networkConfig.GloasForkEpoch(); {
+	switch {
 	case !networkConfig.GloasScheduled():
 		logger.Warn("SSV glamsterdam fork is scheduled but the beacon node has no Gloas fork scheduled; they are meant to coincide",
 			zap.Uint64("glamsterdam_epoch", uint64(fork.Epoch)))

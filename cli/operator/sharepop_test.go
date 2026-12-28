@@ -181,9 +181,8 @@ func TestConnectExecutionClientChecksChainID(t *testing.T) {
 	}
 }
 
-// The Glamsterdam fork is logged once at boot, with its epoch and chain ID. An SSV fork epoch that
-// differs from the beacon node's Gloas epoch, or a beacon node with no Gloas scheduled, is a warning,
-// not an error.
+// The Glamsterdam fork is logged once at boot, with its epoch and chain ID. A mismatch with the beacon
+// node's Gloas fork is a warning, not an error: different epochs, or only one of the two scheduled.
 func TestLogGlamsterdamFork(t *testing.T) {
 	withGloas := func(gloas phase0.Epoch, fork *networkconfig.GlamsterdamFork) *networkconfig.Network {
 		n := networkconfig.TestNetworkWithGloas(gloas)
@@ -196,6 +195,7 @@ func TestLogGlamsterdamFork(t *testing.T) {
 	const (
 		differs = "SSV glamsterdam fork epoch differs from the beacon node's Gloas fork epoch; they are meant to coincide"
 		noGloas = "SSV glamsterdam fork is scheduled but the beacon node has no Gloas fork scheduled; they are meant to coincide"
+		noFork  = "SSV glamsterdam fork is not scheduled but the beacon node has a Gloas fork scheduled; they are meant to coincide"
 	)
 
 	testCases := []struct {
@@ -206,7 +206,11 @@ func TestLogGlamsterdamFork(t *testing.T) {
 		fields    map[string]any
 	}{
 		{name: "unscheduled", network: sharePoPNetwork(nil, 0)},
-		{name: "unscheduled with Gloas", network: withGloas(100, nil)},
+		{name: "unscheduled, Gloas unscheduled (far future)", network: withGloas(networkconfig.FarFutureEpoch, nil)},
+		{
+			name: "unscheduled with Gloas", network: withGloas(100, nil),
+			warning: noFork, fields: map[string]any{"gloas_epoch": uint64(100)},
+		},
 		{name: "same epoch", network: withGloas(100, &networkconfig.GlamsterdamFork{Epoch: 100}), scheduled: true},
 		{
 			name: "different epoch", network: withGloas(101, &networkconfig.GlamsterdamFork{Epoch: 100}), scheduled: true,
@@ -227,17 +231,17 @@ func TestLogGlamsterdamFork(t *testing.T) {
 			logGlamsterdamFork(zap.New(core), tc.network)
 
 			scheduled := logs.FilterMessage("glamsterdam fork scheduled").All()
-			warnings := logs.FilterLevelExact(zapcore.WarnLevel).All()
-			if !tc.scheduled {
+			if tc.scheduled {
+				require.Len(t, scheduled, 1)
+				require.Equal(t, zapcore.InfoLevel, scheduled[0].Level)
+				require.Equal(t, uint64(100), scheduled[0].ContextMap()["epoch"])
+				require.Equal(t, uint64(560048), scheduled[0].ContextMap()["chain_id"])
+			} else {
 				require.Empty(t, scheduled)
 				require.Len(t, logs.FilterMessage("glamsterdam fork not scheduled").All(), 1)
-				require.Empty(t, warnings)
-				return
 			}
-			require.Len(t, scheduled, 1)
-			require.Equal(t, zapcore.InfoLevel, scheduled[0].Level)
-			require.Equal(t, uint64(100), scheduled[0].ContextMap()["epoch"])
-			require.Equal(t, uint64(560048), scheduled[0].ContextMap()["chain_id"])
+
+			warnings := logs.FilterLevelExact(zapcore.WarnLevel).All()
 			if tc.warning == "" {
 				require.Empty(t, warnings)
 				return
