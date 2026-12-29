@@ -382,9 +382,7 @@ func (eh *EventHandler) validatorAddedEventToShare(
 			return nil, nil, fmt.Errorf("could not get operator data: %w", err)
 		}
 		if !found {
-			return nil, nil, &MalformedEventError{
-				Err: fmt.Errorf("operator data not found: %w", err),
-			}
+			return nil, nil, &MalformedEventError{Err: ErrOperatorDataNotFound}
 		}
 
 		shareMembers = append(shareMembers, &spectypes.ShareMember{

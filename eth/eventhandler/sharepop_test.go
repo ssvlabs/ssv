@@ -16,8 +16,6 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/herumi/bls-eth-go-binary/bls"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
@@ -467,20 +465,11 @@ func TestHandleValidatorAddedSharePoPInconsistentShares(t *testing.T) {
 	net := popTestNetwork()
 	eh, ops, _ := setupValidatorAddedTestWithNetwork(t, ctx, net)
 
-	// The shares are a split of one key, the event declares another, with a valid σ under it.
 	splitValidator, err := createNewValidator(ops)
 	require.NoError(t, err)
 	const nonce = 0
-	sharesData, err := generateSharesData(splitValidator, ops, testAddr, nonce)
-	require.NoError(t, err)
-	declared := &bls.SecretKey{}
-	declared.SetByCSPRNG()
-	msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", testAddr.String(), nonce)))
-	copy(sharesData[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
-
 	event := validatorAddedEvent(t, splitValidator, ops, testAddr, nonce)
-	event.PublicKey = declared.GetPublicKey().Serialize()
-	event.Shares = sharesData
+	declareAnotherKey(event, nonce)
 	event.Shares = withPoP(t, splitValidator, event, popRegistration(net, event, nonce))
 	inBlockAt(net, event, popTestForkEpoch, 0)
 
@@ -530,12 +519,7 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 		{
 			name: "share keys of another validator key",
 			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
-				// The event declares another validator key, with a valid registration signature under it.
-				declared := &bls.SecretKey{}
-				declared.SetByCSPRNG()
-				event.PublicKey = declared.GetPublicKey().Serialize()
-				msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", event.Owner.String(), nonce)))
-				copy(event.Shares[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
+				declareAnotherKey(event, nonce)
 				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
 			},
 			wantMsgs: []string{"malformed event: invalid share public keys"},

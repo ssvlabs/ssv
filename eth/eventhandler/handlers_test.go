@@ -175,28 +175,13 @@ func TestHandleValidatorAddedOwnShareMismatchIsMalformed(t *testing.T) {
 // share save, and the owner's nonce must still advance.
 func TestHandleValidatorAddedInconsistentSharesIsMalformed(t *testing.T) {
 	ctx := context.Background()
-	eh, ops, operatorIDs := setupValidatorAddedTest(t, ctx)
+	eh, ops, _ := setupValidatorAddedTest(t, ctx)
 
-	// The shares are a split of one validator key.
 	splitValidator, err := createNewValidator(ops)
 	require.NoError(t, err)
 	const nonce = 0
-	sharesData, err := generateSharesData(splitValidator, ops, testAddr, nonce)
-	require.NoError(t, err)
-
-	// The event declares a different validator key. Replace the signature prefix with its signature
-	// over owner:nonce, so that only the share public keys are inconsistent with it.
-	declaredValidator := &bls.SecretKey{}
-	declaredValidator.SetByCSPRNG()
-	msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", testAddr.String(), nonce)))
-	copy(sharesData[:phase0.SignatureLength], declaredValidator.Sign(string(msgHash)).Serialize())
-
-	event := &contract.ContractValidatorAdded{
-		Owner:       testAddr,
-		OperatorIds: operatorIDs,
-		PublicKey:   declaredValidator.GetPublicKey().Serialize(),
-		Shares:      sharesData,
-	}
+	event := validatorAddedEvent(t, splitValidator, ops, testAddr, nonce)
+	declareAnotherKey(event, nonce)
 
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
@@ -866,6 +851,16 @@ func validatorAddedEvent(t *testing.T, vd *testValidatorData, ops []*testOperato
 		PublicKey:   vd.masterPubKey.Serialize(),
 		Shares:      sharesData,
 	}
+}
+
+// declareAnotherKey replaces event's validator key with a fresh one and re-signs the registration at nonce with
+// it. The shares still split the old key.
+func declareAnotherKey(event *contract.ContractValidatorAdded, nonce int) {
+	declared := &bls.SecretKey{}
+	declared.SetByCSPRNG()
+	event.PublicKey = declared.GetPublicKey().Serialize()
+	msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", event.Owner.String(), nonce)))
+	copy(event.Shares[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
 }
 
 // storeShare saves the share that owner's registration of vd on ops creates, without handleValidatorAdded's

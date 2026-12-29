@@ -780,9 +780,9 @@ func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network
 		fields.Epoch(fork.Epoch),
 		zap.Uint64("chain_id", networkConfig.ChainID),
 		zap.Strings("rules", []string{"share_pop", "gossip_msg_id_v2"}))
-	// The SSV fork is meant to activate with the beacon chain's Gloas fork, but the SSV one comes from the
-	// network config and the Gloas one from the beacon node. A mismatch is a config mistake worth a loud
-	// line, not a fatal one: the SSV rules don't depend on Gloas.
+	// The SSV fork is meant to activate with the beacon chain's Gloas fork, but its epoch comes from the network
+	// config and the Gloas epoch from the beacon node. A mismatch is a config mistake: worth a warning, but not
+	// fatal, since the SSV rules don't depend on Gloas.
 	switch gloasEpoch, _ := networkConfig.GloasForkEpoch(); {
 	case !networkConfig.GloasScheduled():
 		logger.Warn("SSV glamsterdam fork is scheduled but the beacon node has no Gloas fork scheduled; they are meant to coincide",
