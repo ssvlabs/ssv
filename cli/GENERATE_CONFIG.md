@@ -47,7 +47,7 @@ The `generate-config` command allows you to generate a YAML configuration file b
 
 **Note:** The SSV Glamsterdam fork is meant to activate at the chain's Gloas fork epoch, but the node doesn't pick that epoch up from the beacon node. On a chain with Gloas scheduled, set `--ssv-glamsterdam-fork-epoch` to the Gloas fork epoch and `--ssv-chain-id` to the execution-layer chain ID, with the same values on every node. With the fork scheduled, the node refuses to start if its execution client reports a different chain ID.
 
-**Note:** A custom network should have its own `--ssv-network-name`, the same on every node. The name is part of the gossip topics from the Boole fork on, and it keeps a node from starting on another network's database.
+**Note:** A custom network should have its own `--ssv-network-name`, the same on every node. The name is part of the gossip topics from the Boole fork on, so it can't contain a slash, and it keeps a node from starting on another network's database.
 
 ## Examples
 

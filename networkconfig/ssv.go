@@ -40,7 +40,8 @@ func SSVConfigByName(name string) (*SSV, error) {
 type SSV struct {
 	// Name identifies the SSV network. Unlike Beacon.Name, it tells apart networks on the same beacon chain
 	// (e.g. holesky and holesky-stage): a node refuses to start on a database created under another name.
-	// From the Boole fork on it's also part of the gossip topics, so every node must use the same one.
+	// From the Boole fork on it's also part of the gossip topics, so every node must use the same one and it
+	// can't contain a slash.
 	Name string
 	// DomainType is the domain type currently active on the network. It's advertised in
 	// the primary ENR entry and domain-separates SSV message signatures between networks.

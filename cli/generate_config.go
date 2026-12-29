@@ -118,6 +118,10 @@ var generateConfigCmd = &cobra.Command{
 
 // networkFromFlags builds the network config from the --ssv-* flags.
 func networkFromFlags() (*networkconfig.SSV, error) {
+	// Refused even with the Boole fork unscheduled: renaming the network later means a new database.
+	if strings.Contains(ssvNetworkName, "/") {
+		return nil, fmt.Errorf("invalid --ssv-network-name: %q contains a slash", ssvNetworkName)
+	}
 	domain, err := decodeHex(ssvDomain, 4)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --ssv-domain: %w", err)

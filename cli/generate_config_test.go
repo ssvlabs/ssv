@@ -34,13 +34,14 @@ func runGenerateConfig(t *testing.T, flags ...string) SSVConfig {
 }
 
 // parseFlags parses the flags as on the command line. They are package variables, which keep the values of
-// an earlier run, so all of them are first set back to their defaults.
+// an earlier run, so all of them are first reset, as if none had been passed.
 func parseFlags(t *testing.T, flags ...string) {
 	t.Helper()
 
 	for _, name := range flagNames() {
 		flag := generateConfigCmd.Flag(name)
 		require.NoError(t, flag.Value.Set(flag.DefValue))
+		flag.Changed = false
 	}
 	require.NoError(t, generateConfigCmd.ParseFlags(flags))
 }
@@ -67,6 +68,11 @@ func TestGenerateConfigDefaults(t *testing.T) {
 	want.TotalEthereumValidators = 0
 
 	require.Equal(t, want.String(), runGenerateConfig(t).SSV.CustomNetwork.String())
+}
+
+// An empty name keeps a database usable that was created before generated networks had one.
+func TestGenerateConfigEmptyNetworkName(t *testing.T) {
+	require.Empty(t, runGenerateConfig(t, "--ssv-network-name=").SSV.CustomNetwork.Name)
 }
 
 func TestGenerateConfigForkOverrides(t *testing.T) {
@@ -127,6 +133,7 @@ func TestGenerateConfigInvalidFlags(t *testing.T) {
 		flag    string
 		wantErr string
 	}{
+		{"--ssv-network-name=dev/net", `invalid --ssv-network-name: "dev/net" contains a slash`},
 		{"--ssv-domain=0x123456", "invalid --ssv-domain: expected 4 bytes, got 3"},
 		{"--ssv-next-domain=0x1234567890", "invalid --ssv-next-domain: expected 4 bytes, got 5"},
 		{"--ssv-registry-contract-addr=0x1234", "invalid --ssv-registry-contract-addr: expected 20 bytes, got 2"},
@@ -158,6 +165,8 @@ func TestGenerateConfigGuide(t *testing.T) {
 	for _, example := range submatches("(?s)\nssvnode generate-config (.*?)\n```", guide) {
 		flags := strings.Fields(strings.NewReplacer("\\\n", "", `"`, "").Replace(example))
 		generated = runGenerateConfig(t, flags...)
+		// runGenerateConfig skips this check, which the command makes before it runs.
+		require.NoError(t, generateConfigCmd.ValidateRequiredFlags())
 	}
 
 	shown := submatches("(?s)```yaml\n(.*?)```", guide)
