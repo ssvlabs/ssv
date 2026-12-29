@@ -20,6 +20,7 @@ import (
 	"github.com/jellydator/ttlcache/v3"
 	specqbft "github.com/ssvlabs/ssv-spec/qbft"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
+	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
@@ -31,6 +32,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner/keys"
 
 	"github.com/ssvlabs/ssv/beacon/goclient"
+	"github.com/ssvlabs/ssv/doppelganger"
 	ibftstorage "github.com/ssvlabs/ssv/ibft/storage"
 	"github.com/ssvlabs/ssv/network"
 	"github.com/ssvlabs/ssv/networkconfig"
@@ -49,6 +51,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/queue"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/validator"
+	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
@@ -2159,11 +2162,87 @@ func (gasLimitTestBeacon) ProposerDutiesDependentRoot(context.Context, phase0.Ep
 	return phase0.Root{0x01}, nil
 }
 
-// fixedFeeRecipientStore serves the same fee recipient for every validator registration.
+// fixedFeeRecipientStore serves the same current fee recipient for every validator.
 type fixedFeeRecipientStore struct{ registrystorage.ValidatorStore }
 
 func (fixedFeeRecipientStore) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
 	return bellatrix.ExecutionAddress{0xb2}, nil
+}
+
+// emptySigner signs every object with an empty signature, and reports no block as slashable.
+type emptySigner struct{ unslashableSigner }
+
+func (emptySigner) SignBeaconObject(
+	context.Context,
+	spectypes.HashRoot,
+	phase0.Domain,
+	phase0.BLSPubKey,
+	phase0.Slot,
+	phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	return make(spectypes.Signature, phase0.SignatureLength), phase0.Root{}, nil
+}
+
+// selfBuildBeacon answers every Gloas produce with a self-build whose payload pays feeRecipient.
+type selfBuildBeacon struct {
+	beacon.BeaconNode
+	feeRecipient bellatrix.ExecutionAddress
+}
+
+func (b selfBuildBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, _, _ []byte, _ *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+	return &gloas.ProducedBlock{
+		Block: gloas.TestingBeaconBlock(slot),
+		Envelope: &gloas.ProducedEnvelope{
+			Envelope: &gloas.ExecutionPayloadEnvelope{Payload: &gloas.ExecutionPayload{FeeRecipient: b.feeRecipient}},
+		},
+	}, nil
+}
+
+// SetupRunners gives the proposer runner both addresses a Gloas self-build may pay: the owner's fee recipient as of the
+// slot's cutoff, and the current one. A self-build paying neither is logged with both, and still proposed.
+func TestSetupRunnersSelfBuildFeeRecipient(t *testing.T) {
+	netCfg := networkconfig.TestNetworkWithGloas(0)
+	duty := ssvtestingutils.TestingProposerDutyV(networkconfig.DataVersionGloas)
+	keySet := spectestingutils.Testing4SharesSet()
+	owner := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	share := &types.SSVShare{Share: *spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex), OwnerAddress: owner}
+	atCutoff, paid := bellatrix.ExecutionAddress{0xa1}, bellatrix.ExecutionAddress{0xc3}
+	recipients := &recordingFeeRecipients{addr: atCutoff}
+	options := &validator.CommonOptions{
+		NetworkConfig:       netCfg,
+		Network:             protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1]),
+		Beacon:              selfBuildBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), feeRecipient: paid},
+		Signer:              emptySigner{},
+		OperatorSigner:      spectestingutils.NewOperatorSigner(keySet, 1),
+		DoppelgangerHandler: doppelganger.NoOpHandler{},
+		FeeRecipients:       recipients,
+	}
+
+	runners, err := SetupRunners(t.Context(), share, spectestingutils.TestingCommitteeMember(keySet), nil, fixedFeeRecipientStore{}, options)
+	require.NoError(t, err)
+	proposerRunner, ok := runners[spectypes.RoleProposer].(*runner.ProposerRunner)
+	require.True(t, ok, "expected *runner.ProposerRunner")
+	proposerRunner.SetQBFTRoundTimerF(func(context.Context, *zap.Logger, phase0.Slot) ssv.QBFTRoundTimer {
+		return roundtimer.NewTestingTimer()
+	})
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	logger := zap.New(core)
+	require.NoError(t, proposerRunner.StartNewDuty(t.Context(), logger, duty, keySet.Threshold))
+	for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
+		msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, networkconfig.DataVersionGloas)
+		require.NoError(t, proposerRunner.ProcessPreConsensus(t.Context(), logger, msg))
+	}
+
+	require.NotNil(t, proposerRunner.State.RunningInstance, "no instance started")
+	cutoff := netCfg.ProposerPreferencesFeeRecipientCutoff(netCfg.EstimatedEpochAtSlot(duty.Slot))
+	require.Equal(t, []feeRecipientAsk{{owner: owner, cutoff: cutoff}}, recipients.asks)
+	current, err := fixedFeeRecipientStore{}.GetFeeRecipient(share.ValidatorPubKey)
+	require.NoError(t, err)
+	warned := logs.FilterMessageSnippet("fee recipient").All()
+	require.Len(t, warned, 1)
+	require.Equal(t, fmt.Sprintf("%x", paid), warned[0].ContextMap()["fee_recipient"])
+	require.Equal(t, fmt.Sprintf("%x", []bellatrix.ExecutionAddress{atCutoff, current}), warned[0].ContextMap()["expected_fee_recipients"])
 }
 
 // SetupRunners gives each side of the Gloas fork its own gas-limit setting: validator registrations sign

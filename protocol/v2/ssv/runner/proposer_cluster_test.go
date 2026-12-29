@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -81,6 +82,9 @@ func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, conten
 	return b.envelopeErr
 }
 
+// clusterFeeRecipients gives every operator the validator's fee recipient, which the cluster's blocks pay.
+var clusterFeeRecipients = fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient}
+
 // newClusterBeacon is a beacon node whose self-build produce differs from every other seed's: the block's
 // graffiti and the payload's block number both carry seed, so block roots and envelope roots differ.
 func newClusterBeacon(t *testing.T, seed byte) *clusterBeacon {
@@ -94,7 +98,7 @@ func newClusterBeacon(t *testing.T, seed byte) *clusterBeacon {
 		block:      block,
 		envelope: &gloas.ProducedEnvelope{
 			Envelope: &gloas.ExecutionPayloadEnvelope{
-				Payload:               &gloas.ExecutionPayload{BlockNumber: 100 + uint64(seed)},
+				Payload:               &gloas.ExecutionPayload{BlockNumber: 100 + uint64(seed), FeeRecipient: clusterFeeRecipients.addr},
 				ExecutionRequests:     &gloas.ExecutionRequests{},
 				BuilderIndex:          gloas.BuilderIndexSelfBuild,
 				BeaconBlockRoot:       blockRoot,
@@ -106,12 +110,12 @@ func newClusterBeacon(t *testing.T, seed byte) *clusterBeacon {
 	}
 }
 
-// newClusterExternalBidBeacon is a beacon node whose produce is an external builder's bid: no envelope. The bid
-// pays the zero address, the fee recipient newProposerCluster's value check expects.
+// newClusterExternalBidBeacon is a beacon node whose produce is an external builder's bid: no envelope.
 func newClusterExternalBidBeacon(seed byte) *clusterBeacon {
 	block := gloas.TestingBeaconBlock(clusterSlot)
 	block.Body.Graffiti[0] = seed
-	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = 5
+	bid := block.Body.SignedExecutionPayloadBid.Message
+	bid.BuilderIndex, bid.FeeRecipient = 5, clusterFeeRecipients.addr
 	return &clusterBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), block: block}
 }
 
@@ -211,8 +215,11 @@ func newProposerCluster(t *testing.T, beacons []*clusterBeacon, remote ...specty
 			QBFTController:      controller,
 			DoppelgangerHandler: clusterDoppelganger{},
 			ValCheck: ssv.NewProposerChecker(km, cfg.Beacon, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
-				spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey), nil, fixedFeeRecipientProvider{}),
+				spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey), nil, clusterFeeRecipients),
 			Graffiti: []byte("graffiti"),
+
+			CutoffFeeRecipientProvider: clusterFeeRecipients,
+			FeeRecipientProvider:       clusterFeeRecipients,
 		})
 		require.NoError(t, err)
 		r := runnerIface.(*ProposerRunner)
@@ -448,13 +455,18 @@ func (c *proposerCluster) requireLogsAfterSlot(t *testing.T, want map[spectypes.
 	time.Sleep(time.Until(c.cfg.SlotStartTime(clusterSlot+1)) + time.Second)
 	synctest.Wait()
 	for _, id := range ids {
-		entries := c.op(id).logs.Filter(func(e observer.LoggedEntry) bool { return e.Level >= zapcore.WarnLevel }).All()
-		got := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			got = append(got, entry.Level.String()+" "+entry.Message)
-		}
-		require.ElementsMatch(t, want[id], got, "operator %d's logs at Warn or above", id)
+		require.ElementsMatch(t, want[id], problemLogs(c.op(id).logs), "operator %d's logs at Warn or above", id)
 	}
+}
+
+// problemLogs returns what was logged at Warn or above, in order, each entry as atWarn and atError write it.
+func problemLogs(logs *observer.ObservedLogs) []string {
+	entries := logs.Filter(func(e observer.LoggedEntry) bool { return e.Level >= zapcore.WarnLevel }).All()
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Level.String()+" "+entry.Message)
+	}
+	return got
 }
 
 // requireOwnBlockWarning checks o's one own-block warning and whether it reports the payload root as matching.
@@ -575,6 +587,31 @@ func TestProposerClusterGloasEnvelopeOneBeaconNodePerOperator(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A self-built payload that pays the zero address costs the validator the block's fees and nothing more: the cluster
+// decides the block, submits it and reveals the payload as ever. Only the operator that built it logs an Error.
+func TestProposerClusterGloasSelfBuildPaysZeroAddress(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		const builder = spectypes.OperatorID(2)
+		beacons := ownBeacons(t)
+		beacons[builder-1].envelope.Envelope.Payload.FeeRecipient = bellatrix.ExecutionAddress{}
+		cluster := newProposerCluster(t, beacons)
+		cluster.startAndProduce(t)
+		value := cluster.decide(t, builder)
+		cluster.deliverAll(t)
+
+		for _, o := range cluster.operators {
+			o.requireNoPostErrors(t)
+			require.True(t, o.runner.State.Succeeded, "operator %d's duty", o.id)
+			require.Len(t, o.beacon.blocks, 1, "operator %d submits the decided block once", o.id)
+			requireClusterSameRoot(t, value.Block, o.beacon.blocks[0].Message)
+		}
+		require.Equal(t, 1, cluster.totalEnvelopes(), "exactly one envelope published across the cluster")
+		require.Len(t, cluster.op(builder).beacon.envelopes, 1)
+		cluster.verifyEnvelopeSignature(t, cluster.op(builder).beacon.envelopes[0], value)
+		cluster.requireLogsAfterSlot(t, map[spectypes.OperatorID][]string{builder: {atError(missingFeeRecipientLog)}}, 1, 2, 3, 4)
+	})
 }
 
 // The builder reconstructs the envelope signature from whichever quorum reaches it first: three non-builders'
