@@ -181,16 +181,13 @@ func init() {
 		metrics.RegisterBaseline(failedSubmissionCounter, observability.BeaconRoleAttribute(role))
 	}
 
-	// Everything about block proposals is rare, successes included.
-	for _, outcome := range []dutyOutcome{
-		dutyOutcomeSucceeded,
-		dutyOutcomeFailed,
-		dutyOutcomeStuck,
-		dutyOutcomeNoQuorum,
-		dutyOutcomeNotPublished,
-	} {
-		metrics.RegisterBaseline(dutyOutcomeCounter, dutyOutcomeAttributes(spectypes.RoleProposer, outcome)...)
+	for role, outcomes := range dutyOutcomesByRole {
+		for _, outcome := range outcomes {
+			metrics.RegisterBaseline(dutyOutcomeCounter, dutyOutcomeAttributes(role, outcome)...)
+		}
 	}
+
+	// Everything about block proposals is rare, successes included.
 	for _, source := range []proposalBuildSource{buildSourceBuilder, buildSourceLocal} {
 		metrics.RegisterBaseline(proposalBuildSourceCounter, observability.BuildSourceAttribute(string(source)))
 	}

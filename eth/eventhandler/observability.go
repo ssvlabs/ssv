@@ -49,6 +49,7 @@ func init() {
 		FeeRecipientAddressUpdated,
 		ValidatorExited,
 	} {
+		metrics.RegisterBaseline(eventsProcessSuccessCounter, eventNameAttribute(eventName))
 		metrics.RegisterBaseline(eventsProcessFailureCounter, eventNameAttribute(eventName))
 	}
 }

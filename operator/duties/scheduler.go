@@ -213,6 +213,10 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to listen to head events: %w", err)
 	}
 
+	if !s.exporterMode { // an exporter executes no duties
+		startDutiesScheduledCounter(s.ctx)
+	}
+
 	indicesChangeFeed := NewEventFeed[struct{}]()
 	reorgEventsFeed := NewEventFeed[ReorgEvent]()
 

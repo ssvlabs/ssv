@@ -36,6 +36,25 @@ var (
 			metric.WithDescription("total number of duties scheduled for execution")))
 )
 
+// startDutiesScheduledCounter starts the scheduled-duty counter at zero for every runner role (see
+// metrics.RegisterBaseline). The scheduler calls it when it starts, not earlier: the time the node takes to
+// start isn't time without duties.
+func startDutiesScheduledCounter(ctx context.Context) {
+	for _, role := range []types.RunnerRole{
+		types.RoleCommittee,
+		types.RoleAggregatorCommittee,
+		types.RoleProposer,
+		types.RoleProposerPreferences,
+		types.RolePTCAttester,
+		types.RoleVoluntaryExit,
+		ssvtypes.RoleAggregator,
+		ssvtypes.RoleSyncCommitteeContribution,
+		ssvtypes.RoleValidatorRegistration,
+	} {
+		dutiesScheduledCounter.Add(ctx, 0, metric.WithAttributes(observability.RunnerRoleAttribute(role)))
+	}
+}
+
 // recordDutyScheduled bumps the per-role scheduled-duty counter and, when
 // meaningful, records a slot-delay histogram point. For roles where
 // duty.Slot is not the intended execution slot (see dutySlotIsExecutionSlot),

@@ -370,6 +370,20 @@ const (
 	dutyOutcomeNotPublished dutyOutcome = "not_published" // couldn't submit a decided pre-Gloas block another operator's beacon node produced (expected)
 )
 
+// dutyOutcomesByRole lists the outcomes the duties of each runner role can have, for their metric series to
+// start at zero (see metrics.RegisterBaseline).
+var dutyOutcomesByRole = map[spectypes.RunnerRole][]dutyOutcome{
+	spectypes.RoleCommittee:                {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeStuck},
+	spectypes.RoleAggregatorCommittee:      {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeStuck},
+	ssvtypes.RoleAggregator:                {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeStuck},
+	ssvtypes.RoleSyncCommitteeContribution: {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeStuck},
+	spectypes.RoleProposerPreferences:      {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeStuck},
+	spectypes.RolePTCAttester:              {dutyOutcomeSucceeded, dutyOutcomeNotRequired, dutyOutcomeFailed, dutyOutcomeNoQuorum},
+	spectypes.RoleProposer:                 {dutyOutcomeSucceeded, dutyOutcomeNotPublished, dutyOutcomeFailed, dutyOutcomeStuck},
+	spectypes.RoleVoluntaryExit:            {dutyOutcomeSucceeded, dutyOutcomeFailed, dutyOutcomeStuck},
+	ssvtypes.RoleValidatorRegistration:     {dutyOutcomeSucceeded, dutyOutcomeFailed, dutyOutcomeStuck},
+}
+
 // dutyConclusion is handed by a marker (markDutySucceeded / markDutyNotRequired / markDutyFailed /
 // markDutyNotPublished) to the duty's watcher (watchDutyOutcome), which reports it.
 type dutyConclusion struct {
