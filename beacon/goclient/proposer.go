@@ -22,6 +22,8 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ssz "github.com/ferranbt/fastssz"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
+	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/observability/log/fields"
@@ -91,24 +93,26 @@ func (gc *GoClient) GetBeaconBlock(
 	copy(graffiti[:], graffitiBytes[:])
 
 	var beaconBlock *api.VersionedProposal
+	var clientAddr string // the beacon node beaconBlock comes from
 	var err error
 
 	// For single client, use direct call to avoid multi-client overhead
 	if len(gc.clients) == 1 {
+		clientAddr = gc.clients[0].Address()
 		beaconBlock, err = gc.fetchProposal(ctx, gc.clients[0], slot, sig, graffiti)
 		if err != nil {
 			return nil, nil, err
 		}
 	} else {
 		// For multiple clients, race them in parallel for the fastest response
-		beaconBlock, err = gc.getProposalParallel(ctx, logger, slot, sig, graffiti)
+		beaconBlock, clientAddr, err = gc.getProposalParallel(ctx, logger, slot, sig, graffiti)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 
 	// Verify proposal parent root against cached HeadEvent (observability only).
-	gc.verifyProposalParent(ctx, logger, slot, beaconBlock)
+	gc.verifyProposalParent(ctx, logger, slot, beaconBlock, clientAddr)
 
 	// Check and log if fee recipient is missing (for both single and multi-client paths)
 	feeRecipient, err := beaconBlock.FeeRecipient()
@@ -150,7 +154,8 @@ func (gc *GoClient) GetBeaconBlock(
 }
 
 // getProposalParallel races all beacon nodes and collects proposals for a short time
-// and returns the best one according to our score function.
+// and returns the best one according to our score function, with the address of the
+// beacon node it comes from.
 // If no valid proposals are collected in this time it returns the first valid one
 // it sees.
 //
@@ -175,7 +180,7 @@ func (gc *GoClient) getProposalParallel(
 	slot phase0.Slot,
 	sig phase0.BLSSignature,
 	graffiti [32]byte,
-) (*api.VersionedProposal, error) {
+) (*api.VersionedProposal, string, error) {
 	// Create a context for the collection period - during this time we gather
 	// proposals from multiple beacon nodes to select the best one.
 	// After this expires, we return the best seen so far or wait for the first valid one.
@@ -269,7 +274,7 @@ collect:
 			fields.Slot(slot),
 		)
 
-		return bestProposal, nil
+		return bestProposal, bestClient, nil
 	}
 
 	logger.Debug("did not receive any valid proposals during the collection period",
@@ -299,18 +304,18 @@ collect:
 				zap.Bool("blinded", res.proposal.Blinded),
 				fields.Slot(slot),
 			)
-			return res.proposal, nil
+			return res.proposal, res.client, nil
 
 		case <-ctx.Done():
 			// Parent context canceled
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		}
 	}
 
 	if errs == nil {
-		return nil, fmt.Errorf("all %d clients failed to get proposal for slot %d", len(gc.clients), slot)
+		return nil, "", fmt.Errorf("all %d clients failed to get proposal for slot %d", len(gc.clients), slot)
 	}
-	return nil, fmt.Errorf("all %d clients failed to get proposal for slot %d, encountered errors: %w", len(gc.clients), slot, errs)
+	return nil, "", fmt.Errorf("all %d clients failed to get proposal for slot %d, encountered errors: %w", len(gc.clients), slot, errs)
 }
 
 // scoreProposal computes a score for a beacon proposal.
@@ -322,15 +327,21 @@ func (gc *GoClient) scoreProposal(
 	return score
 }
 
-// verifyProposalParent checks the proposal's parent root against cached HeadEvent.
-// This is observability only - no re-fetch, just metrics and logging.
+// verifyProposalParent checks the parent root of the proposal from the beacon node at clientAddr against cached
+// HeadEvent. This is observability only - no re-fetch, just metrics and logging.
 func (gc *GoClient) verifyProposalParent(
 	ctx context.Context,
 	logger *zap.Logger,
 	slot phase0.Slot,
 	proposal *api.VersionedProposal,
+	clientAddr string,
 ) {
-	proposalParentVerifyCounter.Add(ctx, 1)
+	if slot == 0 {
+		return // the genesis block has no parent
+	}
+
+	clientAttr := metric.WithAttributes(semconv.ServerAddress(clientAddr))
+	proposalParentVerifyCounter.Add(ctx, 1, clientAttr)
 
 	parentRoot, err := proposal.ParentRoot()
 	if err != nil {
@@ -342,18 +353,20 @@ func (gc *GoClient) verifyProposalParent(
 	parentSlot := slot - 1
 	item := gc.headCache.Get(parentSlot)
 	if item == nil {
-		proposalParentCacheMissCounter.Add(ctx, 1)
+		proposalParentCacheMissCounter.Add(ctx, 1, clientAttr)
 		return
 	}
 	expectedRoot := item.Value()
 
 	if parentRoot == expectedRoot {
-		proposalParentMatchCounter.Add(ctx, 1)
+		proposalParentMatchCounter.Add(ctx, 1, clientAttr)
 		return
 	}
 
-	proposalParentMismatchCounter.Add(ctx, 1)
-	logger.Warn("proposal parent root mismatch detected",
+	proposalParentMismatchCounter.Add(ctx, 1, clientAttr)
+	// Not a warning: it mostly happens while the chain resolves a fork, and the operator can't act on it.
+	logger.Info("proposal parent root mismatch detected",
+		zap.String("client", clientAddr),
 		fields.Slot(slot),
 		zap.Uint64("parent_slot", uint64(parentSlot)),
 		zap.Stringer("expected_root", expectedRoot),

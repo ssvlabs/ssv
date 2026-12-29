@@ -131,6 +131,27 @@ var (
 			metric.WithDescription("proposal parent root did not match cached HeadEvent")))
 )
 
+func init() {
+	metrics.RegisterBaseline(attestationDataHeadCacheMissCounter)
+	metrics.RegisterBaseline(attestationDataHeadMismatchCounter)
+	metrics.RegisterBaseline(attestationDataRefetchSuccessCounter)
+	metrics.RegisterBaseline(attestationDataRefetchFailedCounter)
+	metrics.RegisterBaseline(attestationDataRefetchStillMismatchCounter)
+	metrics.RegisterBaseline(attestationDataRefetchSkippedCounter)
+}
+
+// startProposalParentCounters starts the proposal parent counters at zero for every beacon node (see
+// metrics.RegisterBaseline).
+func startProposalParentCounters(ctx context.Context, clients []Client) {
+	for _, client := range clients {
+		clientAttr := metric.WithAttributes(semconv.ServerAddress(client.Address()))
+		proposalParentVerifyCounter.Add(ctx, 0, clientAttr)
+		proposalParentMatchCounter.Add(ctx, 0, clientAttr)
+		proposalParentCacheMissCounter.Add(ctx, 0, clientAttr)
+		proposalParentMismatchCounter.Add(ctx, 0, clientAttr)
+	}
+}
+
 func recordRequest(
 	ctx context.Context,
 	logger *zap.Logger,
