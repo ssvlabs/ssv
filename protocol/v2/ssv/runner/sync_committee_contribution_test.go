@@ -14,9 +14,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 )
 
 // TestSortBySubnet pins the deterministic, cross-node canonical ordering that
@@ -80,9 +82,14 @@ func (b *syncCommitteeContributionSubmitCaptureBeacon) SubmitSignedContributionA
 }
 
 // decideSyncCommitteeContributions starts a duty on runner and decides the three contributions the
-// post-consensus fixtures sign, skipping pre-consensus. It returns a channel that observes the duty's conclusion
-// and the first error ProcessConsensus returns.
-func decideSyncCommitteeContributions(t *testing.T, runner *SyncCommitteeAggregatorRunner, keySet *spectestingutils.TestKeySet) (chan dutyConclusion, error) {
+// post-consensus fixtures sign, in a value of the given version, skipping pre-consensus. It returns a channel that
+// observes the duty's conclusion and the first error ProcessConsensus returns.
+func decideSyncCommitteeContributions(
+	t *testing.T,
+	runner *SyncCommitteeAggregatorRunner,
+	keySet *spectestingutils.TestKeySet,
+	version spec.DataVersion,
+) (chan dutyConclusion, error) {
 	t.Helper()
 
 	ctx, logger := t.Context(), zap.NewNop()
@@ -98,11 +105,11 @@ func decideSyncCommitteeContributions(t *testing.T, runner *SyncCommitteeAggrega
 
 	consensusData := &spectypes.ProposerConsensusData{
 		Duty:    *duty,
-		Version: spec.DataVersionAltair,
+		Version: version,
 		DataSSZ: spectestingutils.TestingContributionsDataBytes,
 	}
 	require.NoError(t, runner.decide(ctx, logger, duty.Slot, consensusData, runner.ValCheck))
-	for _, msg := range spectestingutils.SSVDecidingMsgsV(consensusData, keySet, ssvtypes.RoleSyncCommitteeContribution) {
+	for _, msg := range ssvtestingutils.SSVDecidingMsgsV(consensusData, keySet, ssvtypes.RoleSyncCommitteeContribution) {
 		if err := runner.ProcessConsensus(ctx, logger, msg); err != nil {
 			return concluded, err
 		}
@@ -118,7 +125,7 @@ func TestSyncCommitteeAggregatorProcessConsensusNotesFailureAfterDecision(t *tes
 	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, protocoltesting.NewTestingBeaconNodeWrapped())
 	runner.signer = failingDomainSigner{BeaconSigner: runner.signer, domain: spectypes.DomainContributionAndProof}
 
-	concluded, err := decideSyncCommitteeContributions(t, runner, keySet)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.ErrorContains(t, err, "signing failed")
 	requireNotedFailure(t, runner.BaseRunner, concluded, "signing failed")
 }
@@ -132,7 +139,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsEachRoot(t *testing.T
 	ctx, logger := t.Context(), zap.NewNop()
 	testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
 	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
-	concluded, err := decideSyncCommitteeContributions(t, runner, keySet)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.NoError(t, err)
 	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
 		return spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
@@ -146,13 +153,38 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsEachRoot(t *testing.T
 	err = runner.ProcessPostConsensus(ctx, logger, msg(3))
 	require.ErrorContains(t, err, "invalid signatures")
 	require.True(t, isRecoverableReconstructError(err))
-	requireSpecCode(t, err, spectypes.PostConsensusQuorumWithInvalidSignatures)
+	requireSpecCode(t, err, spectypes.ReconstructSignatureErrorCode)
 	require.ElementsMatch(t, []uint64{0, 1}, testBeacon.submittedSubnets, "subnet 2 doesn't hold back the others")
 	require.Empty(t, concluded, "the failed reconstruct is recoverable, so the duty is not concluded failed")
 
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(4)))
 	require.ElementsMatch(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
 	requireConcluded(t, concluded, dutyOutcomeSucceeded)
+}
+
+// What the operators sign comes from the contributions, not from the decided value's Version: the same partial
+// signatures complete the duty under the Version an earlier release stamps and under the one SIP #94 §2 has at Gloas
+// slots.
+func TestSyncCommitteeAggregatorProcessPostConsensusIgnoresVersion(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []spec.DataVersion{spec.DataVersionAltair, networkconfig.DataVersionGloas} {
+		t.Run(version.String(), func(t *testing.T) {
+			t.Parallel()
+
+			ctx, logger := t.Context(), zap.NewNop()
+			testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
+			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+			concluded, err := decideSyncCommitteeContributions(t, runner, keySet, version)
+			require.NoError(t, err)
+			for op := spectypes.OperatorID(1); op <= keySet.Threshold; op++ {
+				msg := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
+				require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
+			}
+			require.ElementsMatch(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
+			requireConcluded(t, concluded, dutyOutcomeSucceeded)
+		})
+	}
 }
 
 // A contribution the beacon node rejects doesn't hold the other subnets' contributions back, and fails the duty.
@@ -165,7 +197,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsPastARejection(t *tes
 		rejectedSubnets: []uint64{1},
 	}
 	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
-	concluded, err := decideSyncCommitteeContributions(t, runner, keySet)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.NoError(t, err)
 	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
 		return spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)

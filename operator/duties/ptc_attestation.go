@@ -2,6 +2,7 @@ package duties
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -13,6 +14,13 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
+// ptcDutiesRetryInterval spaces fetchCurrentDuties' attempts within a slot.
+const ptcDutiesRetryInterval = 500 * time.Millisecond
+
+// errNoParticipants is fetchAndStore's error for an epoch in which no validator participates: there is
+// nothing to fetch, so it is neither retried nor logged.
+var errNoParticipants = errors.New("no participating validators")
+
 // PTCAttestationHandler schedules the Gloas (ePBS) Payload Timeliness Committee attestation duty
 // (SIP #94 §3): each epoch it fetches the PTC assignments and, for each slot holding one of this
 // node's duties, executes it at the 75%-of-slot cutoff so the runner observes payload presence at
@@ -23,9 +31,10 @@ import (
 // from validators with no such assignment — and runs in both operator and exporter modes. InCommittee
 // marks this node's own duties, which only operator mode executes.
 //
-// From mid-epoch on, the next epoch is fetched ahead of time — across the Gloas fork boundary too, so
-// the fork epoch's first slots are covered — and that look-ahead view is reconciled against the
-// beacon node's settled answer at the epoch's first tick (see reconcileDuties).
+// From mid-epoch on, the next epoch is fetched ahead of time, and that look-ahead view is reconciled
+// against the beacon node's settled answer at the epoch's first tick (see reconcileDuties). The Gloas
+// fork epoch is the exception: upgrade_to_gloas computes its PTC at the fork, so beacon nodes serve it
+// only from then on, and it is first fetched at the fork slot's first tick (see fetchCurrentDuties).
 type PTCAttestationHandler struct {
 	baseHandler
 
@@ -79,20 +88,16 @@ func (h *PTCAttestationHandler) HandleDuties(ctx context.Context) {
 // context.
 func (h *PTCAttestationHandler) handleTick(ctx context.Context, slot phase0.Slot) {
 	epoch := h.netCfg.EstimatedEpochAtSlot(slot)
-	fetchCtx, cancel := context.WithDeadline(ctx, h.netCfg.SlotStartTime(slot+1))
-	defer cancel()
-
 	if !h.netCfg.IsGloas(epoch) {
-		// The epoch before the fork only runs the look-ahead: the fork epoch's duties are due from its
-		// first slot, and a fetch made only then races the cutoff.
-		if h.shouldFetchNextEpoch(slot) && h.netCfg.IsGloas(epoch+1) {
-			h.fetchLookahead(fetchCtx, epoch+1)
-		}
+		// Before the fork there are no PTC duties, and the fork epoch's can't be fetched ahead (see the type doc).
 		return
 	}
 
+	fetchCtx, cancel := context.WithDeadline(ctx, h.netCfg.SlotStartTime(slot+1))
+	defer cancel()
+
 	h.reconcileDuties(ctx, slot, epoch)
-	h.fetchDuties(fetchCtx, epoch)
+	h.fetchCurrentDuties(fetchCtx, slot, epoch)
 	h.eraseBefore(epoch)
 	h.scheduleSlotDuties(ctx, slot, epoch)
 	// The look-ahead only prepares the next epoch, so it runs once this slot's duties are scheduled: a slow
@@ -121,17 +126,19 @@ func (h *PTCAttestationHandler) scheduleSlotDuties(ctx context.Context, slot pha
 
 // HandleInitialDuties populates the store on startup, before the first tick, so the message validator
 // can check assignments right away: the current epoch once Gloas is active and, near an epoch
-// boundary, the next one — so the ticker can't miss the rollover, nor the fork itself.
+// boundary, the next one — so the ticker can't miss the rollover. Before the fork it fetches nothing
+// (see the type doc).
 func (h *PTCAttestationHandler) HandleInitialDuties(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, h.netCfg.SlotDuration)
 	defer cancel()
 
 	slot := h.netCfg.EstimatedCurrentSlot()
 	epoch := h.netCfg.EstimatedEpochAtSlot(slot)
-	if h.netCfg.IsGloas(epoch) {
-		h.fetchDuties(ctx, epoch)
+	if !h.netCfg.IsGloas(epoch) {
+		return
 	}
-	if h.shouldFetchNextEpoch(slot) && h.netCfg.IsGloas(epoch+1) {
+	h.fetchDuties(ctx, epoch)
+	if h.shouldFetchNextEpoch(slot) {
 		h.fetchLookahead(ctx, epoch+1)
 	}
 }
@@ -139,10 +146,14 @@ func (h *PTCAttestationHandler) HandleInitialDuties(ctx context.Context) {
 // handleReorg drops the cached epochs whose dependent_root changed so the next tick re-fetches them.
 // An epoch's PTC duties depend on the block closing the epoch two before it — the same root as its
 // attester duties — so the "previous" root covers the current epoch and the "current" root the next.
+// The Gloas fork epoch is the exception: upgrade_to_gloas computes its PTC from the state at the fork,
+// so it depends on the last pre-fork block, which the "current" root names while the fork epoch runs.
 func (h *PTCAttestationHandler) handleReorg(event ReorgEvent) {
 	epoch := h.netCfg.EstimatedCurrentEpoch()
 	h.logger.Info("🔀 reorg event received", fields.Epoch(epoch), zap.Any("event", event))
-	if event.PreviousDutyDependentRootChanged {
+	currentEpochChanged := event.PreviousDutyDependentRootChanged ||
+		(event.CurrentDutyDependentRootChanged && h.isGloasForkEpoch(epoch))
+	if currentEpochChanged {
 		h.forget(epoch)
 	}
 	if event.CurrentDutyDependentRootChanged {
@@ -179,7 +190,37 @@ func (h *PTCAttestationHandler) fetchDuties(ctx context.Context, epoch phase0.Ep
 	if h.duties.IsEpochSet(epoch) {
 		return
 	}
-	h.fetchAndStore(ctx, epoch)
+	if _, _, err := h.fetchAndStore(ctx, epoch); err != nil {
+		h.warnFetchFailure(epoch, err)
+	}
+}
+
+// fetchCurrentDuties records the current epoch's duties before the slot's are scheduled. A failed fetch
+// is retried while a new attempt can still start before the slot's cutoff, since the next tick comes too
+// late for this slot; ctx bounds the attempts and the waits between them. This matters most in the Gloas
+// fork slot: the epoch's duties exist only from the fork on, and the beacon node may not have registered
+// the fork by the slot's first tick (Teku answers 503 until its own clock reaches it).
+func (h *PTCAttestationHandler) fetchCurrentDuties(ctx context.Context, slot phase0.Slot, epoch phase0.Epoch) {
+	if h.duties.IsEpochSet(epoch) {
+		return
+	}
+	cutoff := h.netCfg.PayloadAttestationCutoff(slot)
+	for attempt := 1; ; attempt++ {
+		_, _, err := h.fetchAndStore(ctx, epoch)
+		if err == nil || errors.Is(err, errNoParticipants) {
+			return
+		}
+		if time.Until(cutoff) <= ptcDutiesRetryInterval {
+			h.logger.Warn("failed to fetch PTC duties", fields.Epoch(epoch), zap.Int("attempts", attempt), zap.Error(err))
+			return
+		}
+		h.logger.Debug("failed to fetch PTC duties, retrying", fields.Epoch(epoch), zap.Int("attempt", attempt), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(ptcDutiesRetryInterval):
+		}
+	}
 }
 
 // fetchLookahead records the duties of an epoch that has not begun yet and marks the epoch for
@@ -188,20 +229,21 @@ func (h *PTCAttestationHandler) fetchLookahead(ctx context.Context, epoch phase0
 	if h.duties.IsEpochSet(epoch) {
 		return
 	}
-	if _, dependentRoot, ok := h.fetchAndStore(ctx, epoch); ok {
-		h.lookahead[epoch] = dependentRoot
+	_, dependentRoot, err := h.fetchAndStore(ctx, epoch)
+	if err != nil {
+		h.warnFetchFailure(epoch, err)
+		return
 	}
+	h.lookahead[epoch] = dependentRoot
 }
 
 // reconcileDuties replaces an epoch's look-ahead view with the beacon node's settled one at the
-// epoch's first tick. The spec precomputes the next epoch's committees into the state, so a compliant
-// beacon node answers both fetches the same in steady state — but its pre-fork answer for the fork
-// epoch can only be a projection (the fork upgrade itself initializes the state's PTC window), and
-// beacon nodes have been seen to shift assignments between the two answers regardless (ssv#3027).
-// A shift under an unchanged dependent_root is the beacon node's own and is logged as a warning; one
-// that comes with a new root is a reorg's. The fetch is bounded by the slot's cutoff so a slow answer
-// cannot push this slot's execution past it; on failure the look-ahead view stays in use and the
-// next tick retries.
+// epoch's first tick. The spec precomputes the next epoch's PTC into the state, so a compliant beacon
+// node answers both fetches the same, but beacon nodes have been seen to shift assignments between the
+// two answers regardless (ssv#3027). A shift under an unchanged dependent_root is the beacon node's own
+// and is logged as a warning; one that comes with a new root is a reorg's. The fetch is bounded by the
+// slot's cutoff so a slow answer cannot push this slot's execution past it; on failure the look-ahead
+// view stays in use and the next tick retries.
 func (h *PTCAttestationHandler) reconcileDuties(ctx context.Context, slot phase0.Slot, epoch phase0.Epoch) {
 	lookaheadRoot, pending := h.lookahead[epoch]
 	if !pending {
@@ -211,8 +253,9 @@ func (h *PTCAttestationHandler) reconcileDuties(ctx context.Context, slot phase0
 	defer cancel()
 
 	cached := h.duties.EpochDuties(epoch)
-	settled, settledRoot, ok := h.fetchAndStore(ctx, epoch)
-	if !ok {
+	settled, settledRoot, err := h.fetchAndStore(ctx, epoch)
+	if err != nil {
+		h.warnFetchFailure(epoch, err)
 		return
 	}
 	delete(h.lookahead, epoch)
@@ -231,9 +274,9 @@ func (h *PTCAttestationHandler) reconcileDuties(ctx context.Context, slot phase0
 }
 
 // fetchAndStore fetches every participating validator's PTC duties for the epoch and stores them, this
-// node's own marked InCommittee for execution. It returns the stored duties and their dependent_root,
-// or ok=false when nothing was stored.
-func (h *PTCAttestationHandler) fetchAndStore(ctx context.Context, epoch phase0.Epoch) (stored []dutystore.StoreDuty[gloas.PTCDuty], dependentRoot phase0.Root, ok bool) {
+// node's own marked InCommittee for execution. It returns the stored duties and their dependent_root; when
+// nothing is stored, the error is errNoParticipants or the beacon node's.
+func (h *PTCAttestationHandler) fetchAndStore(ctx context.Context, epoch phase0.Epoch) (stored []dutystore.StoreDuty[gloas.PTCDuty], dependentRoot phase0.Root, err error) {
 	var eligible []phase0.ValidatorIndex
 	for _, share := range h.validatorProvider.Validators() {
 		if share.IsParticipating(h.netCfg.Beacon, epoch) {
@@ -241,13 +284,12 @@ func (h *PTCAttestationHandler) fetchAndStore(ctx context.Context, epoch phase0.
 		}
 	}
 	if len(eligible) == 0 {
-		return nil, phase0.Root{}, false
+		return nil, phase0.Root{}, errNoParticipants
 	}
 
 	ptcDuties, err := h.beaconNode.PayloadAttestationDuties(ctx, epoch, eligible)
 	if err != nil {
-		h.logger.Warn("failed to fetch PTC duties", fields.Epoch(epoch), zap.Error(err))
-		return nil, phase0.Root{}, false
+		return nil, phase0.Root{}, err
 	}
 
 	self := make(map[phase0.ValidatorIndex]struct{})
@@ -268,7 +310,21 @@ func (h *PTCAttestationHandler) fetchAndStore(ctx context.Context, epoch phase0.
 	h.duties.Set(epoch, stored)
 
 	h.logger.Debug("fetched PTC duties", fields.Epoch(epoch), zap.Int("duties", len(stored)))
-	return stored, ptcDuties.DependentRoot, true
+	return stored, ptcDuties.DependentRoot, nil
+}
+
+// warnFetchFailure logs fetchAndStore's error, unless it is errNoParticipants, which isn't a failure.
+func (h *PTCAttestationHandler) warnFetchFailure(epoch phase0.Epoch, err error) {
+	if errors.Is(err, errNoParticipants) {
+		return
+	}
+	h.logger.Warn("failed to fetch PTC duties", fields.Epoch(epoch), zap.Error(err))
+}
+
+// isGloasForkEpoch reports whether the epoch is the Gloas fork epoch.
+func (h *PTCAttestationHandler) isGloasForkEpoch(epoch phase0.Epoch) bool {
+	forkEpoch, ok := h.netCfg.GloasForkEpoch()
+	return ok && epoch == forkEpoch
 }
 
 // diffDuties counts the (slot, validator) assignments present in only one of the two views.

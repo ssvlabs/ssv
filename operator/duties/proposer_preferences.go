@@ -33,6 +33,16 @@ type ProposerPreferencesHandler struct {
 	// emitAfterSlot defers emission until the given slot after a validator-set change (see
 	// HandleDuties / emitForTick). Accessed only from the HandleDuties goroutine.
 	emitAfterSlot phase0.Slot
+
+	// feeRecipientEventCoverage returns the timestamp of the latest execution block whose contract events are
+	// processed (zero while unknown). A preference can be signed only once it is past the epoch's fee
+	// recipient cutoff (see emitForEpoch). Nil means it always is.
+	feeRecipientEventCoverage func() uint64
+
+	// awaitingFeeRecipientEvents holds the epochs emitted while the contract events weren't processed past
+	// the epoch's fee recipient cutoff. Such an epoch is emitted once more when they are (see emitForEpoch).
+	// Accessed only from the HandleDuties goroutine.
+	awaitingFeeRecipientEvents map[phase0.Epoch]struct{}
 }
 
 // indicesChangeEmitGraceSlots is how many slots §5 emission waits after a validator-set change.
@@ -42,9 +52,11 @@ type ProposerPreferencesHandler struct {
 // skew plus the peers' duty-refetch debounce; preferences target future slots, so the delay is free.
 const indicesChangeEmitGraceSlots = 2
 
-func NewProposerPreferencesHandler() *ProposerPreferencesHandler {
+func NewProposerPreferencesHandler(feeRecipientEventCoverage func() uint64) *ProposerPreferencesHandler {
 	return &ProposerPreferencesHandler{
-		emitted: map[phase0.Epoch]phase0.Root{},
+		emitted:                    map[phase0.Epoch]phase0.Root{},
+		feeRecipientEventCoverage:  feeRecipientEventCoverage,
+		awaitingFeeRecipientEvents: map[phase0.Epoch]struct{}{},
 	}
 }
 
@@ -134,8 +146,26 @@ func (h *ProposerPreferencesHandler) emitForTick(ctx context.Context, slot phase
 // the epoch, to be broadcast immediately. It emits once per (epoch, dependent_root): a steady-state tick skips an
 // already-emitted epoch, and a post-reorg recheck re-emits only when the epoch's dependent_root changed —
 // re-emitting under an unchanged root would just duplicate the preference, which peers drop (SIP #94 §5, §7).
+//
+// A preference carries the owner's fee recipient as of the epoch's cutoff, and the runner doesn't sign it
+// until the contract events are processed through an execution block with a later timestamp: until then an
+// update at or before the cutoff may still be unseen, and this operator would sign another value than its
+// peers (SIP #94 §5). The epoch is emitted all the same, because the duty also runs the request-auth round,
+// which has no fee recipient in it and which the preference round must not hold back. It is then emitted
+// once more when the events are past the cutoff, and that emission signs the preference; the runner
+// broadcasts each request-auth root once across emissions. The cutoff is at least 15 slots old at an
+// epoch's earliest emission and the events are read 8 blocks behind the head, so a synced node emits twice
+// only after a restart or a run of missed slots.
 func (h *ProposerPreferencesHandler) emitForEpoch(ctx context.Context, epoch phase0.Epoch, currentSlot phase0.Slot, recheck bool) {
-	if _, done := h.emitted[epoch]; done && !recheck {
+	covered := true
+	if h.feeRecipientEventCoverage != nil {
+		covered = h.feeRecipientEventCoverage() > h.netCfg.ProposerPreferencesFeeRecipientCutoff(epoch)
+	}
+	_, awaiting := h.awaitingFeeRecipientEvents[epoch]
+	// The events are now past the cutoff of an epoch that was emitted before they were.
+	nowCovered := awaiting && covered
+
+	if _, done := h.emitted[epoch]; done && !recheck && !nowCovered {
 		return
 	}
 
@@ -150,7 +180,7 @@ func (h *ProposerPreferencesHandler) emitForEpoch(ctx context.Context, epoch pha
 		h.keepRecheck(recheck)
 		return // retry on the next tick
 	}
-	if prev, done := h.emitted[epoch]; done && prev == dependentRoot {
+	if prev, done := h.emitted[epoch]; done && prev == dependentRoot && !nowCovered {
 		return // dependent_root unchanged; a re-emission would only duplicate the preference
 	}
 
@@ -177,6 +207,18 @@ func (h *ProposerPreferencesHandler) emitForEpoch(ctx context.Context, epoch pha
 		})
 	}
 	h.emitted[epoch] = dependentRoot
+	if covered {
+		delete(h.awaitingFeeRecipientEvents, epoch)
+	} else {
+		if !awaiting && len(preferenceDuties) > 0 {
+			h.logger.Info("contract events are not processed past the fee recipient cutoff: "+
+				"proposer preferences will be signed once they are",
+				fields.Epoch(epoch),
+				zap.Uint64("cutoff", h.netCfg.ProposerPreferencesFeeRecipientCutoff(epoch)),
+				zap.Uint64("events_processed_through", h.feeRecipientEventCoverage()))
+		}
+		h.awaitingFeeRecipientEvents[epoch] = struct{}{}
+	}
 
 	if len(preferenceDuties) == 0 {
 		return
@@ -209,4 +251,5 @@ func (h *ProposerPreferencesHandler) keepRecheck(recheck bool) {
 // evictOutdated drops emitted-epoch markers for epochs before the current one.
 func (h *ProposerPreferencesHandler) evictOutdated(currentEpoch phase0.Epoch) {
 	evictEpochsBefore(h.emitted, currentEpoch)
+	evictEpochsBefore(h.awaitingFeeRecipientEvents, currentEpoch)
 }

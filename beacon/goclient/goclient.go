@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/utils/async"
+	"github.com/ssvlabs/ssv/utils/format"
 	"github.com/ssvlabs/ssv/utils/hashmap"
 )
 
@@ -74,6 +76,12 @@ type Client interface {
 	eth2client.NodeVersionProvider
 	eth2client.NodeClientProvider
 	eth2client.BlindedProposalSubmitter
+	eth2client.EPBSProposalProvider
+	eth2client.ProposerPreferencesSubmitter
+	eth2client.BuilderPreferencesSubmitter
+	eth2client.PayloadAttestationDataProvider
+	eth2client.PayloadAttestationMessagesSubmitter
+	eth2client.ExecutionPayloadEnvelopeSubmitter
 }
 
 type MultiClient interface {
@@ -89,6 +97,8 @@ type MultiClient interface {
 	eth2client.SyncCommitteeSubscriptionsSubmitter
 	eth2client.AttesterDutiesProvider
 	eth2client.ProposerDutiesProvider
+	eth2client.ProposerDutiesV2Provider
+	eth2client.PTCDutiesProvider
 	eth2client.SyncCommitteeDutiesProvider
 	eth2client.NodeSyncingProvider
 	eth2client.ProposalProvider
@@ -115,23 +125,25 @@ type GoClient struct {
 
 	beaconConfigMu   sync.RWMutex
 	beaconConfig     *networkconfig.Beacon
-	beaconConfigInit chan struct{}
+	beaconConfigInit chan struct{} // closed once chooseBeaconConfig has set beaconConfig
 	// beaconConfigSource is the address of the client beaconConfig was taken from, named when another
-	// client's fork schedule lags or leads it. It is written once, with beaconConfig and under
-	// beaconConfigMu, so a reader that has seen a non-nil beaconConfig reads it without the lock.
-	beaconConfigSource string
+	// client's fork schedule lags or leads it, and beaconConfigSourceAlone tells whether it was the only
+	// client to report beaconConfig at startup. Both are written once, with beaconConfig and under
+	// beaconConfigMu, so a reader that has seen a non-nil beaconConfig reads them without the lock.
+	beaconConfigSource      string
+	beaconConfigSourceAlone bool
+	// beaconConfigCandidates are the configs the clients reported at startup, one per client in the order they first
+	// reported, for chooseBeaconConfig to choose from; nil once it has. Guarded by beaconConfigMu.
+	beaconConfigCandidates []beaconConfigCandidate
+	// beaconConfigCandidateAdded wakes chooseBeaconConfig when a client reports. Sends never block, so one
+	// wake-up can stand for several reports.
+	beaconConfigCandidateAdded chan struct{}
 	// proposerDutiesDependentRoots remembers the dependent root each epoch's last successful
 	// ProposerDutiesDependentRoot call returned, for LastProposerDutiesDependentRoot.
 	proposerDutiesDependentRoots *ttlcache.Cache[phase0.Epoch, phase0.Root]
 
 	clients     []Client
 	multiClient MultiClient
-
-	// clientAddresses holds each client's unmasked address for the hand-rolled Gloas requests (ptc.go,
-	// gloas_proposer.go, gloas_envelope.go, proposer_preferences.go, builder_preferences.go) —
-	// Client.Address() is log-masked and unusable for real requests. Drop when those endpoints become
-	// typed go-eth2-client calls.
-	clientAddresses map[Client]string
 
 	syncDistanceTolerance phase0.Slot
 
@@ -230,6 +242,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 	client := &GoClient{
 		log:                                logger.Named(log.NameConsensusClient),
 		beaconConfigInit:                   make(chan struct{}),
+		beaconConfigCandidateAdded:         make(chan struct{}, 1),
 		syncDistanceTolerance:              phase0.Slot(opt.SyncDistanceTolerance),
 		commonTimeout:                      opt.CommonTimeout,
 		longTimeout:                        opt.LongTimeout,
@@ -240,16 +253,15 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		proposalSoftTimeout:                opt.ProposalSoftTimeout,
 		supportedTopics:                    []eventTopic{eventTopicHead, eventTopicBlock},
 		activatedClients:                   hashmap.New[string, struct{}](),
-		clientAddresses:                    make(map[Client]string),
 	}
 
 	// First error stops the loop on purpose. addSingleClient sets WithAllowDelayedStart(true), so a valid
 	// but currently-unreachable CL does not error here - it's tolerated and connected to later. Only a genuine
 	// construction error (e.g. a malformed address) surfaces, and that must reach the operator rather than be
 	// silently skipped.
-	for _, beaconAddr := range beaconAddrList {
+	for i, beaconAddr := range beaconAddrList {
 		if err := client.addSingleClient(ctx, beaconAddr); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("beacon node address #%d: %w", i+1, err)
 		}
 	}
 
@@ -257,17 +269,18 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 
 	err := client.initMultiClient(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("initialize consensus client(s), address(es)=%s: %w", opt.BeaconNodeAddr, err)
+		// Name the clients by their masked addresses: opt.BeaconNodeAddr may carry credentials.
+		addrs := make([]string, 0, len(client.clients))
+		for _, c := range client.clients {
+			addrs = append(addrs, c.Address())
+		}
+		return nil, fmt.Errorf("initialize consensus client(s), address(es)=%s: %w", strings.Join(addrs, ";"), err)
 	}
 
 	client.log.Debug("connected successfully, fetching beacon config")
 
-	initCtx, initCtxCancel := context.WithTimeout(ctx, client.longTimeout)
-	defer initCtxCancel()
-	select {
-	case <-initCtx.Done():
-		return nil, fmt.Errorf("timed out awaiting Beacon config initialization, timeout=%s: %w", client.longTimeout, initCtx.Err())
-	case <-client.beaconConfigInit:
+	if err := client.chooseBeaconConfig(ctx, client.longTimeout, beaconConfigChoiceWaitTimeouts*client.commonTimeout); err != nil {
+		return nil, fmt.Errorf("timed out awaiting Beacon config initialization, timeout=%s: %w", client.longTimeout, err)
 	}
 
 	config := client.getBeaconConfig()
@@ -374,15 +387,109 @@ func (gc *GoClient) initMultiClient(ctx context.Context) error {
 	return nil
 }
 
-// normalizeBeaconAddr ensures the configured beacon address carries an http(s) scheme, mirroring
-// go-eth2-client's parseAddress. eth2clienthttp normalizes internally, but the hand-rolled Gloas/PTC
-// requests concatenate this stored address into request URLs, so a scheme-less config (e.g. "host:port")
-// would otherwise fail http.NewRequest. Basic-auth credentials and any path prefix are preserved.
+// tryClient runs fn against one beacon client under its own common-timeout budget and records the attempt
+// as one request under httpMethod. A failure comes back naming the client and the route.
+func tryClient[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, client Client, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, gc.commonTimeout)
+	defer cancel()
+	start := time.Now()
+	res, err := fn(ctx, client)
+	recordRequest(ctx, gc.log, routeName, client, httpMethod, false, time.Since(start), err)
+	if err != nil {
+		return res, errSingleClient(err, client.Address(), routeName)
+	}
+	return res, nil
+}
+
+// firstClientResult tries each beacon client in turn (see tryClient) and returns the first success. When
+// every client fails it returns their joined errors; with no clients it fails outright.
+//
+// A slow or hung client holds back the ones behind it for its whole response time, up to the common
+// timeout: a route that can't wait that long uses fastestClientResult.
+func firstClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	var zero T
+	if len(gc.clients) == 0 {
+		// Without this, the loop below would return the zero result with a nil error, read as a success.
+		return zero, errMultiClient(errors.New("no clients available"), routeName)
+	}
+	var errs error
+	for _, client := range gc.clients {
+		res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
+		if err == nil {
+			return res, nil
+		}
+		errs = errors.Join(errs, err)
+	}
+	return zero, errs
+}
+
+// fastestClientResult tries every beacon client at once (see tryClient) and returns the first success,
+// canceling the attempts still in flight. It is for a time-critical route such as block production: a slow
+// or hung client delays the result only when no other one answers. The client the result came from is
+// logged, since the configured order doesn't tell. When every client fails it returns their errors, joined in
+// the clients' configured order; with no clients it fails outright.
+//
+// Each attempt is bounded by the common timeout, so ctx need not carry a deadline. A canceled attempt may
+// still be unwinding when this returns, so fn must not read anything the caller changes afterwards.
+func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, httpMethod string, fn func(ctx context.Context, client Client) (T, error)) (T, error) {
+	var zero T
+	if len(gc.clients) == 0 {
+		// Without this, the loop below would return the zero result with a nil error, read as a success.
+		return zero, errMultiClient(errors.New("no clients available"), routeName)
+	}
+
+	// Canceled on return: once a client has succeeded, that stops the attempts still in flight.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type clientResult struct {
+		clientIdx int
+		res       T
+		err       error
+	}
+	// Buffered for every client, so an attempt that ends after the winner's doesn't block on its send.
+	results := make(chan clientResult, len(gc.clients))
+	for i, client := range gc.clients {
+		go func() {
+			res, err := tryClient(ctx, gc, routeName, httpMethod, client, fn)
+			results <- clientResult{clientIdx: i, res: res, err: err}
+		}()
+	}
+
+	clientErrs := make([]error, len(gc.clients))
+	for range gc.clients {
+		r := <-results
+		if r.err == nil {
+			gc.log.Debug("fastest client result",
+				zap.String("route_name", routeName),
+				zap.String("client_addr", gc.clients[r.clientIdx].Address()),
+			)
+			return r.res, nil
+		}
+		clientErrs[r.clientIdx] = r.err
+	}
+	return zero, errors.Join(clientErrs...)
+}
+
+// normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
+// any basic-auth credentials and path prefix, so RedactBeaconAddr can parse it as a URL. go-eth2-client's
+// parseAddress does the same but adds no scheme to an address starting with "http", such as a host named
+// "http-bn", so addSingleClient normalizes before handing the address over.
 func normalizeBeaconAddr(addr string) string {
 	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 		addr = "http://" + addr
 	}
 	return strings.TrimSuffix(addr, "/")
+}
+
+// RedactBeaconAddr masks what may be a credential in a BeaconNodeAddr value (one address, or several separated
+// by ";") for logging, each address normalized and then masked by format.RedactURL.
+func RedactBeaconAddr(addrs string) string {
+	redacted := strings.Split(addrs, ";")
+	for i, addr := range redacted {
+		redacted[i] = format.RedactURL(normalizeBeaconAddr(addr))
+	}
+	return strings.Join(redacted, ";")
 }
 
 func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
@@ -399,8 +506,10 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 		eth2clienthttp.WithHooks(gc.singleClientHooks()),
 	)
 	if err != nil {
+		// A malformed address fails here, and the error quotes it raw.
+		err = maskRequestURL(err)
 		gc.log.Error("Consensus http client initialization failed",
-			zap.String("address", addr),
+			fields.Address(RedactBeaconAddr(addr)),
 			zap.Error(err),
 		)
 
@@ -409,7 +518,6 @@ func (gc *GoClient) addSingleClient(ctx context.Context, addr string) error {
 
 	svc := httpClient.(*eth2clienthttp.Service)
 	gc.clients = append(gc.clients, svc)
-	gc.clientAddresses[svc] = addr
 
 	return nil
 }
@@ -437,8 +545,11 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 				return
 			}
 
-			currentConfig, err := gc.applyBeaconConfig(s.Address(), beaconConfig)
+			currentConfig, err := gc.applyBeaconConfig(ctx, s, beaconConfig)
 			if err != nil {
+				if ctx.Err() != nil {
+					return // shutting down
+				}
 				logger.Fatal("client returned unexpected beacon config, make sure all clients use the same Ethereum network",
 					zap.Error(err),
 					zap.Any("current_forks", currentConfig.Forks),
@@ -482,21 +593,150 @@ func (gc *GoClient) singleClientHooks() *eth2clienthttp.Hooks {
 	}
 }
 
-func (gc *GoClient) applyBeaconConfig(nodeAddress string, beaconConfig *networkconfig.Beacon) (*networkconfig.Beacon, error) {
+// beaconConfigChoiceWaitTimeouts is how many request timeouts (Options.CommonTimeout) the node waits at startup for
+// the other clients to report their configs, once all are dialed and one has reported.
+const beaconConfigChoiceWaitTimeouts = 2
+
+// beaconConfigCandidate is a config a client reported at startup, for chooseBeaconConfig to choose from.
+type beaconConfigCandidate struct {
+	client Client
+	config *networkconfig.Beacon
+}
+
+// chooseBeaconConfig fixes the node's beacon config at startup. It waits up to firstTimeout for a client to report its
+// config, then up to wait for the rest to report theirs, and takes the newest compatible config: going through the
+// reports in order, one replaces the chosen config if it extends its fork schedule
+// (networkconfig.Beacon.ExtendsForkSchedule). A restart thus adopts a fork as long as a client that schedules it
+// reports in time, whichever reports first, while of two clients that schedule a fork differently, the earlier
+// report wins. Each client is then checked against the choice (applyBeaconConfig). It fails, choosing nothing, if no
+// client reports within firstTimeout or ctx is done first.
+func (gc *GoClient) chooseBeaconConfig(ctx context.Context, firstTimeout, wait time.Duration) error {
+	firstCtx, cancel := context.WithTimeout(ctx, firstTimeout)
+	defer cancel()
+	for gc.reportedBeaconConfigs() == 0 {
+		select {
+		case <-firstCtx.Done():
+			if gc.reportedBeaconConfigs() == 0 {
+				return firstCtx.Err()
+			}
+		case <-gc.beaconConfigCandidateAdded:
+		}
+	}
+
+	// Timed from here rather than from the first report: New dials the clients one by one first, an unresponsive one
+	// taking a full request timeout, which could use up the wait before the last client is even dialed.
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+waitForOthers:
+	for gc.reportedBeaconConfigs() < len(gc.clients) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			break waitForOthers
+		case <-gc.beaconConfigCandidateAdded:
+		}
+	}
+
+	gc.fixBeaconConfig()
+	return nil
+}
+
+// reportedBeaconConfigs is how many clients have reported a candidate config.
+func (gc *GoClient) reportedBeaconConfigs() int {
+	gc.beaconConfigMu.RLock()
+	defer gc.beaconConfigMu.RUnlock()
+	return len(gc.beaconConfigCandidates)
+}
+
+// fixBeaconConfig makes the newest compatible candidate the node's config for as long as the node runs, and
+// releases the clients waiting to be checked against it. A config most of the reporting clients don't share is
+// still taken, since starting without a genuine fork fails every duty past it, but with an error: it may name a fork
+// the network doesn't schedule.
+func (gc *GoClient) fixBeaconConfig() {
 	gc.beaconConfigMu.Lock()
 	defer gc.beaconConfigMu.Unlock()
 
-	if gc.beaconConfig == nil {
-		gc.beaconConfig = beaconConfig
-		gc.beaconConfigSource = nodeAddress
-		close(gc.beaconConfigInit)
-
-		gc.log.Info("beacon config has been initialized",
-			zap.Stringer("beacon_config", beaconConfig),
-			fields.Address(nodeAddress),
-		)
-		return beaconConfig, nil
+	candidates := gc.beaconConfigCandidates
+	chosen := candidates[0]
+	for _, candidate := range candidates[1:] {
+		if candidate.config.ExtendsForkSchedule(chosen.config) {
+			chosen = candidate
+		}
 	}
+	// How each client's report compares with the chosen config.
+	sharing, reports := 0, make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		err := chosen.config.AssertSame(candidate.config)
+		var lag *networkconfig.ForkScheduleLagError
+		report := "the node's config"
+		switch {
+		case err == nil:
+			sharing++
+		case errors.As(err, &lag):
+			report = lag.Version.String() + " " + networkconfig.DescribeForkSchedule(lag.Theirs)
+		default:
+			report = err.Error()
+		}
+		reports = append(reports, candidate.client.Address()+": "+report)
+	}
+	source := chosen.client.Address()
+	gc.beaconConfig = chosen.config
+	gc.beaconConfigSource = source
+	gc.beaconConfigSourceAlone = sharing == 1
+	gc.beaconConfigCandidates = nil
+	close(gc.beaconConfigInit)
+
+	gc.log.Info("beacon config has been initialized",
+		zap.Stringer("beacon_config", chosen.config),
+		fields.Address(source),
+		zap.Int("clients_reported", len(candidates)),
+		zap.Int("clients", len(gc.clients)),
+	)
+	if 2*sharing < len(candidates) {
+		gc.log.Error("beacon config: most clients that reported at startup don't share the config the node took; "+
+			"if it schedules a fork the network doesn't, fix the node's config source and restart the node",
+			zap.String("node_config_source", source),
+			zap.Strings("reports", reports),
+		)
+	}
+}
+
+// offerBeaconConfig records a client's config as a candidate, replacing the client's earlier one, and reports
+// whether it did: not once the node's config is chosen. Candidates are keyed by client rather than Address(), which
+// masks paths and query values, so two beacon nodes can share one.
+func (gc *GoClient) offerBeaconConfig(client Client, config *networkconfig.Beacon) bool {
+	gc.beaconConfigMu.Lock()
+	defer gc.beaconConfigMu.Unlock()
+
+	if gc.beaconConfig != nil {
+		return false
+	}
+	if i := slices.IndexFunc(gc.beaconConfigCandidates, func(c beaconConfigCandidate) bool { return c.client == client }); i >= 0 {
+		gc.beaconConfigCandidates[i].config = config
+	} else {
+		gc.beaconConfigCandidates = append(gc.beaconConfigCandidates, beaconConfigCandidate{client: client, config: config})
+	}
+	select {
+	case gc.beaconConfigCandidateAdded <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// applyBeaconConfig checks a client's config against the node's and returns the node's. At startup, before the
+// node's config is chosen, it first offers the client's config for the choice (chooseBeaconConfig) and waits for it.
+func (gc *GoClient) applyBeaconConfig(ctx context.Context, client Client, beaconConfig *networkconfig.Beacon) (*networkconfig.Beacon, error) {
+	if gc.offerBeaconConfig(client, beaconConfig) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-gc.beaconConfigInit:
+		}
+	}
+
+	gc.beaconConfigMu.RLock()
+	defer gc.beaconConfigMu.RUnlock()
 
 	if err := gc.beaconConfig.AssertSame(beaconConfig); err != nil {
 		var lag *networkconfig.ForkScheduleLagError
@@ -506,7 +746,7 @@ func (gc *GoClient) applyBeaconConfig(nodeAddress string, beaconConfig *networkc
 			// upgrade. The node keeps the schedule it started with and keeps serving from the client, until
 			// it gets close to a fork its schedule lacks (see reportForkScheduleLag).
 			// A single client can't tell whether the node's schedule is still shared: leave that to the recheck.
-			gc.reportForkScheduleLag(nodeAddress, gc.beaconConfig, lag, true)
+			gc.reportForkScheduleLag(client.Address(), gc.beaconConfig, lag, true)
 			return gc.beaconConfig, nil
 		}
 		return gc.beaconConfig, fmt.Errorf("beacon config misalign: %w", err)
@@ -520,7 +760,7 @@ func (gc *GoClient) applyBeaconConfig(nodeAddress string, beaconConfig *networkc
 const forkScheduleRecheckInterval = 5 * time.Minute
 
 // recheckForkSchedules re-reads every active client's config and reports any fork-schedule drift from the
-// node's. The node's schedule is fixed when its config is first taken and cannot change while it runs, so a
+// node's. The node's schedule is fixed when its config is chosen at startup and cannot change while it runs, so a
 // client that learns of a fork later — the only client upgraded, or every client, while the connection came
 // back within one probe so the activation hook never re-read it — would otherwise carry the node across
 // that fork on the old schedule, failing every duty from then on with nothing in the logs naming the fork.
@@ -569,27 +809,39 @@ func (gc *GoClient) checkForkSchedule(clientAddr string, cfg *networkconfig.Beac
 	gc.log.Error("beacon config: a client's config no longer matches the node's", fields.Address(clientAddr), zap.Error(err))
 }
 
-// forkScheduleLagStopEpochs is how close to a fork the node stops when its schedule is the stale side (it lacks
-// the fork, or no client shares its schedule for it): two epochs, so the restarted node has the new schedule
-// before the fork's one-epoch pre-fork window opens (Gloas' preference pre-emission).
+// forkScheduleLagStopEpochs is how far ahead of a fork the node stops at the latest when its schedule is the stale
+// side (it lacks the fork, or no client shares its schedule for it): two epochs, so the restarted node has a whole
+// epoch to come up on the new schedule before the fork's one-epoch pre-fork window (Gloas' preference pre-emission).
 const forkScheduleLagStopEpochs = 2
 
+// forkScheduleLagStopDue tells whether the node, its schedule the stale side about a fork at the epoch, has to stop
+// at now. The node might not look again before the next recheck, so it decides with that recheck's epoch and stops
+// at the last recheck before the fork comes within forkScheduleLagStopEpochs, whatever the recheck interval.
+// Deciding with the current epoch would stop it up to a recheck interval into that margin: with 6.4-minute epochs,
+// as little as 84 seconds before the pre-fork window.
+func forkScheduleLagStopDue(node *networkconfig.Beacon, now time.Time, epoch phase0.Epoch) bool {
+	nextRecheck := node.EstimatedEpochAtTime(now.Add(forkScheduleRecheckInterval))
+	return nextRecheck+forkScheduleLagStopEpochs >= epoch
+}
+
 // reportForkScheduleLag says which side of a fork-schedule disagreement has to move. Ours is the node's
-// schedule, taken at start from the first client to connect (node_config_source) and fixed since.
+// schedule, chosen at startup (chooseBeaconConfig; node_config_source names the client it came from) and
+// fixed since.
 //
 // When it lacks a fork the client schedules, the node is the stale side: it adopts the fork only on a
-// restart, which reads the schedule from whichever client connects first, so every client has to schedule
-// the fork by then, the config source included. Crossing the fork on the old schedule fails every duty, so
-// this is an error, and within forkScheduleLagStopEpochs of the fork the node stops; restarted, it stops
-// again for as long as the client it reads from still lacks the fork.
+// restart, as long as a client that schedules the fork reports in time. Crossing the fork on the old
+// schedule fails every duty, so this is an error, and the node stops before the fork comes within
+// forkScheduleLagStopEpochs.
 //
 // When the node schedules the fork and the client doesn't, or both schedule it differently, the node is the
 // stale side if no active client still shares its schedule (nodeBacked is false): the fork moved or was
 // dropped after the node started. Crossing the earlier of the two epochs on that schedule fails every duty, so
-// this is an error, and within forkScheduleLagStopEpochs of that epoch the node stops. Otherwise the client is
-// the likely stale side. When it lacks the fork it needs upgrading before the fork: a warning, as the node
-// keeps serving from it until then. Two schedules that both name the fork but differ (epoch or version) can't
-// be told apart from here, so that is an error, with the restart advice conditional on the client being right.
+// this is an error, and the node stops before that epoch comes within forkScheduleLagStopEpochs. Otherwise the
+// client is the likely stale side. When it lacks the fork it needs upgrading before the fork: a warning, as the
+// node keeps serving from it until then; if only the config source reported the node's config at startup, the
+// warning says so, as the fork may then be one the network doesn't schedule. Two schedules that both name the
+// fork but differ (epoch or version) can't be told apart from here, so that is an error, with the restart
+// advice conditional on the client being right.
 func (gc *GoClient) reportForkScheduleLag(clientAddr string, node *networkconfig.Beacon, lag *networkconfig.ForkScheduleLagError, nodeBacked bool) {
 	logFields := []zap.Field{
 		zap.String("fork", lag.Version.String()),
@@ -603,9 +855,9 @@ func (gc *GoClient) reportForkScheduleLag(clientAddr string, node *networkconfig
 	switch {
 	case clientScheduled && !nodeScheduled:
 		const nodeLags = "beacon config: a client schedules a fork the node started without, which the node cannot adopt while running; " +
-			"upgrade every client that lacks it, the node's config source included, then restart the node before that fork"
+			"upgrade every client that lacks it, then restart the node before that fork"
 		logFields = append(logFields, fields.Epoch(lag.Theirs.Epoch))
-		if node.EstimatedCurrentEpoch()+forkScheduleLagStopEpochs >= lag.Theirs.Epoch {
+		if forkScheduleLagStopDue(node, time.Now(), lag.Theirs.Epoch) {
 			gc.log.Fatal(nodeLags+"; stopping, as the fork is too close to cross on the old schedule", logFields...)
 			return // tests may override Fatal's behavior
 		}
@@ -615,14 +867,20 @@ func (gc *GoClient) reportForkScheduleLag(clientAddr string, node *networkconfig
 			"the fork moved or was dropped after the node started, which the node cannot adopt while running: restart the node before the logged epoch"
 		earlier := min(lag.Ours.Epoch, lag.Theirs.Epoch)
 		logFields = append(logFields, fields.Epoch(earlier))
-		if node.EstimatedCurrentEpoch()+forkScheduleLagStopEpochs >= earlier {
+		if forkScheduleLagStopDue(node, time.Now(), earlier) {
 			gc.log.Fatal(nodeStale+"; stopping, as that epoch is too close to cross on a schedule no client shares", logFields...)
 			return // tests may override Fatal's behavior
 		}
 		gc.log.Error(nodeStale, logFields...)
 	case nodeScheduled && !clientScheduled:
-		gc.log.Warn("beacon config: a client has not scheduled a fork the node's config schedules; upgrade the client before that fork",
-			append(logFields, fields.Epoch(lag.Ours.Epoch))...)
+		const clientLags = "beacon config: a client has not scheduled a fork the node's config schedules"
+		logFields = append(logFields, fields.Epoch(lag.Ours.Epoch))
+		if gc.beaconConfigSourceAlone {
+			gc.log.Warn(clientLags+", a config only its source reported at startup; if the network schedules the fork, "+
+				"upgrade the client before that fork, otherwise fix the node's config source and restart the node", logFields...)
+		} else {
+			gc.log.Warn(clientLags+"; upgrade the client before that fork", logFields...)
+		}
 	default:
 		gc.log.Error("beacon config: a client and the node's config schedule a fork differently; "+
 			"if the client is right, fix every client that disagrees with it, the node's config source included, then restart the node before that fork",

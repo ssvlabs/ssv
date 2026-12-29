@@ -17,10 +17,10 @@ import (
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
-	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ssvlabs/ssv/observability/log"
+	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	"github.com/ssvlabs/ssv/utils/hashmap"
 )
 
@@ -37,7 +37,7 @@ const (
 
 // getTestRANDAO returns a test RANDAO reveal for testing purposes
 func getTestRANDAO() []byte {
-	testBlock := spectestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
+	testBlock := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
 	return testBlock.Electra.Block.Body.RANDAOReveal[:]
 }
 
@@ -132,7 +132,7 @@ func createProposalBeaconServer(t *testing.T, options beaconProposalServerOption
 func createProposalResponseSafe(slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress, blinded bool) []byte {
 	if blinded {
 		// Get a blinded block from ssv-spec testing utilities
-		versionedBlinded := spectestingutils.TestingBlindedBeaconBlockV(spec.DataVersionElectra)
+		versionedBlinded := ssvtestingutils.TestingBlindedBeaconBlockV(spec.DataVersionElectra)
 		block := versionedBlinded.ElectraBlinded
 
 		// Modify the fields we need for our test
@@ -148,7 +148,7 @@ func createProposalResponseSafe(slot phase0.Slot, feeRecipient bellatrix.Executi
 	}
 
 	// Get a regular block from ssv-spec testing utilities
-	versioned := spectestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
+	versioned := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
 	blockContents := versioned.Electra
 
 	// Modify the fields we need for our test
@@ -496,7 +496,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnProviderError(t *testing.T) {
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)
@@ -528,7 +528,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnEmptyPreparations(t *testing.T
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)
@@ -597,6 +597,7 @@ func TestProposalPreparationReconnectLogic_SubmitsSuccessfully(t *testing.T) {
 		return expectedPreparations, nil
 	})
 
+	recordedBefore := recordedCLRequests(t, "SubmitProposalPreparations", nil)
 	// Manually trigger reconnection behavior
 	if len(client.clients) > 0 {
 		client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log)
@@ -607,6 +608,10 @@ func TestProposalPreparationReconnectLogic_SubmitsSuccessfully(t *testing.T) {
 	defer mu.Unlock()
 	require.True(t, submissionCalled, "submission endpoint should be called")
 	require.Equal(t, expectedPreparations, submittedPreparations)
+	// Recorded under the regular submit's route.
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: client.clients[0].Address(), method: http.MethodPost}: 1,
+	}, recordedCLRequests(t, "SubmitProposalPreparations", recordedBefore))
 }
 
 func TestProposalPreparationReconnectLogic_HandlesSubmissionError(t *testing.T) {
@@ -637,11 +642,15 @@ func TestProposalPreparationReconnectLogic_HandlesSubmissionError(t *testing.T) 
 		}, nil
 	})
 
+	recordedBefore := recordedCLRequests(t, "SubmitProposalPreparations", nil)
 	// Should handle submission error gracefully
 	if len(client.clients) > 0 {
 		client.handleProposalPreparationsOnReconnect(t.Context(), client.clients[0], client.log)
 	}
 	require.Equal(t, 1, submissionAttempts, "should attempt submission once")
+	require.Equal(t, map[recordedRequest]uint64{
+		{server: client.clients[0].Address(), method: http.MethodPost, failed: true, status: http.StatusInternalServerError}: 1,
+	}, recordedCLRequests(t, "SubmitProposalPreparations", recordedBefore))
 }
 
 func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
@@ -653,7 +662,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
 	// Override handler to count requests
 	origHandler := server.Config.Handler
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "proposer/prepare_beacon_proposer") {
+		if r.URL.Path == proposalPreparationEndpoint {
 			requestCounter++
 		}
 		origHandler.ServeHTTP(w, r)

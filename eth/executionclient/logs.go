@@ -1,15 +1,21 @@
 package executionclient
 
 import (
+	"context"
+	"fmt"
 	"sort"
 
+	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 )
 
 // BlockLogs holds a block's number and its logs.
 type BlockLogs struct {
 	BlockNumber uint64
-	Logs        []ethtypes.Log
+	// Timestamp is the block's Unix timestamp, or zero when it isn't known: the execution client's logs
+	// didn't carry it and the block's header wasn't fetched (historical sync fetches no headers).
+	Timestamp uint64
+	Logs      []ethtypes.Log
 }
 
 // sortLogsCanonical sorts logs in place into canonical on-chain order: block number, then
@@ -42,6 +48,7 @@ func PackLogs(logs []ethtypes.Log) []BlockLogs {
 		if len(all) == 0 || all[len(all)-1].BlockNumber != log.BlockNumber {
 			all = append(all, BlockLogs{
 				BlockNumber: log.BlockNumber,
+				Timestamp:   log.BlockTimestamp,
 			})
 		}
 
@@ -50,4 +57,48 @@ func PackLogs(logs []ethtypes.Log) []BlockLogs {
 	}
 
 	return all
+}
+
+// BlockTimestampFillWindow is how many blocks at the end of a fetched range get their timestamp from the
+// block's header when the execution client's logs come without one.
+//
+// A block's timestamp decides which proposer preferences a FeeRecipientAddressUpdated event in it applies to,
+// and how far the contract events are known to be processed (SIP-94 §5), so operators must agree on it. Only
+// recent blocks need one: a fee recipient is read as of a cutoff at most MIN_SEED_LOOKAHEAD + 1 epochs (64
+// slots) in the past, and a block this far behind the range's end, which itself is behind the head, is more
+// than 256 slots old. Its events precede every cutoff still in use, which is what an unknown (zero)
+// timestamp means to the readers. Older blocks are left without one, so syncing the contract's history costs
+// no header requests.
+const BlockTimestampFillWindow = 256
+
+// fillBlockTimestamps sets the block timestamp on the logs that came without one, for blocks from fromBlock
+// on, from the block's header. Execution clients that return the timestamp with the logs need no header.
+//
+// The header is fetched by the log's block hash, so it is the header of the block the log is from, and once
+// per block. Fetching it here, with the logs, means a failure is retried the way a failed log fetch is.
+func fillBlockTimestamps(
+	ctx context.Context,
+	logs []ethtypes.Log,
+	fromBlock uint64,
+	headerByHash func(ctx context.Context, hash ethcommon.Hash) (*ethtypes.Header, error),
+) error {
+	timestamps := make(map[ethcommon.Hash]uint64)
+	for i := range logs {
+		log := &logs[i]
+		// A removed log is dropped by the caller, and its block may be gone.
+		if log.BlockTimestamp != 0 || log.BlockNumber < fromBlock || log.Removed {
+			continue
+		}
+		timestamp, fetched := timestamps[log.BlockHash]
+		if !fetched {
+			header, err := headerByHash(ctx, log.BlockHash)
+			if err != nil {
+				return fmt.Errorf("fetch header of block %d (%s) for its timestamp: %w", log.BlockNumber, log.BlockHash.Hex(), err)
+			}
+			timestamp = header.Time
+			timestamps[log.BlockHash] = timestamp
+		}
+		log.BlockTimestamp = timestamp
+	}
+	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -27,13 +28,13 @@ func (e Error) Error() string {
 	sb.WriteString(e.text)
 
 	if e.got != nil {
-		sb.WriteString(fmt.Sprintf(", got %v", e.got))
+		fmt.Fprintf(&sb, ", got %v", e.got)
 	}
 	if e.want != nil {
-		sb.WriteString(fmt.Sprintf(", want %v", e.want))
+		fmt.Fprintf(&sb, ", want %v", e.want)
 	}
 	if e.innerErr != nil {
-		sb.WriteString(fmt.Sprintf(": %s", e.innerErr.Error()))
+		fmt.Fprintf(&sb, ": %s", e.innerErr.Error())
 	}
 
 	return sb.String()
@@ -42,6 +43,7 @@ func (e Error) Error() string {
 const (
 	validationTimeoutReason  = "validation_timeout"
 	validationCanceledReason = "validation_canceled"
+	validationPanicReason    = "validation_panic"
 )
 
 func (e Error) Reject() bool {
@@ -73,7 +75,8 @@ var (
 	ErrValidatorLiquidated              = Error{text: "validator is liquidated"}
 	ErrValidatorNotAttesting            = Error{text: "validator is not attesting"}
 	ErrEarlySlotMessage                 = Error{text: "message was sent before slot starts"}
-	ErrLateSlotMessage                  = Error{text: "current time is above duty's start +34(committee, aggregator, and aggregator committee) or +3(proposer, sync committee contribution) slots"}
+	ErrSlotTooFarAhead                  = Error{text: "slot is too far in the future"}
+	ErrLateSlotMessage                  = Error{text: "current time is above duty's start +34 (committee, aggregator, aggregator committee), +3 (proposer, sync committee contribution, PTC attestation) or +2 (proposer preferences) slots"}
 	ErrSlotAlreadyAdvanced              = Error{text: "signer has already advanced to a later slot"}
 	ErrRoundAlreadyAdvanced             = Error{text: "signer has already advanced to a later round"}
 	ErrPubSubDataTooBig                 = Error{text: "pub-sub message data too big"}
@@ -91,6 +94,20 @@ var (
 	ErrDifferentProposalData            = Error{text: "got different proposal data"}
 	ErrDecidedMessageWithTooFewSigners  = Error{text: "got decided message with too few signers (same number or less)"}
 	ErrValidatorRegistrationRetired     = Error{text: "validator registrations ended with the Gloas fork"}
+	// Ignored rather than rejected until all nodes enforce this rule, since older nodes still relay such
+	// commits. Switch to reject once everyone has upgraded.
+	ErrUnexpectedDataRound = Error{text: "data round unexpected for commit message"}
+	// Ignored for now rather than rejected, since older nodes still relay padded messages.
+	// Move to the rejected block once all nodes enforce it.
+	ErrMsgIDPadding = Error{text: "non-zero message ID padding"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrUnpreparedRoundChangeWithFullData = Error{text: "unprepared round change with full data"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrMissingFullData = Error{text: "proposal, prepared round change or decided message without full data"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrJustificationWithFullData = Error{text: "justification with full data"}
+	// Ignored for now; see the rule in validateConsensusMessageSemantics.
+	ErrFullDataTooBig = Error{text: "full data too big for this role"}
 )
 
 // Messages with these errors are rejected (regardless of what peer they come from).
@@ -177,6 +194,24 @@ func classifyDiscard(err error) (discardKind, string) {
 	return discardIgnored, valErr.Text()
 }
 
+// isMsgIDSwitchDuplicate reports whether err rejects a message as a duplicate from the same peer during the
+// grace time after this node's switch to the gossip message id v2 (the Glamsterdam fork). Such a message
+// is ignored instead.
+//
+// The same peer sending a message twice is normally a fault, because gossipsub's seen cache keeps a peer
+// from delivering one message twice. Across the switch it doesn't: the cache holds the id the message had
+// when it came, v1, and a peer whose clock is ahead advertises it under its v2 id. Once this node is past
+// the fork it no longer recognizes that id, asks for the message again, and gets the same bytes from the
+// same peer (see topics.NewPubsubMsgIDFn). Rejecting them would cost that peer an invalid delivery.
+// A message is advertised for a few heartbeats only, so this node asks again within seconds of its switch.
+// When the reply arrives is not bounded, so the grace is the whole fork epoch.
+func (mv *messageValidator) isMsgIDSwitchDuplicate(err error, receivedAt time.Time) bool {
+	if mv.netCfg == nil || !mv.netCfg.GossipMsgIDSwitchGraceAtTime(receivedAt) {
+		return false
+	}
+	return errors.Is(err, ErrDuplicatedMessage) || errors.Is(err, ErrTooManyPartialSigMessage)
+}
+
 // routineSelfIgnores are the ignore-classified errors that are benign for our own outbound
 // publishes: our validator's own state dedup (ErrDuplicatedMessage, ErrDecidedMessageWithTooFewSigners),
 // slot/round-timing races between building a message and validating it, and a QBFT instance that
@@ -208,7 +243,9 @@ func isRoutineSelfIgnore(err error) bool {
 	return false
 }
 
-func (mv *messageValidator) handleValidationError(ctx context.Context, peerID peer.ID, topic string, decodedMessage *queue.SSVMessage, err error) pubsub.ValidationResult {
+// handleValidationError turns a validation error into the verdict pubsub gets, and records and logs it.
+// receivedAt is the time the message was received at.
+func (mv *messageValidator) handleValidationError(ctx context.Context, peerID peer.ID, topic string, decodedMessage *queue.SSVMessage, err error, receivedAt time.Time) pubsub.ValidationResult {
 	loggerFields := mv.buildLoggerFields(decodedMessage)
 
 	logger := mv.logger.
@@ -221,6 +258,9 @@ func (mv *messageValidator) handleValidationError(ctx context.Context, peerID pe
 	}
 
 	kind, reason := classifyDiscard(err)
+	if kind == discardRejected && mv.isMsgIDSwitchDuplicate(err, receivedAt) {
+		kind = discardIgnored
+	}
 
 	result := pubsub.ValidationIgnore
 	if kind == discardRejected {

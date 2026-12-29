@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"time"
 
-	eth2api "github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.39.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/observability"
@@ -160,7 +159,7 @@ func recordRequest(
 			zap.Bool("maybe_fallback", maybeFallback),
 			fields.Took(duration),
 			zap.String("success", success),
-			zap.Error(err),
+			zap.Error(maskRequestURL(err)),
 		)
 	}
 
@@ -172,14 +171,8 @@ func recordRequest(
 		attribute.String("http.route_name", routeName),
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		// Error code of 0 signifies the presence of some error, see if we can clarify if further by using
-		// api error codes.
-		errCode := 0
-		var apiErr *eth2api.Error
-		if errors.As(err, &apiErr) {
-			errCode = apiErr.StatusCode
-		}
-		attr = append(attr, attribute.Int("http.response.error_status_code", errCode))
+		// An error without an HTTP status is recorded with code 0.
+		attr = append(attr, attribute.Int("http.response.error_status_code", responseStatusCode(err)))
 	}
 	// Record the request as a metric.
 	requestDurationHistogram.Record(

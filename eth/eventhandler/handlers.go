@@ -1,10 +1,12 @@
 package eventhandler
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
@@ -16,6 +18,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner"
 
 	"github.com/ssvlabs/ssv/eth/contract"
+	"github.com/ssvlabs/ssv/eth/sharepop"
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/operator/duties"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
@@ -23,8 +26,8 @@ import (
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
-// b64 encrypted key length is 256
-const encryptedKeyLength = 256
+// encryptedKeyLength is the width of one share ciphertext (RSA-2048) in sharesData.
+const encryptedKeyLength = sharepop.EncryptedKeyLength
 
 // contractParticipationDelay is the number of epochs after contract registration or reactivation
 // in which the validator can start participating.
@@ -38,6 +41,9 @@ var (
 	ErrSignatureVerification        = fmt.Errorf("signature verification failed")
 	ErrShareBelongsToDifferentOwner = fmt.Errorf("share already exists and belongs to different owner")
 	ErrValidatorShareNotFound       = fmt.Errorf("validator share not found")
+	ErrSharePubKeyInUse             = fmt.Errorf("share public key is already used by another validator")
+	ErrSharePoPRequired             = fmt.Errorf("share proof of possession is required")
+	ErrSharePoPVerification         = fmt.Errorf("share proof of possession verification failed")
 )
 
 // TODO: make sure all handlers are tested properly:
@@ -134,6 +140,7 @@ func (eh *EventHandler) handleValidatorAdded(
 	ctx context.Context,
 	txn basedb.Txn,
 	event *contract.ContractValidatorAdded,
+	popActive bool,
 ) (ownShare *ssvtypes.SSVShare, err error) {
 	logger := eh.logger.With(
 		fields.EventName(ValidatorAdded),
@@ -159,23 +166,47 @@ func (eh *EventHandler) handleValidatorAdded(
 		return nil, &MalformedEventError{Err: err}
 	}
 
-	// Calculate the expected length of constructed shares based on the number of operator IDs,
-	// signature length, public key length, and encrypted key length.
+	// The layout follows from the length. Which layout the event may use follows from the share PoP
+	// fork rule at the event's block (popActive, resolved per block by processBlockEvents before it
+	// opens txn), never from the wall clock.
 	operatorCount := len(event.OperatorIds)
-	signatureOffset := phase0.SignatureLength
-	pubKeysOffset := phase0.PublicKeyLength*operatorCount + signatureOffset
-	sharesExpectedLength := encryptedKeyLength*operatorCount + pubKeysOffset
-
-	if sharesExpectedLength != len(event.Shares) {
+	sharesData, err := sharepop.Parse(event.Shares, operatorCount)
+	if err != nil {
 		logger.Warn("malformed event: event shares length is not correct",
-			zap.Int("expected", sharesExpectedLength),
+			zap.Int("expected_legacy", sharepop.LegacyLength(operatorCount)),
+			zap.Int("expected_pop", sharepop.PoPLength(operatorCount)),
 			zap.Int("got", len(event.Shares)))
 		return nil, &MalformedEventError{Err: ErrIncorrectSharesLength}
 	}
 
-	signature := event.Shares[:signatureOffset]
-	sharePublicKeys := splitBytes(event.Shares[signatureOffset:pubKeysOffset], phase0.PublicKeyLength)
-	encryptedKeys := splitBytes(event.Shares[pubKeysOffset:], len(event.Shares[pubKeysOffset:])/operatorCount)
+	switch {
+	case sharesData.Layout == sharepop.LayoutPoP && !popActive:
+		// Before the fork the PoP layout has the wrong length, exactly as on a node without PoP.
+		logger.Warn("malformed event: event shares length is not correct",
+			zap.Int("expected", sharepop.LegacyLength(operatorCount)),
+			zap.Int("got", len(event.Shares)),
+			zap.Bool("share_pop_active", popActive))
+		return nil, &MalformedEventError{Err: ErrIncorrectSharesLength}
+	case sharesData.Layout == sharepop.LayoutLegacy && popActive:
+		logger.Warn("malformed event: share proof of possession is required",
+			zap.Int("expected", sharepop.PoPLength(operatorCount)),
+			zap.Int("got", len(event.Shares)),
+			zap.Bool("share_pop_active", popActive))
+		return nil, &MalformedEventError{Err: ErrSharePoPRequired}
+	}
+
+	// The PoP layout gets encoding checks (canonical, not the identity, in the subgroup) before any
+	// pairing. The legacy layout keeps today's checks unchanged.
+	if sharesData.Layout == sharepop.LayoutPoP {
+		if err := sharepop.CheckEncodings(event.PublicKey, sharesData); err != nil {
+			logger.Warn("malformed event: invalid share PoP encoding", zap.Error(err))
+			return nil, &MalformedEventError{Err: fmt.Errorf("%w: %w", ErrSharePoPVerification, err)}
+		}
+	}
+
+	signature := sharesData.Signature
+	sharePublicKeys := sharesData.SharePublicKeys
+	encryptedKeys := sharesData.EncryptedKeys
 
 	// verify sig
 	if err := verifySignature(signature, event.Owner, event.PublicKey, nonce); err != nil {
@@ -195,8 +226,40 @@ func (eh *EventHandler) handleValidatorAdded(
 		return nil, &MalformedEventError{Err: err}
 	}
 
+	// Every share key signed this registration. Checked before decryption and the key manager.
+	if sharesData.Layout == sharepop.LayoutPoP {
+		registration := sharepop.Registration{
+			ChainID:         eh.networkConfig.ChainID,
+			Contract:        eh.networkConfig.RegistryContractAddr,
+			Owner:           event.Owner,
+			Nonce:           uint16(nonce),
+			ValidatorPubKey: event.PublicKey,
+		}
+		if err := sharepop.VerifyProofs(registration, event.OperatorIds, sharesData); err != nil {
+			logger.Warn("malformed event: share proof of possession failed",
+				zap.Uint16("expected_nonce", uint16(nonce)),
+				zap.Error(err))
+			return nil, &MalformedEventError{Err: fmt.Errorf("%w: %w", ErrSharePoPVerification, err)}
+		}
+		logger.Debug("share proof of possession verified")
+	}
+
 	validatorShare, exists := eh.nodeStorage.Shares().Get(txn, event.PublicKey)
 	if !exists {
+		// The key manager and its slashing protection data are keyed by share public key, so an operator's share
+		// key may belong to one stored validator only. Every operator's key is checked, so that nodes with the
+		// same registry skip the same events. The exception is an undecryptable share: only its operator's node
+		// skips that registration, and may then accept a later one with the same key.
+		for i, operatorID := range event.OperatorIds {
+			if other, found := eh.validatorUsingShareKey(operatorID, sharePublicKeys[i]); found {
+				logger.Warn("malformed event: share public key is already used by another validator",
+					fields.OperatorID(operatorID),
+					zap.String("share_pubkey", hex.EncodeToString(sharePublicKeys[i])),
+					zap.String("other_validator_pubkey", hex.EncodeToString(other.ValidatorPubKey[:])))
+				return nil, &MalformedEventError{Err: ErrSharePubKeyInUse}
+			}
+		}
+
 		shareCreated, err := eh.handleShareCreation(ctx, txn, event, sharePublicKeys, encryptedKeys)
 		if err != nil {
 			var malformedEventError *MalformedEventError
@@ -248,7 +311,7 @@ func (eh *EventHandler) handleShareCreation(
 	}
 
 	if share.BelongsToOperator(eh.operatorDataStore.GetOperatorID()) {
-		if err := eh.keyManager.AddShare(ctx, txn, encryptedKey, phase0.BLSPubKey(share.SharePubKey)); err != nil {
+		if err := eh.keyManager.AddShare(ctx, encryptedKey, phase0.BLSPubKey(share.SharePubKey)); err != nil {
 			var shareDecryptionError ssvsigner.ShareDecryptionError
 			if errors.As(err, &shareDecryptionError) {
 				return nil, &MalformedEventError{Err: err}
@@ -371,14 +434,23 @@ func (eh *EventHandler) handleValidatorRemoved(ctx context.Context, txn basedb.T
 		return emptyPK, fmt.Errorf("could not remove validator share: %w", err)
 	}
 
-	isOperatorShare := share.BelongsToOperator(eh.operatorDataStore.GetOperatorID())
+	operatorID := eh.operatorDataStore.GetOperatorID()
+	isOperatorShare := share.BelongsToOperator(operatorID)
 	if isOperatorShare || eh.fullNode {
 		logger = logger.With(zap.String("validator_pubkey", hex.EncodeToString(share.ValidatorPubKey[:])))
 	}
 	if isOperatorShare {
-		err := eh.keyManager.RemoveShare(ctx, txn, phase0.BLSPubKey(share.SharePubKey))
+		err := eh.keyManager.RemoveShare(ctx, phase0.BLSPubKey(share.SharePubKey))
 		if err != nil {
 			return emptyPK, fmt.Errorf("could not remove share from ekm storage: %w", err)
+		}
+
+		// A validator stored before handleValidatorAdded rejected reused share keys may still use this key. It's
+		// removed anyway: the node doesn't store which of them registered first.
+		if other, found := eh.validatorUsingShareKey(operatorID, share.SharePubKey); found {
+			logger.Warn("share public key is still used by another validator, which can no longer sign with it",
+				zap.String("share_pubkey", hex.EncodeToString(share.SharePubKey)),
+				zap.String("other_validator_pubkey", hex.EncodeToString(other.ValidatorPubKey[:])))
 		}
 
 		// Remove validator from doppelganger service
@@ -393,6 +465,65 @@ func (eh *EventHandler) handleValidatorRemoved(ctx context.Context, txn basedb.T
 
 	logger.Debug("processed event")
 	return emptyPK, nil
+}
+
+// validatorUsingShareKey returns a stored validator whose share public key for operatorID is sharePubKey.
+// Liquidated validators count, as they keep their key for reactivation.
+func (eh *EventHandler) validatorUsingShareKey(
+	operatorID spectypes.OperatorID,
+	sharePubKey []byte,
+) (*ssvtypes.SSVShare, bool) {
+	for share, key := range eh.operatorShareKeys(operatorID) {
+		if bytes.Equal(key, sharePubKey) {
+			return share, true
+		}
+	}
+	return nil, false
+}
+
+// validatorsUsingShareKeys maps each of sharePubKeys to a stored validator that uses it for operatorID and passes
+// filter, in one pass over the operator's committees. Keys that no such validator uses are left out.
+func (eh *EventHandler) validatorsUsingShareKeys(
+	operatorID spectypes.OperatorID,
+	sharePubKeys map[string]struct{},
+	filter registrystorage.SharesFilter,
+) map[string]*ssvtypes.SSVShare {
+	using := make(map[string]*ssvtypes.SSVShare)
+	if len(sharePubKeys) == 0 {
+		return using
+	}
+	for share, key := range eh.operatorShareKeys(operatorID) {
+		if _, wanted := sharePubKeys[string(key)]; !wanted {
+			continue
+		}
+		if _, found := using[string(key)]; found || !filter(share) {
+			continue
+		}
+		using[string(key)] = share
+		if len(using) == len(sharePubKeys) {
+			return using
+		}
+	}
+	return using
+}
+
+// operatorShareKeys yields each stored validator in operatorID's committees, with its share public key for
+// operatorID. The store replaces committees instead of changing them, so reading them needs no lock.
+func (eh *EventHandler) operatorShareKeys(operatorID spectypes.OperatorID) iter.Seq2[*ssvtypes.SSVShare, []byte] {
+	return func(yield func(*ssvtypes.SSVShare, []byte) bool) {
+		for _, committee := range eh.nodeStorage.ValidatorStore().OperatorCommittees(operatorID) {
+			for _, share := range committee.Shares {
+				for _, member := range share.Committee {
+					if member.Signer == operatorID {
+						if !yield(share, member.SharePubKey) {
+							return
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 }
 
 func (eh *EventHandler) handleClusterLiquidated(txn basedb.Txn, event *contract.ContractClusterLiquidated) ([]*ssvtypes.SSVShare, error) {
@@ -436,9 +567,29 @@ func (eh *EventHandler) handleClusterReactivated(txn basedb.Txn, event *contract
 		return nil, fmt.Errorf("could not process cluster event: %w", err)
 	}
 
+	// A validator stored before handleValidatorAdded rejected reused share keys may sign with one of these keys. If
+	// one outside this cluster attests, its signing keeps the key's slashing protection current, and a bump would
+	// make it skip the current epoch. One that doesn't attest signs nothing that slashing protection covers, so a
+	// bump costs it nothing.
+	inCluster := registrystorage.ByClusterIDHash(ssvtypes.ComputeClusterIDHash(event.Owner, event.OperatorIds))
+	currentEpoch := eh.networkConfig.EstimatedCurrentEpoch()
+	attestingElsewhere := func(share *ssvtypes.SSVShare) bool {
+		return share.IsAttesting(currentEpoch) && !inCluster(share)
+	}
+	sharePubKeys := make(map[string]struct{}, len(toReactivate))
+	for _, share := range toReactivate {
+		sharePubKeys[string(share.SharePubKey)] = struct{}{}
+	}
+	inUse := eh.validatorsUsingShareKeys(eh.operatorDataStore.GetOperatorID(), sharePubKeys, attestingElsewhere)
+
 	// bump slashing protection for operator reactivated validators
 	for _, share := range toReactivate {
-		if err := eh.keyManager.BumpSlashingProtection(txn, phase0.BLSPubKey(share.SharePubKey)); err != nil {
+		if other, found := inUse[string(share.SharePubKey)]; found {
+			logger.Warn("share public key is used by another attesting validator, not bumping its slashing protection",
+				fields.Validator(share.ValidatorPubKey[:]),
+				zap.String("share_pubkey", hex.EncodeToString(share.SharePubKey)),
+				zap.String("other_validator_pubkey", hex.EncodeToString(other.ValidatorPubKey[:])))
+		} else if err := eh.keyManager.BumpSlashingProtection(phase0.BLSPubKey(share.SharePubKey)); err != nil {
 			return nil, fmt.Errorf("could not bump slashing protection: %w", err)
 		}
 
@@ -475,8 +626,15 @@ func (eh *EventHandler) handleFeeRecipientAddressUpdated(txn basedb.Txn, event *
 
 	feeRecipient := bellatrix.ExecutionAddress(event.RecipientAddress)
 
-	// Save or update fee recipient (handles all logic internally)
-	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient)
+	// The block's timestamp decides which proposer preferences the change applies to (SIP-94 §5), so operators
+	// must agree on it. The execution client fills it in with the logs of recent blocks. An event that comes
+	// without one (from an older block, or a local event) is recorded at the time of the owner's last recorded
+	// change (see registrystorage.EventBlock), which gives the same answers for the cutoffs in use.
+	block := registrystorage.EventBlock{Number: event.Raw.BlockNumber, Timestamp: event.Raw.BlockTimestamp}
+
+	// Save or update fee recipient. Within the block's transaction the change is written once per owner, when
+	// the block is done (see processBlockEvents).
+	r, err := eh.nodeStorage.SaveRecipientData(txn, event.Owner, feeRecipient, block)
 	if err != nil {
 		return false, fmt.Errorf("could not save recipient data: %w", err)
 	}
@@ -528,19 +686,6 @@ func (eh *EventHandler) handleValidatorExited(txn basedb.Txn, event *contract.Co
 	}
 
 	return ed, nil
-}
-
-func splitBytes(buf []byte, lim int) [][]byte {
-	var chunk []byte
-	chunks := make([][]byte, 0, len(buf)/lim+1)
-	for len(buf) >= lim {
-		chunk, buf = buf[:lim], buf[lim:]
-		chunks = append(chunks, chunk)
-	}
-	if len(buf) > 0 {
-		chunks = append(chunks, buf[:])
-	}
-	return chunks
 }
 
 // processClusterEvent handles registry contract event for cluster

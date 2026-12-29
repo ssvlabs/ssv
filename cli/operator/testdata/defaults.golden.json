@@ -71,6 +71,7 @@
   "ssv.CustomNetwork": "",
   "ssv.Network": "mainnet",
   "ssv.ValidatorOptions.ExperimentalGasLimit": "0",
+  "ssv.ValidatorOptions.ExperimentalGasLimitEPBS": "0",
   "ssv.ValidatorOptions.FullNode": "false",
   "ssv.ValidatorOptions.HistorySyncBatchSize": "25",
   "ssv.ValidatorOptions.MetadataUpdateInterval": "12m0s",

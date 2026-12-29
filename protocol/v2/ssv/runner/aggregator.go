@@ -92,6 +92,14 @@ func NewAggregatorRunner(opts AggregatorRunnerOptions) (Runner, error) {
 	}, nil
 }
 
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
+func (r *AggregatorRunner) RunningDutySlot() phase0.Slot {
+	if r == nil {
+		return 0
+	}
+	return r.runningDutySlot()
+}
+
 func (r *AggregatorRunner) StartNewDuty(ctx context.Context, logger *zap.Logger, duty spectypes.Duty, quorum uint64) error {
 	validatorDuty, err := validatorDutyFromDuty(duty)
 	if err != nil {
@@ -357,7 +365,7 @@ func (r *AggregatorRunner) ProcessPostConsensus(ctx context.Context, logger *zap
 	start := time.Now()
 	if err := r.beacon.SubmitSignedAggregateSelectionProof(ctx, msg); err != nil {
 		recordFailedSubmission(ctx, spectypes.BNRoleAggregator)
-		const errMsg = "could not submit to Beacon chain reconstructed contribution and proof"
+		const errMsg = "could not submit to Beacon chain reconstructed signed aggregate and proof"
 		logger.Error(errMsg, fields.Took(time.Since(start)), zap.Error(err))
 		return fmt.Errorf("%s: %w", errMsg, err)
 	}

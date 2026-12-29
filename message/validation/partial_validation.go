@@ -55,7 +55,16 @@ func (mv *messageValidator) validatePartialSignatureMessage(
 		return partialSignatureMessages, err
 	}
 
-	state := mv.validatorState(ssvMessage.GetID(), committeeInfo)
+	// The stateless checks above (size, decode, topic, domain, semantics) run without the per-message
+	// validation mutex, so a message that fails them creates no lock entry.
+	if err := ctx.Err(); err != nil {
+		return partialSignatureMessages, err
+	}
+	validationMu := mv.getValidationLock(ssvMessage.GetID())
+	validationMu.Lock()
+	defer validationMu.Unlock()
+
+	state, cached := mv.peekValidatorState(ssvMessage.GetID(), committeeInfo)
 	if err := mv.validatePartialSigMessagesByDutyLogic(signedSSVMessage, partialSignatureMessages, committeeInfo, receivedFrom, receivedAt, state); err != nil {
 		return partialSignatureMessages, err
 	}
@@ -72,6 +81,9 @@ func (mv *messageValidator) validatePartialSignatureMessage(
 		return partialSignatureMessages, e
 	}
 
+	if !cached {
+		mv.storeValidatorState(ssvMessage.GetID(), state)
+	}
 	if err := mv.updatePartialSignatureState(partialSignatureMessages, receivedFrom, state, signer, committeeInfo); err != nil {
 		return partialSignatureMessages, err
 	}
@@ -90,7 +102,7 @@ func (mv *messageValidator) validatePartialSignatureMessageSemantics(
 	// Rule: If role is invalid
 	if !mv.validRoleAtSlot(role, slot) {
 		e := ErrInvalidRole
-		e.got = fmt.Sprintf("%v (%d) @ slot %v", role, role, slot)
+		e.got = fmt.Sprintf("%v (%d) @ slot %v", ssvtypes.RunnerRoleToString(role), role, slot)
 		return e
 	}
 
@@ -199,7 +211,7 @@ func (mv *messageValidator) validatePartialSigMessagesByDutyLogic(
 	// Rule: validator registrations end at the Gloas fork (SIP #94 §5). One with a Gloas slot is rejected by
 	// validRoleAtSlot; from the epoch after the fork, one with any slot can only be a replay, as registrations
 	// have no lateness limit. IGNORE, not REJECT: the condition comes from the local clock, not the message.
-	if role == spectypes.RoleValidatorRegistration && mv.registrationsRetired(receivedAt) {
+	if role == ssvtypes.RoleValidatorRegistration && mv.registrationsRetired(receivedAt) {
 		return ErrValidatorRegistrationRetired
 	}
 
@@ -243,7 +255,9 @@ func (mv *messageValidator) validatePartialSigMessagesByDutyLogic(
 
 	// Rule: current slot must be between duty's starting slot and:
 	// - duty's starting slot + 34 (committee, aggregator, and aggregator committee)
-	// - duty's starting slot + 3 (other duties)
+	// - duty's starting slot + 3 (proposer, sync committee contribution, and PTC attestation)
+	// - duty's starting slot + 2 (proposer preferences, which may also arrive from the epoch before the slot's)
+	// - no upper bound (validator registration and voluntary exit)
 	if err := mv.validateSlotTime(messageSlot, role, receivedAt); err != nil {
 		return err
 	}
@@ -306,7 +320,7 @@ func (mv *messageValidator) validatePartialSigMessagesByDutyLogic(
 // registrationsRetired reports whether receivedAt is past the Gloas fork epoch, from which no validator
 // registration is accepted. The fork epoch itself still admits those in flight from the last pre-fork slots.
 func (mv *messageValidator) registrationsRetired(receivedAt time.Time) bool {
-	epoch := mv.netCfg.EstimatedEpochAtSlot(mv.netCfg.EstimatedSlotAtTime(receivedAt))
+	epoch := mv.netCfg.EstimatedEpochAtTime(receivedAt)
 	return epoch > 0 && mv.netCfg.IsGloas(epoch-1)
 }
 
@@ -336,7 +350,7 @@ func validatePartialSignatureMessageLimit(
 	peerState := signerState.peekPeer(receivedFrom)
 	switch m.Type {
 	case spectypes.RandaoPartialSig, ssvtypes.SelectionProofPartialSig, ssvtypes.ContributionProofs,
-		spectypes.ValidatorRegistrationPartialSig, spectypes.VoluntaryExitPartialSig,
+		ssvtypes.ValidatorRegistrationPartialSig, spectypes.VoluntaryExitPartialSig,
 		spectypes.AggregatorCommitteePartialSig, spectypes.PTCAttesterPartialSig:
 		if peerState.SeenMsgTypes.reachedPreConsensusLimit() {
 			// Check if the same peer is sending us a "logical duplicate" message, reject message to punish.
@@ -463,7 +477,7 @@ func (mv *messageValidator) validPartialSigMsgType(msgType spectypes.PartialSigM
 		spectypes.RandaoPartialSig,
 		ssvtypes.SelectionProofPartialSig,
 		ssvtypes.ContributionProofs,
-		spectypes.ValidatorRegistrationPartialSig,
+		ssvtypes.ValidatorRegistrationPartialSig,
 		spectypes.VoluntaryExitPartialSig,
 		spectypes.AggregatorCommitteePartialSig,
 		spectypes.PTCAttesterPartialSig,
@@ -485,8 +499,8 @@ func (mv *messageValidator) partialSignatureTypeMatchesRole(msgType spectypes.Pa
 		return msgType == spectypes.PostConsensusPartialSig || msgType == spectypes.RandaoPartialSig
 	case ssvtypes.RoleSyncCommitteeContribution:
 		return msgType == spectypes.PostConsensusPartialSig || msgType == ssvtypes.ContributionProofs
-	case spectypes.RoleValidatorRegistration:
-		return msgType == spectypes.ValidatorRegistrationPartialSig
+	case ssvtypes.RoleValidatorRegistration:
+		return msgType == ssvtypes.ValidatorRegistrationPartialSig
 	case spectypes.RoleVoluntaryExit:
 		return msgType == spectypes.VoluntaryExitPartialSig
 	case spectypes.RoleAggregatorCommittee:

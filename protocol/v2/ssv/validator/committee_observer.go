@@ -44,7 +44,11 @@ type CommitteeObserver struct {
 	aggregatorRoots      *ttlcache.Cache[phase0.Root, struct{}]
 	syncCommRoots        *ttlcache.Cache[phase0.Root, struct{}]
 	syncCommContribRoots *ttlcache.Cache[phase0.Root, struct{}]
-	domainCache          *DomainCache
+	// envelopeRoots holds the §6 envelope signing roots of proposed Gloas self-build values, so the envelope
+	// quorum riding the proposer's post-consensus packet isn't counted as the proposal's. Roots of undecided
+	// rounds never reach quorum.
+	envelopeRoots *ttlcache.Cache[phase0.Root, struct{}]
+	domainCache   *DomainCache
 
 	// cache to identify and skip duplicate computations of attester/sync committee roots
 	beaconVoteRoots *ttlcache.Cache[BeaconVoteCacheKey, struct{}]
@@ -82,6 +86,7 @@ type CommitteeObserverOptions struct {
 	AggregatorRoots      *ttlcache.Cache[phase0.Root, struct{}]
 	SyncCommRoots        *ttlcache.Cache[phase0.Root, struct{}]
 	SyncCommContribRoots *ttlcache.Cache[phase0.Root, struct{}]
+	EnvelopeRoots        *ttlcache.Cache[phase0.Root, struct{}]
 	BeaconVoteRoots      *ttlcache.Cache[BeaconVoteCacheKey, struct{}]
 	AggregatorCommRoots  *ttlcache.Cache[AggregatorCommitteeCacheKey, struct{}]
 	DomainCache          *DomainCache
@@ -101,6 +106,7 @@ func NewCommitteeObserver(msgID spectypes.MessageID, opts CommitteeObserverOptio
 		aggregatorRoots:          opts.AggregatorRoots,
 		syncCommRoots:            opts.SyncCommRoots,
 		syncCommContribRoots:     opts.SyncCommContribRoots,
+		envelopeRoots:            opts.EnvelopeRoots,
 		domainCache:              opts.DomainCache,
 		beaconVoteRoots:          opts.BeaconVoteRoots,
 		aggregatorCommitteeRoots: opts.AggregatorCommRoots,
@@ -127,8 +133,12 @@ func (ncv *CommitteeObserver) ProcessMessage(msg *queue.SSVMessage) error {
 	if err := partialSigMessages.Decode(msg.GetData()); err != nil {
 		return fmt.Errorf("failed to get partial signature message from network message %w", err)
 	}
-	if partialSigMessages.Type != spectypes.PostConsensusPartialSig {
-		return fmt.Errorf("not processing message type %d", partialSigMessages.Type)
+	record, err := recordsParticipation(partialSigMessages.Type)
+	if err != nil {
+		return err
+	}
+	if !record {
+		return nil
 	}
 
 	slot := partialSigMessages.Slot
@@ -161,6 +171,13 @@ func (ncv *CommitteeObserver) ProcessMessage(msg *queue.SSVMessage) error {
 			return fmt.Errorf("could not find share for validator with index %d", key.ValidatorIndex)
 		}
 
+		if role == spectypes.RoleProposer && ncv.isEnvelopeRoot(key.Root) {
+			// The proposal's participation is the block root's quorum alone (SIP #94 §4). SaveRoots learns the
+			// envelope root from the proposal, a consensus round trip before this quorum; if the worker pool
+			// reorders the two, the envelope counts as the proposal's (the committee roots share this dependence).
+			continue
+		}
+
 		beaconRoles := ncv.getBeaconRoles(msg, key.Root)
 		if len(beaconRoles) == 0 {
 			logger.Warn("no roles found for quorum root",
@@ -175,7 +192,7 @@ func (ncv *CommitteeObserver) ProcessMessage(msg *queue.SSVMessage) error {
 		for _, beaconRole := range beaconRoles {
 			roleStorage := ncv.Storage.Get(beaconRole)
 			if roleStorage == nil {
-				return fmt.Errorf("storage doesn't exist for beacon role: %v", beaconRole)
+				return fmt.Errorf("storage doesn't exist for beacon role: %v", ssvtypes.BeaconRoleToString(beaconRole))
 			}
 
 			updated, err := roleStorage.SaveParticipants(validator.ValidatorPubKey, slot, quorum)
@@ -249,13 +266,37 @@ func (ncv *CommitteeObserver) getBeaconRoles(msg *queue.SSVMessage, root phase0.
 		return []spectypes.BeaconRole{spectypes.BNRoleProposer}
 	case ssvtypes.RoleSyncCommitteeContribution:
 		return []spectypes.BeaconRole{spectypes.BNRoleSyncCommitteeContribution}
-	case spectypes.RoleValidatorRegistration:
-		return []spectypes.BeaconRole{spectypes.BNRoleValidatorRegistration}
+	case ssvtypes.RoleValidatorRegistration:
+		return []spectypes.BeaconRole{ssvtypes.BNRoleValidatorRegistration}
 	case spectypes.RoleVoluntaryExit:
 		return []spectypes.BeaconRole{spectypes.BNRoleVoluntaryExit}
+	case spectypes.RolePTCAttester:
+		return []spectypes.BeaconRole{spectypes.BNRolePTCAttester}
+	case spectypes.RoleProposerPreferences:
+		return []spectypes.BeaconRole{spectypes.BNRoleProposerPreferences}
 	default:
 		return nil
 	}
+}
+
+// recordsParticipation reports whether a packet of this type records participation: a post-consensus one,
+// or the single signing round of the PTC attestation or the proposer preferences (SIP #94 §3, §5). Request
+// auth records nothing, as signing a builder token isn't the preferences duty; any other type is an error.
+func recordsParticipation(msgType spectypes.PartialSigMsgType) (bool, error) {
+	switch msgType {
+	case spectypes.PostConsensusPartialSig, spectypes.PTCAttesterPartialSig, spectypes.ProposerPreferencesPartialSig:
+		return true, nil
+	case spectypes.RequestAuthPartialSig:
+		return false, nil
+	default:
+		return false, fmt.Errorf("not processing message type %d", msgType)
+	}
+}
+
+// isEnvelopeRoot reports whether root is a §6 envelope signing root learnt from a proposed Gloas
+// self-build value (see SaveRoots).
+func (ncv *CommitteeObserver) isEnvelopeRoot(root phase0.Root) bool {
+	return ncv.envelopeRoots != nil && ncv.envelopeRoots.Has(root)
 }
 
 type validatorIndexAndRoot struct {
@@ -263,6 +304,9 @@ type validatorIndexAndRoot struct {
 	Root           phase0.Root
 }
 
+// VerifySig records a post-consensus packet's partial signatures in the slot's container, for archive
+// mode's tracing. Despite the name, it BLS-verifies a signature only when one is already held for the same
+// signer and root (resolveDuplicateSignature); message validation has authenticated the sender.
 func (ncv *CommitteeObserver) VerifySig(partialMsgs *spectypes.PartialSignatureMessages) error {
 	ncv.Lock()
 	defer ncv.Unlock()
@@ -429,8 +473,9 @@ func (ncv *CommitteeObserver) SaveRoots(ctx context.Context, msg *queue.SSVMessa
 	switch msg.MsgID.GetRoleType() {
 	case spectypes.RoleCommittee:
 		// On Gloas slots the decided value is a GloasBeaconVote (120B) carrying the attestation index;
-		// before Gloas it is a plain BeaconVote (112B). Decode into the matching type.
-		beaconVote := &spectypes.BeaconVote{}
+		// before Gloas it is a PreGloasBeaconVote (112B). Decode into the matching type. beaconVote keeps
+		// the fields both share, and gloasIndex the Gloas index.
+		var beaconVote *ssvtypes.PreGloasBeaconVote
 		var gloasIndex *phase0.CommitteeIndex
 		if ncv.beaconConfig.IsGloas(epoch) {
 			gv := &gloas.GloasBeaconVote{}
@@ -438,12 +483,16 @@ func (ncv *CommitteeObserver) SaveRoots(ctx context.Context, msg *queue.SSVMessa
 				ncv.logger.Debug("❗ failed to decode gloas beacon vote from proposal", zap.Error(err))
 				return err
 			}
-			beaconVote = &spectypes.BeaconVote{BlockRoot: gv.BlockRoot, Source: gv.Source, Target: gv.Target}
+			beaconVote = &ssvtypes.PreGloasBeaconVote{BlockRoot: gv.BlockRoot, Source: gv.Source, Target: gv.Target}
 			index := gv.AttestationDataIndex
 			gloasIndex = &index
-		} else if err := beaconVote.Decode(msg.SignedSSVMessage.FullData); err != nil {
-			ncv.logger.Debug("❗ failed to decode beacon vote from proposal", zap.Error(err))
-			return err
+		} else {
+			pv := &ssvtypes.PreGloasBeaconVote{}
+			if err := pv.Decode(msg.SignedSSVMessage.FullData); err != nil {
+				ncv.logger.Debug("❗ failed to decode beacon vote from proposal", zap.Error(err))
+				return err
+			}
+			beaconVote = pv
 		}
 
 		bnCacheKey := BeaconVoteCacheKey{root: beaconVote.BlockRoot, height: qbftMsg.Height}
@@ -491,12 +540,48 @@ func (ncv *CommitteeObserver) SaveRoots(ctx context.Context, msg *queue.SSVMessa
 		// cache the roots for this consensus data and height
 		ncv.aggregatorCommitteeRoots.Set(aggCacheKey, struct{}{}, ttlcache.DefaultTTL)
 		return nil
+	case spectypes.RoleProposer:
+		// Learn a Gloas self-build value's §6 envelope root (see envelopeRoots).
+		if !ncv.beaconConfig.IsGloasAtSlot(phase0.Slot(qbftMsg.Height)) || ncv.envelopeRoots == nil {
+			return nil
+		}
+		return ncv.saveEnvelopeRoot(ctx, epoch, msg.SignedSSVMessage.FullData)
 	default:
 		return nil
 	}
 }
 
-func (ncv *CommitteeObserver) saveAttesterRoots(ctx context.Context, epoch phase0.Epoch, beaconVote *spectypes.BeaconVote, gloasIndex *phase0.CommitteeIndex, qbftMsg *specqbft.Message) error {
+// saveEnvelopeRoot records the §6 envelope signing root a proposed Gloas value commits to, when its bid
+// is self-build (SIP #94 §6).
+func (ncv *CommitteeObserver) saveEnvelopeRoot(ctx context.Context, epoch phase0.Epoch, fullData []byte) error {
+	consData := &spectypes.ProposerConsensusData{}
+	if err := consData.Decode(fullData); err != nil {
+		return fmt.Errorf("decode proposer consensus data from proposal: %w", err)
+	}
+	proposalData, err := gloas.DecodeGloasProposalData(consData.DataSSZ)
+	if err != nil {
+		return fmt.Errorf("decode gloas proposal data from proposal: %w", err)
+	}
+	if !proposalData.SelfBuild() {
+		return nil
+	}
+	envelope, err := proposalData.DeriveBlindedEnvelope()
+	if err != nil {
+		return fmt.Errorf("derive blinded envelope: %w", err)
+	}
+	domain, err := ncv.domainCache.Get(ctx, epoch, phase0.DomainType(spectypes.DomainBeaconBuilder))
+	if err != nil {
+		return fmt.Errorf("get beacon builder domain: %w", err)
+	}
+	root, err := spectypes.ComputeETHSigningRoot(envelope, domain)
+	if err != nil {
+		return fmt.Errorf("compute envelope signing root: %w", err)
+	}
+	ncv.envelopeRoots.Set(root, struct{}{}, ttlcache.DefaultTTL)
+	return nil
+}
+
+func (ncv *CommitteeObserver) saveAttesterRoots(ctx context.Context, epoch phase0.Epoch, beaconVote *ssvtypes.PreGloasBeaconVote, gloasIndex *phase0.CommitteeIndex, qbftMsg *specqbft.Message) error {
 	attesterDomain, err := ncv.domainCache.Get(ctx, epoch, spectypes.DomainAttester)
 	if err != nil {
 		return err
@@ -530,7 +615,7 @@ func (ncv *CommitteeObserver) saveAttesterRoots(ctx context.Context, epoch phase
 func (ncv *CommitteeObserver) saveSyncCommRoots(
 	ctx context.Context,
 	epoch phase0.Epoch,
-	beaconVote *spectypes.BeaconVote,
+	beaconVote *ssvtypes.PreGloasBeaconVote,
 ) error {
 	syncCommDomain, err := ncv.domainCache.Get(ctx, epoch, spectypes.DomainSyncCommittee)
 	if err != nil {
@@ -553,7 +638,7 @@ func (ncv *CommitteeObserver) saveAggregatorRoots(
 	epoch phase0.Epoch,
 	data *spectypes.AggregatorCommitteeConsensusData,
 ) error {
-	aggregateAndProofs, err := data.GetAggregateAndProofs()
+	aggregateAndProofs, err := ssvtypes.GetAggregateAndProofs(data)
 	if err != nil {
 		return err
 	}
@@ -563,7 +648,7 @@ func (ncv *CommitteeObserver) saveAggregatorRoots(
 		return err
 	}
 	for _, aggAndProof := range aggregateAndProofs {
-		hashRoot, err := spectypes.GetAggregateAndProofHashRoot(aggAndProof)
+		hashRoot, err := ssvtypes.GetAggregateAndProofHashRoot(aggAndProof)
 		if err != nil {
 			continue
 		}
@@ -611,7 +696,7 @@ func (ncv *CommitteeObserver) postConsensusContainerCapacity() int {
 	return int(ncv.beaconConfig.SlotsPerEpoch) + validation.LateSlotAllowance
 }
 
-func constructAttestationData(vote *spectypes.BeaconVote, slot phase0.Slot, committeeIndex phase0.CommitteeIndex) *phase0.AttestationData {
+func constructAttestationData(vote *ssvtypes.PreGloasBeaconVote, slot phase0.Slot, committeeIndex phase0.CommitteeIndex) *phase0.AttestationData {
 	return &phase0.AttestationData{
 		Slot:            slot,
 		Index:           committeeIndex,

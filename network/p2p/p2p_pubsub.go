@@ -126,7 +126,7 @@ func (n *p2pNetwork) BroadcastAtSlot(msg *spectypes.SignedSSVMessage, slot phase
 	topicPeers, _ := n.topicsCtrl.Peers(topic)
 	n.logger.Debug("📤 broadcast message to topic",
 		fields.MessageID(msg.SSVMessage.MsgID),
-		zap.String("gossip_msg_id", hex.EncodeToString([]byte(topics.MsgID(encodedMsg)))),
+		zap.String("gossip_msg_id", hex.EncodeToString([]byte(topics.PublishMsgID(n.cfg.NetworkConfig, topic, encodedMsg)))),
 		fields.Topic(topic),
 		zap.Int("topic_peers", len(topicPeers)),
 	)

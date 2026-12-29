@@ -9,28 +9,31 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
 
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
+	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
 type errFeeRecipientProvider struct{}
 
-func (errFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (errFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 }
 
-// fixedFeeRecipientProvider returns the same fee recipient for every validator, so every "operator"
-// in a test freezes byte-identical preferences.
+// fixedFeeRecipientProvider always returns addr, so every "operator" in a test freezes byte-identical preferences.
 type fixedFeeRecipientProvider struct{ addr bellatrix.ExecutionAddress }
 
-func (p fixedFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (p fixedFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	return p.addr, nil
 }
 
@@ -170,7 +173,7 @@ func TestProposerPreferencesRunner_stashesOnlyTheLookahead(t *testing.T) {
 	disp := r.(*ProposerPreferencesRunner)
 
 	current := netCfg.EstimatedCurrentSlot()
-	beyond := netCfg.FirstSlotAtEpoch(netCfg.EstimatedEpochAtSlot(current) + preferencesLookaheadEpochs + 1)
+	beyond := netCfg.FirstSlotAtEpoch(netCfg.EstimatedEpochAtSlot(current) + networkconfig.MinSeedLookahead + 1)
 	for _, slot := range []phase0.Slot{current - 1, current, beyond - 1, beyond} {
 		disp.stashPending(&spectypes.PartialSignatureMessages{
 			Type:     spectypes.ProposerPreferencesPartialSig,
@@ -412,7 +415,7 @@ type switchableFeeRecipientProvider struct {
 	fail bool
 }
 
-func (p *switchableFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+func (p *switchableFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.ExecutionAddress, error) {
 	if p.fail {
 		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient")
 	}
@@ -584,5 +587,216 @@ func TestProposerPreferencesSlotRunner_buildFallsBackToLastDependentRoot(t *test
 
 		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
 		require.Empty(t, network.BroadcastedMsgs)
+	})
+}
+
+// cutoffRecordingFeeRecipientProvider answers by cutoff and records the cutoffs it was asked for.
+type cutoffRecordingFeeRecipientProvider struct {
+	byCutoff map[uint64]bellatrix.ExecutionAddress
+	err      error
+	asked    []uint64
+}
+
+func (p *cutoffRecordingFeeRecipientProvider) GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	p.asked = append(p.asked, cutoff)
+	if p.err != nil {
+		return bellatrix.ExecutionAddress{}, p.err
+	}
+	return p.byCutoff[cutoff], nil
+}
+
+// The preference carries the owner's fee recipient as of the proposal epoch's cutoff, the start of the epoch
+// MIN_SEED_LOOKAHEAD before it (SIP #94 §5), and nothing is signed while the contract events aren't processed
+// past that cutoff.
+func TestProposerPreferencesRunner_feeRecipientAsOfCutoff(t *testing.T) {
+	keySet := spectestingutils.Testing4SharesSet()
+	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
+	cfg := cloneTestNetworkConfig()
+	const quorum = 3
+
+	newRunner := func(t *testing.T, feeRecipients *cutoffRecordingFeeRecipientProvider, builders ...gloas.BuilderEntry) (*ProposerPreferencesRunner, *protocoltesting.TestingNetwork) {
+		t.Helper()
+		network := protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1])
+		runnerIface, err := NewProposerPreferencesRunner(ProposerPreferencesRunnerOptions{
+			BaseRunnerOptions: BaseRunnerOptions{
+				NetworkConfig:  cfg,
+				Share:          map[phase0.ValidatorIndex]*spectypes.Share{share.ValidatorIndex: share},
+				Beacon:         &prefsTestBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), dependentRoot: phase0.Root{0xaa}},
+				Network:        network,
+				Signer:         ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager()),
+				OperatorSigner: spectestingutils.NewOperatorSigner(keySet, 1),
+			},
+			FeeRecipientProvider: feeRecipients,
+			Builders:             gloas.BuilderConfig{Entries: builders},
+			RequestAuthCache:     ssv.NewRequestAuthCache(cfg.EstimatedCurrentSlot),
+		})
+		require.NoError(t, err)
+		return runnerIface.(*ProposerPreferencesRunner), network
+	}
+
+	// A proposal slot in the next epoch: its cutoff is the start of the current epoch.
+	currentEpoch := cfg.EstimatedCurrentEpoch()
+	proposalSlot := cfg.FirstSlotAtEpoch(currentEpoch+1) + 3
+	cutoff := uint64(cfg.EpochStartTime(currentEpoch).Unix())
+	require.Equal(t, cutoff, cfg.ProposerPreferencesFeeRecipientCutoff(currentEpoch+1))
+	duty := &spectypes.ValidatorDuty{
+		Type:           spectypes.BNRoleProposerPreferences,
+		PubKey:         spectestingutils.TestingValidatorPubKey,
+		Slot:           proposalSlot,
+		ValidatorIndex: share.ValidatorIndex,
+	}
+
+	t.Run("signs the value as of the cutoff", func(t *testing.T) {
+		asOfCutoff := bellatrix.ExecutionAddress{0xc0}
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: asOfCutoff}}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff}, feeRecipients.asked)
+		require.Len(t, network.BroadcastedMsgs, 1)
+		require.Equal(t, asOfCutoff, disp.bySlot[proposalSlot].proposerPreferences.FeeRecipient)
+
+		// A re-emission for the slot asks for the same cutoff, so it signs the same value.
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff, cutoff}, feeRecipients.asked)
+		require.Len(t, network.BroadcastedMsgs, 1)
+	})
+
+	t.Run("signs nothing while the events aren't processed past the cutoff", func(t *testing.T) {
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{err: registrystorage.ErrFeeRecipientEventsNotCovered}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Equal(t, []uint64{cutoff}, feeRecipients.asked)
+		require.Empty(t, network.BroadcastedMsgs)
+		require.Nil(t, disp.bySlot[proposalSlot].proposerPreferences)
+		// It isn't a failed duty: the slot is emitted again once the events are past the cutoff.
+		requireDutyOpen(t, disp.bySlot[proposalSlot].BaseRunner)
+	})
+
+	t.Run("abstains when the fee recipient as of the cutoff is unknown", func(t *testing.T) {
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{err: registrystorage.ErrFeeRecipientUnknown}
+		disp, network := newRunner(t, feeRecipients)
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Empty(t, network.BroadcastedMsgs)
+		sub := disp.bySlot[proposalSlot]
+		require.Nil(t, sub.proposerPreferences)
+		// Concluded as not required, not as failed: a failed duty isn't marked succeeded.
+		require.Nil(t, sub.dutyConcluded, "the duty is concluded")
+		require.True(t, sub.State.Succeeded)
+	})
+
+	// SIP #94 §5: neither round gates the other. The request-auth round has no fee recipient in it, so it
+	// goes out while the preference waits for the events; the emission that follows signs the preference and
+	// doesn't repeat the auth partial.
+	t.Run("the request-auth round doesn't wait for the events", func(t *testing.T) {
+		asOfCutoff := bellatrix.ExecutionAddress{0xc0}
+		feeRecipients := &cutoffRecordingFeeRecipientProvider{
+			byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: asOfCutoff},
+			err:      fmt.Errorf("as of %d: %w", cutoff, registrystorage.ErrFeeRecipientEventsNotCovered),
+		}
+		disp, network := newRunner(t, feeRecipients, gloas.BuilderEntry{URL: "https://builder-a.example.com"})
+
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Len(t, network.BroadcastedMsgs, 1)
+		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs))
+		waiting := disp.bySlot[proposalSlot]
+		require.Nil(t, waiting.proposerPreferences)
+		requireDutyOpen(t, waiting.BaseRunner)
+
+		// The events are processed past the cutoff and the scheduler emits the slot again.
+		feeRecipients.err = nil
+		require.NoError(t, disp.StartNewDuty(context.Background(), zap.NewNop(), duty, quorum))
+		require.Len(t, network.BroadcastedMsgs, 2)
+		require.Equal(t, []int{1}, broadcastRequestAuthEntries(t, network.BroadcastedMsgs), "the auth partial is broadcast once")
+		require.NotSame(t, waiting, disp.bySlot[proposalSlot])
+		require.Equal(t, asOfCutoff, disp.bySlot[proposalSlot].proposerPreferences.FeeRecipient)
+	})
+
+	t.Run("the first epochs share the genesis cutoff", func(t *testing.T) {
+		genesis := uint64(cfg.EpochStartTime(0).Unix())
+		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(0))
+		require.Equal(t, genesis, cfg.ProposerPreferencesFeeRecipientCutoff(1))
+		require.Equal(t, uint64(cfg.EpochStartTime(1).Unix()), cfg.ProposerPreferencesFeeRecipientCutoff(2))
+	})
+}
+
+// requireDutyOpen checks that the duty is running and hasn't concluded: concluding it, as failed or otherwise,
+// hands the outcome to the watcher and clears dutyConcluded.
+func requireDutyOpen(t *testing.T, b *BaseRunner) {
+	t.Helper()
+	require.True(t, b.hasDutyRunning())
+	require.NotNil(t, b.dutyConcluded, "the duty has concluded")
+}
+
+// The target gas limit (EIP-8261): the operator's configured value always wins, even above the schedule; otherwise
+// the SSV config's schedule value for the proposal slot's epoch — not the current one; otherwise 36M. The default
+// cases name the literal, not DefaultGasLimit: with no schedule entry active every client in a cluster has to sign
+// the same value, so a change to the constant (which is also the validator-registration default) must fail here.
+func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
+	keySet := spectestingutils.Testing4SharesSet()
+	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
+
+	const (
+		scheduleEpoch = phase0.Epoch(1000)
+		scheduled     = uint64(200_000_000)
+	)
+	withSchedule := cloneTestNetworkConfig()
+	withSchedule.GasLimitSchedule = []networkconfig.GasLimitScheduleEntry{{Epoch: scheduleEpoch, GasLimit: scheduled}}
+	firstScheduledSlot := withSchedule.FirstSlotAtEpoch(scheduleEpoch)
+
+	build := func(t *testing.T, cfg *networkconfig.Network, configured uint64, proposalSlot phase0.Slot, logger *zap.Logger) uint64 {
+		t.Helper()
+		sub := newProposerPreferencesSlotRunner(ProposerPreferencesRunnerOptions{
+			BaseRunnerOptions: BaseRunnerOptions{
+				NetworkConfig: cfg,
+				Share:         map[phase0.ValidatorIndex]*spectypes.Share{share.ValidatorIndex: share},
+				Beacon:        &prefsTestBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), dependentRoot: phase0.Root{0x01}},
+			},
+			FeeRecipientProvider: fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xfe}},
+			GasLimit:             configured,
+		}, nil)
+		prefs, err := sub.buildProposerPreferences(context.Background(), logger, proposalSlot)
+		require.NoError(t, err)
+		require.Equal(t, proposalSlot, prefs.ProposalSlot)
+		return prefs.TargetGasLimit
+	}
+
+	tests := map[string]struct {
+		cfg          *networkconfig.Network
+		configured   uint64
+		proposalSlot phase0.Slot
+		want         uint64
+	}{
+		"no schedule, not configured: default":                {cfg: cloneTestNetworkConfig(), proposalSlot: firstScheduledSlot, want: 36_000_000},
+		"no schedule, configured: configured":                 {cfg: cloneTestNetworkConfig(), configured: 45_000_000, proposalSlot: firstScheduledSlot, want: 45_000_000},
+		"proposal epoch before the entry: default":            {cfg: withSchedule, proposalSlot: firstScheduledSlot - 1, want: 36_000_000},
+		"proposal epoch at the entry: scheduled":              {cfg: withSchedule, proposalSlot: firstScheduledSlot, want: scheduled},
+		"proposal epoch after the entry: scheduled":           {cfg: withSchedule, proposalSlot: firstScheduledSlot + 100, want: scheduled},
+		"configured below the schedule: configured":           {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot, want: 60_000_000},
+		"configured, proposal epoch before the entry":         {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot - 1, want: 60_000_000},
+		"configured above the schedule: still the configured": {cfg: withSchedule, configured: 300_000_000, proposalSlot: firstScheduledSlot, want: 300_000_000},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tt.want, build(t, tt.cfg, tt.configured, tt.proposalSlot, zap.NewNop()))
+		})
+	}
+
+	t.Run("the source is logged at debug", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		build(t, withSchedule, 0, firstScheduledSlot, zap.New(core))
+		entries := logs.FilterMessageSnippet("target gas limit").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.DebugLevel, entries[0].Level)
+		require.Equal(t, gasLimitSourceSchedule, entries[0].ContextMap()["source"])
+	})
+	// The configured-above-schedule warning is node-wide and emitted once at startup (validator.NewController), not
+	// through a validator's duty logger.
+	t.Run("a configured value above the schedule doesn't warn per duty", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		require.Equal(t, uint64(300_000_000), build(t, withSchedule, 300_000_000, firstScheduledSlot, zap.New(core)))
+		require.Zero(t, logs.Len())
 	})
 }

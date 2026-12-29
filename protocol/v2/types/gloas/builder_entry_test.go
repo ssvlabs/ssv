@@ -2,6 +2,7 @@ package gloas
 
 import (
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,12 +51,54 @@ func TestDefaultAuthData(t *testing.T) {
 	}
 
 	for _, url := range []string{
-		"https://exämple.com/",           // an internationalized hostname must be given in punycode
-		"https://[fe80::1%25eth0]:8443/", // a zoned IPv6 literal: Go and Python render the zone differently
+		"https://exämple.com/",            // an internationalized hostname must be given in punycode
+		"https://\u0130nfra.example.com/", // U+0130 (İ): Go lowercases it to ASCII "i", upstream's Python doesn't
+		"https://[fe80::1%25eth0]:8443/",  // a zoned IPv6 literal: Go and Python render the zone differently
 		"not a url at all",
 	} {
 		_, err := DefaultAuthData(url)
 		require.ErrorContains(t, err, "no default auth data", url)
+	}
+}
+
+// A URL on a local host with no AuthData is most likely a MEV-Boost/commit-boost sidecar, where the hostname
+// default matches no relay; the node warns on it at startup.
+func TestBuilderEntry_LocalHostWithoutAuthData(t *testing.T) {
+	for url, wantHost := range map[string]string{
+		"http://localhost:18550":            "localhost",
+		"http://LocalHost.:18550/":          "localhost",
+		"http://mev-boost:18550":            "mev-boost", // a Docker service name
+		"http://cb.localhost:18550":         "cb.localhost",
+		"http://boost.local:18550":          "boost.local",
+		"http://host.docker.internal:18550": "host.docker.internal",
+		"http://127.0.0.1:18550":            "127.0.0.1",
+		"http://0.0.0.0:18550":              "0.0.0.0",
+		"http://10.0.0.5:18550":             "10.0.0.5",
+		"http://172.16.3.4:18550":           "172.16.3.4",
+		"http://192.168.1.10:18550":         "192.168.1.10",
+		"http://169.254.1.1:18550":          "169.254.1.1",
+		"http://[::1]:18550":                "::1",
+		"http://[fd00::1]:18550":            "fd00::1",
+		"http://[fe80::1]:18550":            "fe80::1",
+		"http://[::ffff:127.0.0.1]:18550":   "::ffff:127.0.0.1",
+	} {
+		host, ok := (&BuilderEntry{URL: url}).LocalHostWithoutAuthData()
+		require.True(t, ok, url)
+		require.Equal(t, wantHost, host, url)
+	}
+
+	for _, e := range []BuilderEntry{
+		{URL: "https://builder.example.com"},
+		{URL: "https://8.8.8.8:18550"},
+		{URL: "https://[2001:db8::1]/"},
+		{URL: "https://172.32.0.1/"}, // just past 172.16.0.0/12
+		// An explicit AuthData is the sidecar setup done right.
+		{URL: "http://localhost:18550", AuthData: "0x" + hex.EncodeToString([]byte("relay.example.com"))},
+		{URL: "not a url at all"},
+	} {
+		host, ok := e.LocalHostWithoutAuthData()
+		require.False(t, ok, e.URL)
+		require.Empty(t, host, e.URL)
 	}
 }
 
@@ -172,6 +215,10 @@ func TestValidateBuilderConfig(t *testing.T) {
 		URL:            "https://x.example",
 		BuilderPubKeys: []string{"0x" + strings.Repeat("ab", 48), "0x" + strings.Repeat("cd", 48)},
 	}))
+	// At most MaxBuilderPubKeys of them, the beacon-API's MAX_BUILDER_PUBKEYS.
+	pubKeys := func(n int) []string { return slices.Repeat([]string{"0x" + strings.Repeat("ab", 48)}, n) }
+	require.NoError(t, validate(BuilderEntry{URL: "https://x.example", BuilderPubKeys: pubKeys(MaxBuilderPubKeys)}))
+	require.ErrorContains(t, validate(BuilderEntry{URL: "https://x.example", BuilderPubKeys: pubKeys(MaxBuilderPubKeys + 1)}), "65 BuilderPubKeys exceed the 64 limit")
 
 	// URLs are bounded by the beacon-API's MAX_BUILDER_URL_SIZE, whatever the auth data.
 	prefix := "https://x.example/"

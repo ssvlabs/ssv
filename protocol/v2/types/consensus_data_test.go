@@ -152,6 +152,22 @@ func TestGetAggregateAndProofGloasFixedVector(t *testing.T) {
 	require.Equal(t, wantSigningRoot, hex.EncodeToString(signingRoot[:]), "aggregator signing root must match the pyspec")
 }
 
+// Each version maps to the fork that introduced the container GetAggregateAndProof decodes it as.
+func TestAggregateAndProofFork(t *testing.T) {
+	for version, want := range map[spec.DataVersion]spec.DataVersion{
+		spec.DataVersionPhase0:    spec.DataVersionPhase0,
+		spec.DataVersionAltair:    spec.DataVersionPhase0,
+		spec.DataVersionBellatrix: spec.DataVersionPhase0,
+		spec.DataVersionCapella:   spec.DataVersionPhase0,
+		spec.DataVersionDeneb:     spec.DataVersionPhase0,
+		spec.DataVersionElectra:   spec.DataVersionElectra,
+		spec.DataVersionFulu:      spec.DataVersionElectra,
+		spec.DataVersionGloas:     spec.DataVersionGloas,
+	} {
+		require.Equal(t, want, AggregateAndProofFork(version), "version %s", version)
+	}
+}
+
 func TestGetAggregateAndProofUnknownVersion(t *testing.T) {
 	_, _, err := GetAggregateAndProof(&spectypes.ProposerConsensusData{Version: spec.DataVersion(99)})
 	require.ErrorContains(t, err, "unknown aggregate and proof version")

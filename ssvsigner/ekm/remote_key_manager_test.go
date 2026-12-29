@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	bitfield "github.com/OffchainLabs/go-bitfield"
 	eth2api "github.com/attestantio/go-eth2-client/api/v1"
 	apiv1capella "github.com/attestantio/go-eth2-client/api/v1/capella"
 	apiv1deneb "github.com/attestantio/go-eth2-client/api/v1/deneb"
@@ -21,14 +22,17 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/electra"
+	eth2gloas "github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/holiman/uint256"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
+	"github.com/ssvlabs/ssv-spec/types/testingutils"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/ssvsigner"
+	"github.com/ssvlabs/ssv/ssvsigner/internal/beacontest"
 	"github.com/ssvlabs/ssv/ssvsigner/web3signer"
 )
 
@@ -66,14 +70,14 @@ func (s *RemoteKeyManagerTestSuite) TestRemoteKeyManagerWithMockedOperatorKey() 
 	pubKey := phase0.BLSPubKey{1, 2, 3}
 	encShare := []byte("encrypted_share_data")
 
-	mockSlashingProtector.On("BumpSlashingProtectionTxn", nil, pubKey).Return(nil)
+	mockSlashingProtector.On("BumpSlashingProtection", pubKey).Return(nil)
 
 	s.client.On("AddValidators", mock.Anything, ssvsigner.ShareKeys{
 		PubKey:           pubKey,
 		EncryptedPrivKey: encShare,
 	}).Return([]web3signer.Status{web3signer.StatusImported}, nil)
 
-	err := rm.AddShare(s.T().Context(), nil, encShare, pubKey)
+	err := rm.AddShare(s.T().Context(), encShare, pubKey)
 
 	s.NoError(err)
 	s.client.AssertExpectations(s.T())
@@ -96,12 +100,9 @@ func (s *RemoteKeyManagerTestSuite) TestRemoveShareWithMockedOperatorKey() {
 
 	pubKey := phase0.BLSPubKey{1, 2, 3}
 
-	mockSlashingProtector.On("RemoveHighestAttestationTxn", nil, pubKey).Return(nil)
-	mockSlashingProtector.On("RemoveHighestProposalTxn", nil, pubKey).Return(nil)
-
 	s.client.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).Return([]web3signer.Status{web3signer.StatusDeleted}, nil)
 
-	err := rm.RemoveShare(s.T().Context(), nil, pubKey)
+	err := rm.RemoveShare(s.T().Context(), pubKey)
 
 	s.NoError(err)
 	s.client.AssertExpectations(s.T())
@@ -178,7 +179,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignAttestationData", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		attestationData := &phase0.AttestationData{
 			Slot:            123,
 			Index:           1,
@@ -199,7 +199,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, attestationData, domain, pubKey, slot, spectypes.DomainAttester)
+		signature, root, err := rm.SignBeaconObject(ctx, attestationData, domainFor(spectypes.DomainAttester), pubKey, slot, spectypes.DomainAttester)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -210,7 +210,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBeaconBlock (capella)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &capella.BeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -250,7 +249,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -261,7 +260,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBeaconBlock (deneb)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &deneb.BeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -303,7 +301,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -314,7 +312,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBeaconBlock (electra)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 
 		blindedBlock := &electra.BeaconBlock{
 			Slot:          123,
@@ -382,7 +379,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -393,7 +390,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBlindedBeaconBlock (capella)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1capella.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -435,7 +431,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -446,7 +442,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBlindedBeaconBlock (deneb)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1deneb.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -490,7 +485,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -501,7 +496,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 
 	s.Run("SignBlindedBeaconBlock (electra)", func() {
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 
 		blindedBlock := &apiv1electra.BlindedBeaconBlock{
 			Slot:          123,
@@ -571,7 +565,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectWithMockedOperatorKey() 
 		expectedSignature := phase0.BLSSignature{5, 6, 7}
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil)
 
-		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rm.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.NoError(err)
 		s.NotNil(signature)
@@ -602,7 +596,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		attestationData := &phase0.AttestationData{
 			Slot:            123,
 			Index:           1,
@@ -621,7 +614,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestAttestation", mock.Anything, mock.Anything).Return(nil).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return(phase0.BLSSignature{}, errors.New("sign error")).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domain, pubKey, slot, spectypes.DomainAttester)
+		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domainFor(spectypes.DomainAttester), pubKey, slot, spectypes.DomainAttester)
 
 		s.ErrorContains(err, "remote signer")
 		s.Nil(signature)
@@ -644,7 +637,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		attestationData := &phase0.AttestationData{
 			Slot:            123,
 			Index:           1,
@@ -663,7 +655,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestAttestation", mock.Anything, mock.Anything).Return(nil).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domain, pubKey, slot, spectypes.DomainAttester)
+		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domainFor(spectypes.DomainAttester), pubKey, slot, spectypes.DomainAttester)
 
 		s.ErrorContains(err, "test error (IsAttestationSlashable)")
 		s.Empty(signature)
@@ -686,7 +678,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		attestationData := &phase0.AttestationData{
 			Slot:            123,
 			Index:           1,
@@ -705,7 +696,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestAttestation", mock.Anything, mock.Anything).Return(errors.New("test error (UpdateHighestAttestation)")).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domain, pubKey, slot, spectypes.DomainAttester)
+		signature, root, err := rmTest.SignBeaconObject(ctx, attestationData, domainFor(spectypes.DomainAttester), pubKey, slot, spectypes.DomainAttester)
 
 		s.ErrorContains(err, "test error (UpdateHighestAttestation)")
 		s.Empty(signature)
@@ -728,7 +719,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1capella.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -768,7 +758,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(nil).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (IsBeaconBlockSlashable)")
 		s.Empty(signature)
@@ -791,7 +781,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1capella.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -831,7 +820,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(errors.New("test error (UpdateHighestProposal)")).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (UpdateHighestProposal)")
 		s.Empty(signature)
@@ -854,7 +843,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1deneb.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -896,7 +884,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(nil).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (IsBeaconBlockSlashable)")
 		s.Empty(signature)
@@ -919,7 +907,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1deneb.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -961,7 +948,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(errors.New("test error (UpdateHighestProposal)")).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (UpdateHighestProposal)")
 		s.Empty(signature)
@@ -984,7 +971,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1electra.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -1051,7 +1037,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(nil).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (IsBeaconBlockSlashable)")
 		s.Empty(signature)
@@ -1074,7 +1060,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		}
 
 		pubKey := phase0.BLSPubKey{1, 2, 3}
-		domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 		blindedBlock := &apiv1electra.BlindedBeaconBlock{
 			Slot:          123,
 			ProposerIndex: 1,
@@ -1141,7 +1126,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectErrorCases() {
 		slashingMock.On("UpdateHighestProposal", mock.Anything, mock.Anything).Return(errors.New("test error (UpdateHighestProposal)")).Once()
 		clientMock.On("Sign", mock.Anything, mock.Anything, mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
 
-		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domain, pubKey, slot, spectypes.DomainProposer)
+		signature, root, err := rmTest.SignBeaconObject(ctx, blindedBlock, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 
 		s.ErrorContains(err, "test error (UpdateHighestProposal)")
 		s.Empty(signature)
@@ -1174,7 +1159,7 @@ func (s *RemoteKeyManagerTestSuite) TestAddShareErrorCases() {
 			EncryptedPrivKey: encShare,
 		}).Return([]web3signer.Status{web3signer.StatusImported}, errors.New("add validators error")).Once()
 
-		err := rmTest.AddShare(s.T().Context(), nil, encShare, pubKey)
+		err := rmTest.AddShare(s.T().Context(), encShare, pubKey)
 
 		s.ErrorContains(err, "add validator")
 		clientMock.AssertExpectations(s.T())
@@ -1208,7 +1193,7 @@ func (s *RemoteKeyManagerTestSuite) TestAddShareErrorCases() {
 			Err: errors.New("decrypt: crypto/rsa: decryption error"),
 		}).Once()
 
-		err := rmTest.AddShare(s.T().Context(), nil, encShare, pubKey)
+		err := rmTest.AddShare(s.T().Context(), encShare, pubKey)
 
 		// AddShare must surface this as a ShareDecryptionError (through its fmt.Errorf wrap)
 		// so the event handler classifies it as a malformed (skippable) event.
@@ -1239,7 +1224,7 @@ func (s *RemoteKeyManagerTestSuite) TestAddShareErrorCases() {
 			signLocks:         map[signKey]*sync.RWMutex{},
 		}
 
-		err := rmTest.AddShare(s.T().Context(), nil, []byte("enc"), phase0.BLSPubKey{1, 2, 3})
+		err := rmTest.AddShare(s.T().Context(), []byte("enc"), phase0.BLSPubKey{1, 2, 3})
 
 		// AddShare must preserve the ShareDecryptionError and, per the validate-first order, never bump.
 		var decErr ssvsigner.ShareDecryptionError
@@ -1272,9 +1257,9 @@ func (s *RemoteKeyManagerTestSuite) TestAddShareErrorCases() {
 			EncryptedPrivKey: encShare,
 		}).Return([]web3signer.Status{web3signer.StatusImported}, nil).Once()
 
-		slashingMock.On("BumpSlashingProtectionTxn", nil, pubKey).Return(errors.New("bump slashing protection error")).Once()
+		slashingMock.On("BumpSlashingProtection", pubKey).Return(errors.New("bump slashing protection error")).Once()
 
-		err := rmTest.AddShare(context.Background(), nil, encShare, pubKey)
+		err := rmTest.AddShare(context.Background(), encShare, pubKey)
 
 		s.ErrorContains(err, "could not bump slashing protection")
 		clientMock.AssertExpectations(s.T())
@@ -1306,7 +1291,7 @@ func (s *RemoteKeyManagerTestSuite) TestAddShareErrorCases() {
 			EncryptedPrivKey: encShare,
 		}).Return([]web3signer.Status{web3signer.StatusError}, nil).Once()
 
-		err := rmTest.AddShare(s.T().Context(), nil, encShare, pubKey)
+		err := rmTest.AddShare(s.T().Context(), encShare, pubKey)
 		s.ErrorContains(err, "unexpected status")
 
 		clientMock.AssertExpectations(s.T())
@@ -1333,64 +1318,8 @@ func (s *RemoteKeyManagerTestSuite) TestRemoveShareErrorCases() {
 		s.client.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
 			Return([]web3signer.Status{web3signer.StatusDeleted}, errors.New("remove validators error"))
 
-		s.ErrorContains(rm.RemoveShare(s.T().Context(), nil, pubKey), "remove validator")
+		s.ErrorContains(rm.RemoveShare(s.T().Context(), pubKey), "remove validator")
 		s.client.AssertExpectations(s.T())
-	})
-
-	s.Run("RemoveHighestAttestationError", func() {
-		clientMock := new(MockRemoteSigner)
-		slashingMock := new(MockSlashingProtector)
-
-		rmTest := &RemoteKeyManager{
-			logger:            s.logger,
-			beaconConfig:      testNetCfg,
-			genesisRoot:       testNetCfg.GenesisValidatorsRoot,
-			signerClient:      clientMock,
-			getOperatorId:     func() spectypes.OperatorID { return 1 },
-			operatorPubKey:    &MockOperatorPublicKey{},
-			slashingProtector: slashingMock,
-			signLocks:         map[signKey]*sync.RWMutex{},
-		}
-
-		pubKey := phase0.BLSPubKey{1, 2, 3}
-
-		clientMock.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
-			Return([]web3signer.Status{web3signer.StatusDeleted}, nil).Once()
-
-		slashingMock.On("RemoveHighestAttestationTxn", nil, pubKey).
-			Return(errors.New("remove highest attestation error")).Once()
-
-		s.ErrorContains(rmTest.RemoveShare(s.T().Context(), nil, pubKey), "could not remove highest attestation")
-		clientMock.AssertExpectations(s.T())
-		slashingMock.AssertExpectations(s.T())
-	})
-
-	s.Run("RemoveHighestProposalError", func() {
-		clientMock := new(MockRemoteSigner)
-		slashingMock := new(MockSlashingProtector)
-
-		rmTest := &RemoteKeyManager{
-			logger:            s.logger,
-			beaconConfig:      testNetCfg,
-			genesisRoot:       testNetCfg.GenesisValidatorsRoot,
-			signerClient:      clientMock,
-			getOperatorId:     func() spectypes.OperatorID { return 1 },
-			operatorPubKey:    &MockOperatorPublicKey{},
-			slashingProtector: slashingMock,
-			signLocks:         map[signKey]*sync.RWMutex{},
-		}
-
-		pubKey := phase0.BLSPubKey{1, 2, 3}
-
-		clientMock.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
-			Return([]web3signer.Status{web3signer.StatusDeleted}, nil).Once()
-
-		slashingMock.On("RemoveHighestAttestationTxn", nil, pubKey).Return(nil).Once()
-		slashingMock.On("RemoveHighestProposalTxn", nil, pubKey).Return(errors.New("remove highest proposal error")).Once()
-
-		s.ErrorContains(rmTest.RemoveShare(s.T().Context(), nil, pubKey), "could not remove highest proposal")
-		clientMock.AssertExpectations(s.T())
-		slashingMock.AssertExpectations(s.T())
 	})
 
 	s.Run("UnexpectedStatus", func() {
@@ -1413,7 +1342,7 @@ func (s *RemoteKeyManagerTestSuite) TestRemoveShareErrorCases() {
 		clientMock.On("RemoveValidators", mock.Anything, []phase0.BLSPubKey{pubKey}).
 			Return([]web3signer.Status{web3signer.StatusError}, nil).Once()
 
-		s.ErrorContains(rmTest.RemoveShare(s.T().Context(), nil, pubKey), "unexpected status")
+		s.ErrorContains(rmTest.RemoveShare(s.T().Context(), pubKey), "unexpected status")
 		clientMock.AssertExpectations(s.T())
 		slashingMock.AssertExpectations(s.T())
 	})
@@ -1515,7 +1444,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 	}
 
 	pubKey := phase0.BLSPubKey{1, 2, 3}
-	domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 	expectedSignature := phase0.BLSSignature{5, 6, 7}
 	slot := phase0.Slot(123)
 
@@ -1538,7 +1466,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 			}).
 			Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, voluntaryExit, domain, pubKey, exitSlot, spectypes.DomainVoluntaryExit)
+		signature, root, err := rm.SignBeaconObject(ctx, voluntaryExit, domainFor(spectypes.DomainVoluntaryExit), pubKey, exitSlot, spectypes.DomainVoluntaryExit)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1577,7 +1505,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 			}).
 			Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, registration, domain, pubKey, registrationSlot, spectypes.DomainApplicationBuilder)
+		signature, root, err := rm.SignBeaconObject(ctx, registration, domainFor(spectypes.DomainApplicationBuilder), pubKey, registrationSlot, spectypes.DomainApplicationBuilder)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1600,7 +1528,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, signedSlot, domain, pubKey, slot, spectypes.DomainSelectionProof)
+		signature, root, err := rm.SignBeaconObject(ctx, signedSlot, domainFor(spectypes.DomainSelectionProof), pubKey, slot, spectypes.DomainSelectionProof)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1613,7 +1541,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, spectypes.SSZBytes(blockRoot[:]), domain, pubKey, slot, spectypes.DomainSyncCommittee)
+		signature, root, err := rm.SignBeaconObject(ctx, spectypes.SSZBytes(blockRoot[:]), domainFor(spectypes.DomainSyncCommittee), pubKey, slot, spectypes.DomainSyncCommittee)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1629,7 +1557,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, selectionData, domain, pubKey, slot, spectypes.DomainSyncCommitteeSelectionProof)
+		signature, root, err := rm.SignBeaconObject(ctx, selectionData, domainFor(spectypes.DomainSyncCommitteeSelectionProof), pubKey, slot, spectypes.DomainSyncCommitteeSelectionProof)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1641,7 +1569,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectAdditionalDomains() {
 		signedSlot := spectypes.SSZUint64(123)
 		unknownDomain := phase0.DomainType{255, 255, 255, 255}
 
-		signature, root, err := rm.SignBeaconObject(ctx, signedSlot, domain, pubKey, slot, unknownDomain)
+		signature, root, err := rm.SignBeaconObject(ctx, signedSlot, domainFor(unknownDomain), pubKey, slot, unknownDomain)
 
 		s.ErrorContains(err, "domain unknown")
 		s.Nil(signature)
@@ -1656,7 +1584,7 @@ func (s *RemoteKeyManagerTestSuite) TestGetForkInfoUsesGloasForkOnGloasEpoch() {
 	cfg := testBeaconConfig()
 	const gloasEpoch = phase0.Epoch(7)
 	gloasVersion := phase0.Version{7, 0, 0, 0}
-	cfg.Forks[GloasDataVersion] = phase0.Fork{
+	cfg.Forks[spec.DataVersionGloas] = phase0.Fork{
 		Epoch:           gloasEpoch,
 		PreviousVersion: phase0.Version{6, 0, 0, 0},
 		CurrentVersion:  gloasVersion,
@@ -1667,7 +1595,7 @@ func (s *RemoteKeyManagerTestSuite) TestGetForkInfoUsesGloasForkOnGloasEpoch() {
 	s.Require().NotNil(gloasFI.Fork)
 	s.Equal(gloasVersion, gloasFI.Fork.CurrentVersion)
 	version, gloasFork := cfg.ForkAtEpoch(gloasEpoch) // ForkAtEpoch resolves the scheduled Gloas fork itself
-	s.Equal(GloasDataVersion, version)
+	s.Equal(spec.DataVersionGloas, version)
 	s.Equal(*gloasFork, *gloasFI.Fork)
 	s.Equal(cfg.GenesisValidatorsRoot, gloasFI.GenesisValidatorsRoot)
 
@@ -1675,6 +1603,194 @@ func (s *RemoteKeyManagerTestSuite) TestGetForkInfoUsesGloasForkOnGloasEpoch() {
 	fuluFI := rm.GetForkInfo(6)
 	s.Require().NotNil(fuluFI.Fork)
 	s.Equal(phase0.Version{6, 0, 0, 0}, fuluFI.Fork.CurrentVersion)
+}
+
+func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectGloasDomains() {
+	ctx := s.T().Context()
+
+	// testBeaconConfig tops out at Fulu (epoch 6); schedule Gloas after it.
+	cfg := testBeaconConfig()
+	const gloasEpoch = phase0.Epoch(7)
+	gloasFork := phase0.Fork{
+		Epoch:           gloasEpoch,
+		PreviousVersion: phase0.Version{6, 0, 0, 0},
+		CurrentVersion:  phase0.Version{7, 0, 0, 0},
+	}
+	cfg.Forks[spec.DataVersionGloas] = gloasFork
+	gloasSlot := phase0.Slot(uint64(gloasEpoch) * cfg.SlotsPerEpoch)
+
+	mockSlashingProtector := &MockSlashingProtector{}
+	rm := &RemoteKeyManager{
+		logger:            s.logger,
+		beaconConfig:      cfg,
+		genesisRoot:       cfg.GenesisValidatorsRoot,
+		signerClient:      s.client,
+		getOperatorId:     func() spectypes.OperatorID { return 1 },
+		operatorPubKey:    &MockOperatorPublicKey{},
+		slashingProtector: mockSlashingProtector,
+		signLocks:         map[signKey]*sync.RWMutex{},
+	}
+
+	pubKey := phase0.BLSPubKey{1, 2, 3}
+	expectedSignature := phase0.BLSSignature{5, 6, 7}
+	gloasVersion := web3signer.DataVersion(spec.DataVersionGloas)
+
+	// sign signs obj and returns the request the remote signer got, after checking that the returned and
+	// sent signing roots are obj's under its domain.
+	sign := func(obj spectypes.HashRoot, signatureDomain phase0.DomainType, slot phase0.Slot) web3signer.SignRequest {
+		var captured web3signer.SignRequest
+		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).
+			Run(func(args mock.Arguments) {
+				captured = args.Get(2).(web3signer.SignRequest)
+			}).
+			Return(expectedSignature, nil).Once()
+
+		domain := domainFor(signatureDomain)
+		signature, root, err := rm.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
+		s.Require().NoError(err)
+		s.EqualValues(expectedSignature[:], signature)
+
+		wantRoot, err := spectypes.ComputeETHSigningRoot(obj, domain)
+		s.Require().NoError(err)
+		s.Equal(wantRoot, root)
+		s.Equal(wantRoot, captured.SigningRoot)
+		s.client.AssertExpectations(s.T())
+		return captured
+	}
+
+	requireGloasForkInfo := func(req web3signer.SignRequest) {
+		s.Require().NotNil(req.ForkInfo.Fork)
+		s.Equal(gloasFork, *req.ForkInfo.Fork)
+		s.Equal(cfg.GenesisValidatorsRoot, req.ForkInfo.GenesisValidatorsRoot)
+	}
+
+	s.Run("BeaconBlock", func() {
+		block := beacontest.GloasBlock(gloasSlot, 1)
+		mockSlashingProtector.On("IsBeaconBlockSlashable", pubKey, gloasSlot).Return(nil).Once()
+		mockSlashingProtector.On("UpdateHighestProposal", pubKey, gloasSlot).Return(nil).Once()
+
+		req := sign(block, spectypes.DomainProposer, gloasSlot)
+
+		s.Equal(web3signer.TypeBlockV2, req.Type)
+		s.Require().NotNil(req.BeaconBlock)
+		s.Equal(gloasVersion, req.BeaconBlock.Version)
+		blockRoot, err := block.HashTreeRoot()
+		s.Require().NoError(err)
+		headerRoot, err := req.BeaconBlock.BlockHeader.HashTreeRoot()
+		s.Require().NoError(err)
+		s.Equal(blockRoot, headerRoot)
+		requireGloasForkInfo(req)
+		mockSlashingProtector.AssertExpectations(s.T())
+	})
+
+	s.Run("AggregateAndProof", func() {
+		aggregate := testingutils.TestingGloasAggregateAndProofV(5, spec.DataVersionGloas)
+
+		req := sign(aggregate, spectypes.DomainAggregateAndProof, gloasSlot)
+
+		s.Equal(web3signer.TypeAggregateAndProofV2, req.Type)
+		s.Require().NotNil(req.AggregateAndProof)
+		s.Same(aggregate, req.AggregateAndProof.Gloas)
+		s.Nil(req.AggregateAndProof.Phase0)
+		s.Nil(req.AggregateAndProof.Electra)
+		requireGloasForkInfo(req)
+	})
+
+	s.Run("ElectraAggregateAndProofStaysLegacy", func() {
+		aggregate := &electra.AggregateAndProof{
+			AggregatorIndex: 5,
+			Aggregate: &electra.Attestation{
+				AggregationBits: bitfield.NewBitlist(8),
+				Data: &phase0.AttestationData{
+					Source: &phase0.Checkpoint{},
+					Target: &phase0.Checkpoint{},
+				},
+				CommitteeBits: bitfield.NewBitvector64(),
+			},
+		}
+
+		req := sign(aggregate, spectypes.DomainAggregateAndProof, gloasSlot-1)
+
+		s.Equal(web3signer.TypeAggregateAndProof, req.Type)
+		s.Require().NotNil(req.AggregateAndProof)
+		s.Same(aggregate, req.AggregateAndProof.Electra)
+	})
+
+	s.Run("PayloadAttestation", func() {
+		data := &eth2gloas.PayloadAttestationData{
+			BeaconBlockRoot: phase0.Root{0x01},
+			Slot:            gloasSlot,
+			PayloadPresent:  true,
+		}
+
+		req := sign(data, spectypes.DomainPTCAttester, gloasSlot)
+
+		s.Equal(web3signer.TypePayloadAttestationMessage, req.Type)
+		s.Require().NotNil(req.PayloadAttestationMessage)
+		s.Equal(gloasVersion, req.PayloadAttestationMessage.Version)
+		s.Same(data, req.PayloadAttestationMessage.Data)
+		requireGloasForkInfo(req)
+	})
+
+	s.Run("ProposerPreferences", func() {
+		proposalSlot := gloasSlot + 3
+		data := &eth2gloas.ProposerPreferences{
+			DependentRoot:  phase0.Root{0x02},
+			ProposalSlot:   proposalSlot,
+			ValidatorIndex: 9,
+			FeeRecipient:   bellatrix.ExecutionAddress{0x03},
+			TargetGasLimit: 60_000_000,
+		}
+
+		req := sign(data, spectypes.DomainProposerPreferences, proposalSlot)
+
+		s.Equal(web3signer.TypeProposerPreferences, req.Type)
+		s.Require().NotNil(req.ProposerPreferences)
+		s.Equal(gloasVersion, req.ProposerPreferences.Version)
+		s.Same(data, req.ProposerPreferences.Data)
+		requireGloasForkInfo(req)
+	})
+
+	s.Run("BuilderRequestAuth", func() {
+		auth := &eth2gloas.BuilderRequestAuth{Data: []byte("builder.example"), Slot: gloasSlot + 1}
+
+		req := sign(auth, spectypes.DomainBuilderRequestAuth, gloasSlot+1)
+
+		s.Equal(web3signer.TypeBuilderRequestAuth, req.Type)
+		s.Require().NotNil(req.BuilderRequestAuth)
+		s.Equal(gloasVersion, req.BuilderRequestAuth.Version)
+		s.Same(auth, req.BuilderRequestAuth.Data)
+
+		// The request-auth domain is genesis-style, so fork_info is pinned to the genesis fork and a zero
+		// genesis validators root, like a validator registration's.
+		genesisFork, ok := cfg.ForkAtVersion(spec.DataVersionPhase0)
+		s.Require().True(ok)
+		s.Require().NotNil(req.ForkInfo.Fork)
+		s.Equal(genesisFork, *req.ForkInfo.Fork)
+		s.Equal(phase0.Root{}, req.ForkInfo.GenesisValidatorsRoot)
+	})
+
+	s.Run("ExecutionPayloadEnvelope", func() {
+		// Never reaches the remote signer: it can't sign the blinded envelope.
+		_, _, err := rm.SignBeaconObject(ctx, spectypes.SSZ32Bytes{0xee}, domainFor(spectypes.DomainBeaconBuilder), pubKey, gloasSlot, spectypes.DomainBeaconBuilder)
+
+		s.ErrorIs(err, ErrEnvelopeSigningUnsupported)
+	})
+
+	s.Run("TypeCastErrors", func() {
+		tests := []struct {
+			domain phase0.DomainType
+			err    string
+		}{
+			{spectypes.DomainPTCAttester, "could not cast obj to PayloadAttestationData"},
+			{spectypes.DomainProposerPreferences, "could not cast obj to ProposerPreferences"},
+			{spectypes.DomainBuilderRequestAuth, "could not cast obj to BuilderRequestAuth"},
+		}
+		for _, tt := range tests {
+			_, _, err := rm.SignBeaconObject(ctx, &phase0.VoluntaryExit{}, domainFor(tt.domain), pubKey, gloasSlot, tt.domain)
+			s.ErrorContains(err, tt.err)
+		}
+	})
 }
 
 func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
@@ -1694,7 +1810,6 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 	}
 
 	pubKey := phase0.BLSPubKey{1, 2, 3}
-	domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 	expectedSignature := phase0.BLSSignature{5, 6, 7}
 	slot := phase0.Slot(123)
 
@@ -1727,7 +1842,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, aggregateAndProof, domain, pubKey, slot, spectypes.DomainAggregateAndProof)
+		signature, root, err := rm.SignBeaconObject(ctx, aggregateAndProof, domainFor(spectypes.DomainAggregateAndProof), pubKey, slot, spectypes.DomainAggregateAndProof)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1765,7 +1880,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, aggregateAndProof, domain, pubKey, slot, spectypes.DomainAggregateAndProof)
+		signature, root, err := rm.SignBeaconObject(ctx, aggregateAndProof, domainFor(spectypes.DomainAggregateAndProof), pubKey, slot, spectypes.DomainAggregateAndProof)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1778,7 +1893,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, epoch, domain, pubKey, slot, spectypes.DomainRandao)
+		signature, root, err := rm.SignBeaconObject(ctx, epoch, domainFor(spectypes.DomainRandao), pubKey, slot, spectypes.DomainRandao)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1796,7 +1911,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, validatorReg, domain, pubKey, slot, spectypes.DomainApplicationBuilder)
+		signature, root, err := rm.SignBeaconObject(ctx, validatorReg, domainFor(spectypes.DomainApplicationBuilder), pubKey, slot, spectypes.DomainApplicationBuilder)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1819,7 +1934,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectMoreDomains() {
 
 		s.client.On("Sign", mock.Anything, pubKey, mock.Anything).Return(expectedSignature, nil).Once()
 
-		signature, root, err := rm.SignBeaconObject(ctx, contributionAndProof, domain, pubKey, slot, spectypes.DomainContributionAndProof)
+		signature, root, err := rm.SignBeaconObject(ctx, contributionAndProof, domainFor(spectypes.DomainContributionAndProof), pubKey, slot, spectypes.DomainContributionAndProof)
 
 		s.NoError(err)
 		s.EqualValues(expectedSignature[:], signature)
@@ -1845,13 +1960,12 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	}
 
 	pubKey := phase0.BLSPubKey{1, 2, 3}
-	domain := phase0.Domain{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
 	slot := phase0.Slot(123)
 
 	s.Run("AttesterTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainAttester)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainAttester), pubKey, slot, spectypes.DomainAttester)
 
 		s.ErrorContains(err, "could not cast obj to AttestationData")
 	})
@@ -1859,7 +1973,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("AggregateAndProofTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainAggregateAndProof)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainAggregateAndProof), pubKey, slot, spectypes.DomainAggregateAndProof)
 
 		s.ErrorContains(err, "obj type is unknown")
 	})
@@ -1867,7 +1981,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("RandaoTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainRandao)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainRandao), pubKey, slot, spectypes.DomainRandao)
 
 		s.ErrorContains(err, "could not cast obj to SSZUint64")
 	})
@@ -1875,7 +1989,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("ApplicationBuilderTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainApplicationBuilder)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainApplicationBuilder), pubKey, slot, spectypes.DomainApplicationBuilder)
 
 		s.ErrorContains(err, "could not cast obj to ValidatorRegistration")
 	})
@@ -1883,7 +1997,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignContributionAndProofTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainContributionAndProof)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainContributionAndProof), pubKey, slot, spectypes.DomainContributionAndProof)
 
 		s.ErrorContains(err, "could not cast obj to ContributionAndProof")
 	})
@@ -1891,7 +2005,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignSyncCommitteeSelectionProofTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainSyncCommitteeSelectionProof)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainSyncCommitteeSelectionProof), pubKey, slot, spectypes.DomainSyncCommitteeSelectionProof)
 
 		s.ErrorContains(err, "could not cast obj to SyncAggregatorSelectionData")
 	})
@@ -1899,7 +2013,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignVoluntaryExitTypeCastError", func() {
 		wrongType := spectypes.SSZUint64(1)
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainVoluntaryExit)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainVoluntaryExit), pubKey, slot, spectypes.DomainVoluntaryExit)
 
 		s.ErrorContains(err, "could not cast obj to VoluntaryExit")
 	})
@@ -1907,7 +2021,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignSyncCommitteeTypeCastError", func() {
 		wrongType := spectypes.SSZUint64(1)
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainSyncCommittee)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainSyncCommittee), pubKey, slot, spectypes.DomainSyncCommittee)
 
 		s.ErrorContains(err, "could not cast obj to SSZBytes")
 	})
@@ -1915,7 +2029,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignSelectionProofTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainSelectionProof)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainSelectionProof), pubKey, slot, spectypes.DomainSelectionProof)
 
 		s.ErrorContains(err, "could not cast obj to SSZUint64")
 	})
@@ -1923,7 +2037,7 @@ func (s *RemoteKeyManagerTestSuite) TestSignBeaconObjectTypeCastErrors() {
 	s.Run("SignProposerTypeCastError", func() {
 		wrongType := &phase0.VoluntaryExit{}
 
-		_, _, err := rm.SignBeaconObject(ctx, wrongType, domain, pubKey, slot, spectypes.DomainProposer)
+		_, _, err := rm.SignBeaconObject(ctx, wrongType, domainFor(spectypes.DomainProposer), pubKey, slot, spectypes.DomainProposer)
 		s.ErrorContains(err, "obj type is unknown")
 	})
 }

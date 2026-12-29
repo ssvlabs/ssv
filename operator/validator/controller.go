@@ -8,7 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/jellydator/ttlcache/v3"
 	specqbft "github.com/ssvlabs/ssv-spec/qbft"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -98,7 +100,8 @@ type ControllerOptions struct {
 	// Chosen from BenchmarkRouterFanout for the current pod shape, where the
 	// 3.6 CPU cgroup quota rounds to GOMAXPROCS=4.
 	MsgRouterConcurrency int    `yaml:"MsgRouterConcurrency" env:"MSG_ROUTER_CONCURRENCY" env-description:"Number of goroutines draining the network message router; 16 is tuned for ~4 vCPU pods, override on larger hosts"`
-	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Gas limit for MEV block proposals (must match across committee, otherwise MEV fails). Do not change unless you know what you're doing"`
+	GasLimit             uint64 `yaml:"ExperimentalGasLimit" env:"EXPERIMENTAL_GAS_LIMIT" env-description:"Target gas limit of validator registrations, which stop at the Gloas fork (ExperimentalGasLimitEPBS applies from then on). Must match across the committee, otherwise the threshold signature fails. Unset (0): 36000000. Do not change unless you know what you're doing"`
+	GasLimitEPBS         uint64 `yaml:"ExperimentalGasLimitEPBS" env:"EXPERIMENTAL_GAS_LIMIT_EPBS" env-description:"Post-ePBS (Gloas) counterpart of ExperimentalGasLimit: target gas limit of proposer preferences, which replace validator registrations at the Gloas fork. Must match across the committee, otherwise the threshold signature fails. Unset (0): the SSV network config's gas-limit schedule (EIP-8261) value for the proposal epoch, otherwise 36000000. Do not change unless you know what you're doing"`
 }
 
 func (o *ControllerOptions) ApplyDefaults() {
@@ -174,6 +177,7 @@ type Controller struct {
 	aggregatorRoots      *ttlcache.Cache[phase0.Root, struct{}]
 	syncCommRoots        *ttlcache.Cache[phase0.Root, struct{}]
 	syncCommContribRoots *ttlcache.Cache[phase0.Root, struct{}]
+	envelopeRoots        *ttlcache.Cache[phase0.Root, struct{}]
 	beaconVoteRoots      *ttlcache.Cache[validator.BeaconVoteCacheKey, struct{}]
 	aggregatorCommRoots  *ttlcache.Cache[validator.AggregatorCommitteeCacheKey, struct{}]
 
@@ -190,6 +194,10 @@ type Controller struct {
 // NewController creates a new validator controller instance.
 func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 	logger.Debug("setting up validator controller")
+	if !options.ExporterMode && options.NetworkConfig != nil {
+		warnPreGloasGasLimitIgnored(logger, options.NetworkConfig, options.GasLimit)
+		warnGasLimitDiffersFromSchedule(logger, options.NetworkConfig, options.GasLimitEPBS)
+	}
 
 	// lookup in a map that holds all relevant operators
 	operatorsIDs := &sync.Map{}
@@ -211,6 +219,8 @@ func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 		FullNode:                   options.FullNode,
 		ExporterMode:               options.ExporterMode,
 		GasLimit:                   options.GasLimit,
+		GasLimitEPBS:               options.GasLimitEPBS,
+		FeeRecipients:              options.RegistryStorage,
 		MessageValidator:           options.MessageValidator,
 		Graffiti:                   options.Graffiti,
 		ProposerDelay:              options.ProposerDelay,
@@ -264,6 +274,9 @@ func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 		syncCommContribRoots: ttlcache.New(
 			ttlcache.WithTTL[phase0.Root, struct{}](cacheTTL),
 		),
+		envelopeRoots: ttlcache.New(
+			ttlcache.WithTTL[phase0.Root, struct{}](cacheTTL),
+		),
 		domainCache: validator.NewDomainCache(options.Beacon, cacheTTL),
 		beaconVoteRoots: ttlcache.New(
 			ttlcache.WithTTL[validator.BeaconVoteCacheKey, struct{}](cacheTTL),
@@ -293,6 +306,7 @@ func NewController(logger *zap.Logger, options ControllerOptions) *Controller {
 	go ctrl.aggregatorRoots.Start()
 	go ctrl.syncCommRoots.Start()
 	go ctrl.syncCommContribRoots.Start()
+	go ctrl.envelopeRoots.Start()
 	go ctrl.domainCache.Start()
 	go ctrl.beaconVoteRoots.Start()
 	go ctrl.aggregatorCommRoots.Start()
@@ -309,6 +323,7 @@ func (c *Controller) Stop() {
 	c.aggregatorRoots.Stop()
 	c.syncCommRoots.Stop()
 	c.syncCommContribRoots.Stop()
+	c.envelopeRoots.Stop()
 	c.domainCache.Stop()
 	c.beaconVoteRoots.Stop()
 	c.aggregatorCommRoots.Stop()
@@ -425,6 +440,9 @@ var nonCommitteeValidatorTTLs = map[spectypes.RunnerRole]int{
 	ssvtypes.RoleAggregator:           4,
 	//spectypes.BNRoleSyncCommittee:             4,
 	ssvtypes.RoleSyncCommitteeContribution: 4,
+	spectypes.RolePTCAttester:              4,
+	// Preferences for a proposal slot arrive across the proposer lookahead, up to two epochs early.
+	spectypes.RoleProposerPreferences: 64,
 }
 
 func (c *Controller) handleWorkerMessages(ctx context.Context, msg network.DecodedSSVMessage) error {
@@ -447,6 +465,7 @@ func (c *Controller) handleWorkerMessages(ctx context.Context, msg network.Decod
 			AggregatorRoots:      c.aggregatorRoots,
 			SyncCommRoots:        c.syncCommRoots,
 			SyncCommContribRoots: c.syncCommContribRoots,
+			EnvelopeRoots:        c.envelopeRoots,
 			DomainCache:          c.domainCache,
 			BeaconVoteRoots:      c.beaconVoteRoots,
 			AggregatorCommRoots:  c.aggregatorCommRoots,
@@ -478,10 +497,10 @@ func (c *Controller) handleNonCommitteeMessages(
 	defer c.committeesObserversMutex.Unlock()
 
 	if msg.MsgType == spectypes.SSVConsensusMsgType {
-		// Process proposal messages for committee (and aggregator-committee) consensus only to
-		// get the roots
+		// Only proposals matter, for the roots they carry: the committee roles' per-role roots and the
+		// Gloas proposer's §6 envelope root.
 		role := msg.MsgID.GetRoleType()
-		if role != spectypes.RoleCommittee && role != spectypes.RoleAggregatorCommittee {
+		if role != spectypes.RoleCommittee && role != spectypes.RoleAggregatorCommittee && role != spectypes.RoleProposer {
 			return nil
 		}
 
@@ -494,11 +513,6 @@ func (c *Controller) handleNonCommitteeMessages(
 	}
 
 	if msg.MsgType == spectypes.SSVPartialSignatureMsgType {
-		pSigMessages := &spectypes.PartialSignatureMessages{}
-		if err := pSigMessages.Decode(msg.SignedSSVMessage.SSVMessage.GetData()); err != nil {
-			return err
-		}
-
 		return ncv.ProcessMessage(msg)
 	}
 
@@ -822,8 +836,9 @@ func (c *Controller) onShareStop(pubKey spectypes.ValidatorPK) {
 }
 
 func (c *Controller) onShareInit(share *ssvtypes.SSVShare) (v *validator.Validator, hasMetadata bool, err error) {
-	// Don't start validators whose share public keys don't reconstruct the validator public key.
-	// ValidatorAdded handling rejects such shares too, but stored shares may predate that check.
+	// Don't start validators whose share public keys are invalid: an identity validator or share
+	// public key, or shares that don't reconstruct the validator public key. ValidatorAdded handling
+	// rejects such shares too, but stored shares may predate those checks.
 	// The check doesn't need metadata, so it runs first: a share without metadata is reported as
 	// invalid rather than skipped until it becomes active.
 	//
@@ -1248,7 +1263,7 @@ func SetupRunners(
 		spectypes.RoleProposer,
 		ssvtypes.RoleAggregator,
 		ssvtypes.RoleSyncCommitteeContribution,
-		spectypes.RoleValidatorRegistration,
+		ssvtypes.RoleValidatorRegistration,
 		spectypes.RoleVoluntaryExit,
 	}
 	// The Gloas roles get no duty or message until the fork is scheduled, and the node's fork schedule is fixed
@@ -1294,6 +1309,8 @@ func SetupRunners(
 	// reads the slot's auths into the produceBlockV4 POST body.
 	requestAuthCache := ssv.NewRequestAuthCache(options.NetworkConfig.EstimatedCurrentSlot)
 
+	feeRecipients := cutoffFeeRecipients{owner: share.OwnerAddress, recipients: options.FeeRecipients}
+
 	runners := runner.ValidatorDutyRunners{}
 	var err error
 	for _, role := range runnersType {
@@ -1303,7 +1320,7 @@ func SetupRunners(
 			// closure resolves the runner once it exists.
 			var proposerRunner *runner.ProposerRunner
 			proposedValueCheck := ssv.NewProposerChecker(options.Signer, options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex, phase0.BLSPubKey(share.SharePubKey),
-				func() phase0.Slot { return proposerRunner.RunningDutySlot() })
+				func() phase0.Slot { return proposerRunner.RunningDutySlot() }, feeRecipients)
 			runners[role], err = runner.NewProposerRunner(runner.ProposerRunnerOptions{
 				BaseRunnerOptions:   baseOpts,
 				QBFTController:      buildController(spectypes.RoleProposer),
@@ -1332,13 +1349,20 @@ func SetupRunners(
 			// and only affects already-decided pre-fork aggregator stragglers — no correctness impact.
 			// These legacy runners retire wholesale together with the Alan topics.
 			if !options.NetworkConfig.BooleFork() {
-				aggregatorValueChecker := ssv.NewAggregatorChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex)
+				// The value check reads the runner's running slot, but the runner is built from the check, so the
+				// closure resolves the runner once it exists.
+				var aggregatorRunner *runner.AggregatorRunner
+				aggregatorValueChecker := ssv.NewAggregatorChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
+					func() phase0.Slot { return aggregatorRunner.RunningDutySlot() })
 				runners[role], err = runner.NewAggregatorRunner(runner.AggregatorRunnerOptions{
 					BaseRunnerOptions:  baseOpts,
 					QBFTController:     buildController(ssvtypes.RoleAggregator),
 					ValCheck:           aggregatorValueChecker,
 					HighestDecidedSlot: 0,
 				})
+				if err == nil {
+					aggregatorRunner = runners[role].(*runner.AggregatorRunner)
+				}
 			}
 		case ssvtypes.RoleSyncCommitteeContribution:
 			// Post-Boole, sync committee contribution duties route through the merged
@@ -1361,7 +1385,7 @@ func SetupRunners(
 					HighestDecidedSlot: 0,
 				})
 			}
-		case spectypes.RoleValidatorRegistration:
+		case ssvtypes.RoleValidatorRegistration:
 			runners[role], err = runner.NewValidatorRegistrationRunner(runner.ValidatorRegistrationRunnerOptions{
 				BaseRunnerOptions:              baseOpts,
 				ValidatorRegistrationSubmitter: validatorRegistrationSubmitter,
@@ -1379,8 +1403,8 @@ func SetupRunners(
 		case spectypes.RoleProposerPreferences:
 			runners[role], err = runner.NewProposerPreferencesRunner(runner.ProposerPreferencesRunnerOptions{
 				BaseRunnerOptions:    baseOpts,
-				FeeRecipientProvider: validatorStore,
-				GasLimit:             options.GasLimit,
+				FeeRecipientProvider: feeRecipients,
+				GasLimit:             options.GasLimitEPBS,
 				Builders:             options.Builders,
 				RequestAuthCache:     requestAuthCache,
 			})
@@ -1392,4 +1416,18 @@ func SetupRunners(
 		}
 	}
 	return runners, nil
+}
+
+// cutoffFeeRecipients gives one validator's proposer preferences and proposer value check the owner's fee
+// recipient as of a cutoff (SIP #94 §5). A validator's owner never changes.
+type cutoffFeeRecipients struct {
+	owner      common.Address
+	recipients validator.OwnerFeeRecipients
+}
+
+func (c cutoffFeeRecipients) GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	if c.recipients == nil {
+		return bellatrix.ExecutionAddress{}, fmt.Errorf("no fee recipient storage")
+	}
+	return c.recipients.GetFeeRecipientAt(c.owner, cutoff)
 }

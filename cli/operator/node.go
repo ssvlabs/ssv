@@ -46,6 +46,7 @@ import (
 	"github.com/ssvlabs/ssv/operator/validator/metadata"
 	"github.com/ssvlabs/ssv/operator/validators"
 	beaconprotocol "github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
+	"github.com/ssvlabs/ssv/protocol/v2/message"
 	qbftcontroller "github.com/ssvlabs/ssv/protocol/v2/qbft/controller"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
@@ -80,8 +81,10 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 		return nil, fmt.Errorf("could not setup network: %w", err)
 	}
 
+	// The configured addresses may carry credentials, so they are only ever logged redacted.
+	clAddrs := goclient.RedactBeaconAddr(cfg.ConsensusClient.BeaconNodeAddr)
 	logger.Info("connecting CL(s)",
-		fields.Address(cfg.ConsensusClient.BeaconNodeAddr),
+		fields.Address(clAddrs),
 		zap.Bool("with_weighted_attestation_data", cfg.ConsensusClient.WithWeightedAttestationData),
 		zap.Bool("with_parallel_submissions", cfg.ConsensusClient.WithParallelSubmissions),
 	)
@@ -90,14 +93,14 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 	if err != nil {
 		return nil, startupError{
 			err:    fmt.Errorf("failed to create beacon client options: %w", err),
-			fields: []zap.Field{fields.Address(cfg.ConsensusClient.BeaconNodeAddr)},
+			fields: []zap.Field{fields.Address(clAddrs)},
 		}
 	}
 	consensusClient, err := goclient.New(ctx, logger, cliopt)
 	if err != nil {
 		return nil, startupError{
 			err:    fmt.Errorf("failed to create beacon go-client: %w", err),
-			fields: []zap.Field{fields.Address(cfg.ConsensusClient.BeaconNodeAddr)},
+			fields: []zap.Field{fields.Address(clAddrs)},
 		}
 	}
 
@@ -118,6 +121,7 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 	} else {
 		logger.Debug("boole fork not scheduled")
 	}
+	logGlamsterdamFork(logger, networkConfig)
 
 	var executionAddrList []string
 	for _, addr := range strings.Split(cfg.ExecutionClient.Addr, ";") {
@@ -135,35 +139,9 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 		zap.Uint64("sync_distance_tolerance", cfg.ExecutionClient.SyncDistanceTolerance),
 	)
 
-	var executionClient executionclient.Provider
-	if len(executionAddrList) == 1 {
-		ec, err := executionclient.New(
-			ctx,
-			executionAddrList[0],
-			ssvNetworkConfig.RegistryContractAddr,
-			executionclient.WithLogger(logger),
-			executionclient.WithReqTimeout(cfg.ExecutionClient.ConnectionTimeout),
-			executionclient.WithSyncDistanceTolerance(cfg.ExecutionClient.SyncDistanceTolerance),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("could not connect to execution client: %w", err)
-		}
-
-		executionClient = ec
-	} else {
-		ec, err := executionclient.NewMulti(
-			ctx,
-			executionAddrList,
-			ssvNetworkConfig.RegistryContractAddr,
-			executionclient.WithLoggerMulti(logger),
-			executionclient.WithReqTimeoutMulti(cfg.ExecutionClient.ConnectionTimeout),
-			executionclient.WithSyncDistanceToleranceMulti(cfg.ExecutionClient.SyncDistanceTolerance),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("could not connect to execution client: %w", err)
-		}
-
-		executionClient = ec
+	executionClient, err := connectExecutionClient(ctx, logger, networkConfig, cfg.ExecutionClient, executionAddrList)
+	if err != nil {
+		return nil, err
 	}
 
 	n, err := newNode(ctx, cfg, logger, res, networkConfig, consensusClient, executionClient)
@@ -231,12 +209,8 @@ func newNode(
 	executionClient executionclient.Provider,
 ) (_ *node, err error) {
 	usingSSVSigner := res.usingSSVSigner
-
-	if len(cfg.Builders.Entries) > 0 && usingSSVSigner {
-		// Web3Signer has no request-auth type, so this operator could never contribute an auth
-		// partial — warn once here instead of once per builder per emission in the runner.
-		logger.Warn("Builders configured with a remote signer: request-auth signing is unsupported there, dropping this operator's direct-builder entries — its top-level p2p knobs are kept (the cluster still reconstructs auths while at most f operators are remote-signing)")
-		cfg.Builders.Entries = nil
+	if usingSSVSigner && networkConfig.GloasScheduled() {
+		logger.Info("remote signing on Gloas needs Web3Signer 26.9.0+ with the Gloas fork in its schedule and an ssv-signer with Gloas support; self-built execution-payload envelopes can't be signed remotely")
 	}
 
 	identity, err := resolveOperatorIdentity(ctx, logger, cfg, res)
@@ -244,9 +218,9 @@ func newNode(
 		return nil, err
 	}
 	operatorPrivKey := identity.privKey
-	operatorPrivKeyPEM := identity.privKeyPEM
+	operatorPrivKeyBase64 := identity.privKeyBase64
 	ssvSignerClient := identity.ssvSigner
-	operatorPubKeyBase64 := identity.pubKeyB64
+	operatorPubKeyBase64 := identity.pubKeyBase64
 
 	cfg.DBOptions.Ctx = ctx
 	db, err := openNodeDB(logger, cfg, res, networkConfig.Beacon, operatorPrivKey)
@@ -272,8 +246,8 @@ func newNode(
 				return nil, fmt.Errorf("could not save base64-encoded operator public key: %w", err)
 			}
 		} else {
-			if err := ensureOperatorPrivateKey(nodeStorage, operatorPrivKey, operatorPrivKeyPEM); err != nil {
-				return nil, fmt.Errorf("could not save operator private key: %w", err)
+			if err := ensureOperatorPrivateKey(logger, nodeStorage, operatorPrivKey, operatorPrivKeyBase64); err != nil {
+				return nil, fmt.Errorf("could not check operator private key: %w", err)
 			}
 		}
 
@@ -284,6 +258,12 @@ func newNode(
 
 	if err := validateConfig(nodeStorage, networkConfig.StorageName(), usingLocalEvents, usingSSVSigner, res.isExporter()); err != nil {
 		return nil, fmt.Errorf("failed to validate config: %w", err)
+	}
+
+	// Before anything reads the registry: one that was synced under another SSV fork schedule is
+	// dropped here and synced again from scratch by the event sync.
+	if err := ensureRegistryForkSchedule(ctx, logger, networkConfig, nodeStorage, executionClient, true); err != nil {
+		return nil, err
 	}
 
 	cfg.P2pNetworkConfig.Ctx = ctx
@@ -354,19 +334,9 @@ func newNode(
 		decidedStreamPublisherFn = decided.NewDecidedListener(logger, networkConfig, ws, nodeStorage.ValidatorStore())
 	}
 
-	storageRoles := []spectypes.BeaconRole{
-		spectypes.BNRoleAttester,
-		spectypes.BNRoleProposer,
-		spectypes.BNRoleSyncCommittee,
-		spectypes.BNRoleAggregator,
-		spectypes.BNRoleSyncCommitteeContribution,
-		spectypes.BNRoleValidatorRegistration,
-		spectypes.BNRoleVoluntaryExit,
-	}
-
 	storageMap := ibftstorage.NewStores()
 
-	for _, storageRole := range storageRoles {
+	for _, storageRole := range message.BeaconRoles() {
 		s := ibftstorage.New(logger, db, storageRole)
 		storageMap.Add(storageRole, s)
 	}
@@ -405,6 +375,9 @@ func newNode(
 	switch res.mode {
 	case modeExporterArchive:
 		logger.Info("exporter mode: archive")
+		if err := dutytracestore.EnsureFormat(db); err != nil {
+			return nil, fmt.Errorf("exporter trace store: %w", err)
+		}
 		dstore := &dutytracer.DutyTraceStoreMetrics{
 			Store: dutytracestore.New(db),
 		}
@@ -793,4 +766,99 @@ func buildDoppelganger(
 	}
 	logger.Info("Doppelganger protection disabled.")
 	return doppelganger.NoOpHandler{}
+}
+
+// logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot. "share PoP fork scheduled" keeps
+// its message and fields (epoch, chain_id), which devnet tooling greps. The SSV fork is meant to
+// activate at the beacon Gloas epoch, but the two are configured separately (the SSV one in the
+// network config, the Gloas one by the beacon node), so a mismatch is surfaced as a warning.
+func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network) {
+	fork := networkConfig.SSV.Forks.Glamsterdam
+	if fork == nil {
+		logger.Debug("glamsterdam fork not scheduled")
+		return
+	}
+	logger.Info("glamsterdam fork scheduled",
+		fields.Epoch(fork.Epoch),
+		zap.Uint64("chain_id", networkConfig.ChainID),
+		zap.Strings("rules", []string{"share_pop", "gossip_msg_id_v2"}))
+	// The SSV fork is meant to activate with the beacon chain's Gloas fork. Both mismatches are
+	// config mistakes worth a loud line, but neither is fatal: the SSV rules don't depend on Gloas.
+	switch gloasEpoch, _ := networkConfig.GloasForkEpoch(); {
+	case !networkConfig.GloasScheduled():
+		logger.Warn("SSV glamsterdam fork is scheduled but the beacon node has no Gloas fork scheduled; they are meant to coincide",
+			zap.Uint64("glamsterdam_epoch", uint64(fork.Epoch)))
+	case gloasEpoch != fork.Epoch:
+		logger.Warn("SSV glamsterdam fork epoch differs from the beacon node's Gloas fork epoch; they are meant to coincide",
+			zap.Uint64("glamsterdam_epoch", uint64(fork.Epoch)),
+			zap.Uint64("gloas_epoch", uint64(gloasEpoch)))
+	}
+}
+
+// connectExecutionClient connects the EL(s) and checks their chain ID against the network's (see
+// checkChainID). A client that fails the check is closed.
+func connectExecutionClient(
+	ctx context.Context,
+	logger *zap.Logger,
+	networkConfig *networkconfig.Network,
+	opts executionclient.Options,
+	addrs []string,
+) (executionclient.Provider, error) {
+	var executionClient executionclient.Provider
+	if len(addrs) == 1 {
+		ec, err := executionclient.New(
+			ctx,
+			addrs[0],
+			networkConfig.RegistryContractAddr,
+			executionclient.WithLogger(logger),
+			executionclient.WithReqTimeout(opts.ConnectionTimeout),
+			executionclient.WithSyncDistanceTolerance(opts.SyncDistanceTolerance),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("could not connect to execution client: %w", err)
+		}
+
+		executionClient = ec
+	} else {
+		ec, err := executionclient.NewMulti(
+			ctx,
+			addrs,
+			networkConfig.RegistryContractAddr,
+			executionclient.WithLoggerMulti(logger),
+			executionclient.WithReqTimeoutMulti(opts.ConnectionTimeout),
+			executionclient.WithSyncDistanceToleranceMulti(opts.SyncDistanceTolerance),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("could not connect to execution client: %w", err)
+		}
+
+		executionClient = ec
+	}
+
+	if err := checkChainID(ctx, logger, networkConfig, executionClient); err != nil {
+		_ = executionClient.Close()
+		return nil, err
+	}
+
+	return executionClient, nil
+}
+
+// checkChainID compares the configured chain ID with the EL's. The share proofs of possession sign
+// the chain ID, so with a wrong one a node would reject every registration from the share PoP fork on.
+// It runs only while the fork is scheduled (which requires a chain ID, see Network.Validate), so a
+// network without the fork keeps starting against any EL as before.
+func checkChainID(ctx context.Context, logger *zap.Logger, networkConfig *networkconfig.Network, executionClient executionclient.Provider) error {
+	if !networkConfig.SharePoPForkScheduled() {
+		return nil
+	}
+	want := networkConfig.ChainID
+	got, err := executionClient.ChainID(ctx)
+	if err != nil {
+		return fmt.Errorf("could not get the execution client's chain ID: %w", err)
+	}
+	if got == nil || !got.IsUint64() || got.Uint64() != want {
+		return fmt.Errorf("execution client chain ID %v does not match the network's chain ID %d", got, want)
+	}
+	logger.Debug("execution client chain ID matches the network", zap.Uint64("chain_id", want))
+	return nil
 }

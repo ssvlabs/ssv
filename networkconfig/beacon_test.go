@@ -3,6 +3,7 @@ package networkconfig
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -234,6 +235,64 @@ func TestSyncCommitteePeriodHelpers(t *testing.T) {
 			require.Equal(t, tc.firstNextSlot, config.FirstSlotAtEpoch(config.FirstEpochOfSyncPeriod(tc.period+1)))
 			require.Equal(t, tc.lastActionableSlot, config.LastActionableSlotOfSyncPeriod(tc.period))
 			require.Equal(t, tc.firstNextSlot-2, config.LastActionableSlotOfSyncPeriod(tc.period))
+
+			// On duty: the period's committee through its last actionable slot, the next one after it.
+			require.Equal(t, tc.period, config.SyncCommitteeDutyPeriodAtSlot(tc.lastActionableSlot))
+			require.Equal(t, tc.period+1, config.SyncCommitteeDutyPeriodAtSlot(tc.lastActionableSlot+1))
+			require.Equal(t, tc.period+1, config.SyncCommitteeDutyPeriodAtSlot(tc.firstNextSlot))
 		})
+	}
+
+	// Period 0's committee is on duty from genesis.
+	require.Equal(t, uint64(0), config.SyncCommitteeDutyPeriodAtSlot(0))
+}
+
+// EstimatedEpochAtTime counts the whole epochs since genesis: an epoch begins at its first slot's start and lasts
+// to the last nanosecond before the next epoch's. A time before genesis has no epoch and panics.
+func TestEstimatedEpochAtTime(t *testing.T) {
+	config := &Beacon{SlotDuration: 12 * time.Second, SlotsPerEpoch: 32, GenesisTime: time.Unix(1606824023, 0)}
+	const epochDuration = 32 * 12 * time.Second
+
+	for _, tc := range []struct {
+		sinceGenesis time.Duration
+		want         phase0.Epoch
+	}{
+		{sinceGenesis: 0, want: 0},
+		{sinceGenesis: 12 * time.Second, want: 0},
+		{sinceGenesis: epochDuration - time.Nanosecond, want: 0},
+		{sinceGenesis: epochDuration, want: 1},
+		{sinceGenesis: 1000*epochDuration + 31*12*time.Second, want: 1000},
+		{sinceGenesis: 1001*epochDuration - time.Nanosecond, want: 1000},
+		{sinceGenesis: 1001 * epochDuration, want: 1001},
+	} {
+		require.Equal(t, tc.want, config.EstimatedEpochAtTime(config.GenesisTime.Add(tc.sinceGenesis)), "%v after genesis", tc.sinceGenesis)
+	}
+
+	require.Panics(t, func() { config.EstimatedEpochAtTime(config.GenesisTime.Add(-time.Nanosecond)) })
+}
+
+// SlotStartTime panics, rather than wrap around, on a slot whose offset from genesis overflows time.Duration:
+// at 12s slots, slot 2^62 would wrap to exactly the genesis time.
+func TestSlotStartTime_Range(t *testing.T) {
+	config := &Beacon{SlotDuration: 12 * time.Second, GenesisTime: time.Unix(1606824023, 0)}
+	lastSlot := phase0.Slot(math.MaxInt64 / int64(config.SlotDuration))
+
+	require.Equal(t, config.GenesisTime.Add(time.Duration(lastSlot)*config.SlotDuration), config.SlotStartTime(lastSlot))
+
+	for _, slot := range []phase0.Slot{lastSlot + 1, 1 << 62, math.MaxInt64, 1 << 63, math.MaxUint64} {
+		require.Panics(t, func() { config.SlotStartTime(slot) }, "slot %d", slot)
+	}
+}
+
+// EpochDuration panics, rather than wrap around, where an epoch's length overflows time.Duration.
+func TestEpochDuration_Range(t *testing.T) {
+	maxSlotsPerEpoch := uint64(math.MaxInt64 / int64(12*time.Second))
+	config := &Beacon{SlotDuration: 12 * time.Second, SlotsPerEpoch: maxSlotsPerEpoch}
+
+	require.Equal(t, time.Duration(maxSlotsPerEpoch)*config.SlotDuration, config.EpochDuration())
+
+	for _, slotsPerEpoch := range []uint64{maxSlotsPerEpoch + 1, math.MaxInt64, 1 << 63, math.MaxUint64} {
+		config.SlotsPerEpoch = slotsPerEpoch
+		require.Panics(t, func() { config.EpochDuration() }, "%d slots per epoch", slotsPerEpoch)
 	}
 }

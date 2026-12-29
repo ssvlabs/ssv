@@ -2,13 +2,16 @@ package runner
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"testing"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ssz "github.com/ferranbt/fastssz"
@@ -18,6 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
@@ -50,6 +55,11 @@ type proposerTestBeacon struct {
 	submittedGloasBlocks []*gloas.SignedBeaconBlock
 	submittedEnvelopes   []*gloas.SignedExecutionPayloadEnvelopeContents
 	submitOrder          []string // "block" / "envelope", in submission order
+
+	// selfBuildBlock and selfBuildEnvelope, when set, answer a produce that asks for a self-build (boost factor 0).
+	selfBuildBlock      *gloas.BeaconBlock
+	selfBuildEnvelope   *gloas.ProducedEnvelope
+	gloasProduceConfigs []*gloas.ProduceBuilderConfig // each Gloas produce's builder config, in call order
 }
 
 func newProposerTestBeacon(proposal *api.VersionedProposal) *proposerTestBeacon {
@@ -73,11 +83,15 @@ func (b *proposerTestBeacon) SubmitBeaconBlock(_ context.Context, block *api.Ver
 	return b.submitErr
 }
 
-func (b *proposerTestBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, graffiti, randao []byte, _ *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (b *proposerTestBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
 	b.getCalls++
 	b.lastGetSlot = slot
 	b.lastGetGraffiti = append([]byte(nil), graffiti...)
 	b.lastGetRandao = append([]byte(nil), randao...)
+	b.gloasProduceConfigs = append(b.gloasProduceConfigs, builderConfig)
+	if b.selfBuildBlock != nil && builderConfig != nil && builderConfig.BuilderBoostFactor == 0 {
+		return &gloas.ProducedBlock{Block: b.selfBuildBlock, Envelope: b.selfBuildEnvelope}, nil
+	}
 	return &gloas.ProducedBlock{Block: b.getGloasBlock, BuilderURL: b.getGloasBuilderURL, Envelope: b.getGloasEnvelope}, nil
 }
 
@@ -140,8 +154,8 @@ func TestProposerRunnerProcessPreConsensusCachesFullBlockAndFetchesWithReconstru
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	duty := spectestingutils.TestingProposerDutyV(version)
-	fullBlock := spectestingutils.TestingBeaconBlockV(version)
+	duty := ssvtestingutils.TestingProposerDutyV(version)
+	fullBlock := ssvtestingutils.TestingBeaconBlockV(version)
 	beacon := newProposerTestBeacon(fullBlock)
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
@@ -152,7 +166,7 @@ func TestProposerRunnerProcessPreConsensusCachesFullBlockAndFetchesWithReconstru
 	ctx := context.Background()
 	logger := zap.NewNop()
 	for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
-		msg := spectestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
+		msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
 		if operatorID == 1 {
 			expectedRoot = msg.Messages[0].SigningRoot
 		} else {
@@ -183,12 +197,13 @@ func TestProposerRunnerProcessPreConsensusCachesFullBlockAndFetchesWithReconstru
 	require.NotNil(t, runner.State.RunningInstance)
 }
 
-func TestProposerRunnerProcessPreConsensusDoesNotCacheBlindedBlock(t *testing.T) {
+// A fetched blinded block has no full block to keep, but its SSZ is kept to recognize it once decided.
+func TestProposerRunnerProcessPreConsensusCachesOnlyBlindedBlockSSZ(t *testing.T) {
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	duty := spectestingutils.TestingProposerDutyV(version)
-	blindedBlock := spectestingutils.TestingBlindedBeaconBlockV(version)
+	duty := ssvtestingutils.TestingProposerDutyV(version)
+	blindedBlock := ssvtestingutils.TestingBlindedBeaconBlockV(version)
 	beacon := newProposerTestBeacon(blindedBlock)
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
@@ -197,20 +212,25 @@ func TestProposerRunnerProcessPreConsensusDoesNotCacheBlindedBlock(t *testing.T)
 
 	processPreConsensusQuorum(t, runner, keySet, version)
 
+	_, blindedMarshaler, err := blindutil.EnsureBlinded(blindedBlock)
+	require.NoError(t, err)
+	expectedBlindedSSZ, err := blindedMarshaler.MarshalSSZ()
+	require.NoError(t, err)
+
 	require.Equal(t, 1, beacon.getCalls)
 	require.Nil(t, runner.cachedFullBlock)
-	require.Nil(t, runner.cachedBlindedBlockSSZ)
+	require.Equal(t, expectedBlindedSSZ, runner.cachedBlindedBlockSSZ)
 }
 
 func TestProposerRunnerProcessPreConsensusReturnsContextCanceledDuringProposerDelay(t *testing.T) {
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	duty := spectestingutils.TestingProposerDutyV(version)
+	duty := ssvtestingutils.TestingProposerDutyV(version)
 	cfg := cloneTestNetworkConfig()
 	cfg.GenesisTime = time.Now().Add(-time.Duration(duty.Slot)*cfg.SlotDuration + time.Second)
 
-	beacon := newProposerTestBeacon(spectestingutils.TestingBeaconBlockV(version))
+	beacon := newProposerTestBeacon(ssvtestingutils.TestingBeaconBlockV(version))
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 3*time.Second, cfg)
 
 	err := runner.StartNewDuty(context.Background(), zap.NewNop(), duty, keySet.Threshold)
@@ -218,14 +238,14 @@ func TestProposerRunnerProcessPreConsensusReturnsContextCanceledDuringProposerDe
 
 	logger := zap.NewNop()
 	for operatorID := spectypes.OperatorID(1); operatorID < keySet.Threshold; operatorID++ {
-		msg := spectestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
+		msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
 		require.NoError(t, runner.ProcessPreConsensus(context.Background(), logger, msg))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	finalMsg := spectestingutils.PreConsensusRandaoMsgV(keySet.Shares[keySet.Threshold], keySet.Threshold, version)
+	finalMsg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[keySet.Threshold], keySet.Threshold, version)
 	err = runner.ProcessPreConsensus(ctx, logger, finalMsg)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 0, beacon.getCalls)
@@ -306,9 +326,9 @@ func TestProposerRunnerStartNewDutySkipsRandaoSigningWhenDoppelgangerBlocks(t *t
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	duty := spectestingutils.TestingProposerDutyV(version)
+	duty := ssvtestingutils.TestingProposerDutyV(version)
 	dg := &stubDoppelganger{canSign: false}
-	beacon := newProposerTestBeacon(spectestingutils.TestingBeaconBlockV(version))
+	beacon := newProposerTestBeacon(ssvtestingutils.TestingBeaconBlockV(version))
 	runner, _, network := newProposerRunnerForTest(t, beacon, dg, 0, nil)
 
 	err := runner.StartNewDuty(context.Background(), zap.NewNop(), duty, 3)
@@ -326,9 +346,9 @@ func TestProposerRunnerProcessConsensusSkipsPostConsensusSigningWhenDoppelganger
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	duty := spectestingutils.TestingProposerDutyV(version)
+	duty := ssvtestingutils.TestingProposerDutyV(version)
 	dg := &stubDoppelganger{canSign: true}
-	beacon := newProposerTestBeacon(spectestingutils.TestingBeaconBlockV(version))
+	beacon := newProposerTestBeacon(ssvtestingutils.TestingBeaconBlockV(version))
 	runner, keySet, network := newProposerRunnerForTest(t, beacon, dg, 0, nil)
 
 	err := runner.StartNewDuty(context.Background(), zap.NewNop(), duty, keySet.Threshold)
@@ -337,7 +357,7 @@ func TestProposerRunnerProcessConsensusSkipsPostConsensusSigningWhenDoppelganger
 
 	dg.canSign = false
 
-	consensusData := spectestingutils.TestProposerBlindedBlockConsensusDataV(version)
+	consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
 	require.NoError(t, decideProposerDuty(t, runner, keySet, duty.Slot, consensusData))
 
 	require.NotNil(t, runner.State.DecidedValue)
@@ -351,13 +371,13 @@ func TestProposerRunnerProcessPostConsensusLeaderUsesCachedFullBlockWhenDecision
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	fullBlock := spectestingutils.TestingBeaconBlockV(version)
-	consensusData := spectestingutils.TestProposerBlindedBlockConsensusDataV(version)
+	fullBlock := ssvtestingutils.TestingBeaconBlockV(version)
+	consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
 	beacon := newProposerTestBeacon(nil)
 	dg := &stubDoppelganger{canSign: true}
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, dg, 0, nil)
 
-	setupRunnerForPostConsensus(t, runner, keySet, spectestingutils.TestingProposerDutyV(version), consensusData, 1)
+	setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version), consensusData, 1)
 	runner.cachedFullBlock = fullBlock
 	runner.cachedBlindedBlockSSZ = append([]byte(nil), consensusData.DataSSZ...)
 
@@ -375,13 +395,13 @@ func TestProposerRunnerProcessPostConsensusLeaderFallsBackToDecidedBlindedBlockO
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	consensusData := spectestingutils.TestProposerBlindedBlockConsensusDataV(version)
+	consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
 	beacon := newProposerTestBeacon(nil)
 	dg := &stubDoppelganger{canSign: true}
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, dg, 0, nil)
 
-	setupRunnerForPostConsensus(t, runner, keySet, spectestingutils.TestingProposerDutyV(version), consensusData, 1)
-	runner.cachedFullBlock = spectestingutils.TestingBeaconBlockV(version)
+	setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version), consensusData, 1)
+	runner.cachedFullBlock = ssvtestingutils.TestingBeaconBlockV(version)
 	runner.cachedBlindedBlockSSZ = []byte("different-blinded-block")
 
 	processPostConsensusQuorum(t, runner, keySet, version)
@@ -392,18 +412,37 @@ func TestProposerRunnerProcessPostConsensusLeaderFallsBackToDecidedBlindedBlockO
 	require.True(t, runner.State.Succeeded)
 }
 
+// blockRootField logs the same root for a block and its blinded form, and a root it can't compute as an error.
+func TestBlockRootField(t *testing.T) {
+	t.Parallel()
+
+	full := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionDeneb)
+	blinded, _, err := blindutil.EnsureBlinded(full)
+	require.NoError(t, err)
+	root, err := full.Root()
+	require.NoError(t, err)
+
+	want := zap.String("block_root", hex.EncodeToString(root[:]))
+	require.Equal(t, want, blockRootField("block_root", full))
+	require.Equal(t, want, blockRootField("block_root", blinded))
+
+	field := blockRootField("block_root", &api.VersionedProposal{})
+	require.Equal(t, "block_root_err", field.Key)
+	require.Error(t, field.Interface.(error))
+}
+
 func TestProposerRunnerProcessPostConsensusNonLeaderKeepsDecidedBlindedBlock(t *testing.T) {
 	t.Parallel()
 
 	version := spec.DataVersionDeneb
-	consensusData := spectestingutils.TestProposerBlindedBlockConsensusDataV(version)
+	consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
 	beacon := newProposerTestBeacon(nil)
 	dg := &stubDoppelganger{canSign: true}
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, dg, 0, nil)
 
-	setupRunnerForPostConsensus(t, runner, keySet, spectestingutils.TestingProposerDutyV(version), consensusData, 1)
+	setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version), consensusData, 1)
 	runner.operatorSigner = fixedOperatorSigner{id: 2}
-	runner.cachedFullBlock = spectestingutils.TestingBeaconBlockV(version)
+	runner.cachedFullBlock = ssvtestingutils.TestingBeaconBlockV(version)
 	runner.cachedBlindedBlockSSZ = append([]byte(nil), consensusData.DataSSZ...)
 
 	processPostConsensusQuorum(t, runner, keySet, version)
@@ -412,6 +451,69 @@ func TestProposerRunnerProcessPostConsensusNonLeaderKeepsDecidedBlindedBlock(t *
 	require.True(t, beacon.submittedBlocks[0].Blinded)
 	require.Equal(t, []phase0.ValidatorIndex{runner.GetShare().ValidatorIndex}, dg.reportQuorum)
 	require.True(t, runner.State.Succeeded)
+}
+
+// Before Gloas, a failed submit of a block another operator's beacon node produced is expected (this beacon node
+// may lack its payload): the duty concludes not_published rather than failed, and the message is handled without
+// error.
+func TestProposerRunnerProcessPostConsensusSubmitFailureOfAnotherOperatorsBlockIsNotPublished(t *testing.T) {
+	t.Parallel()
+
+	version := spec.DataVersionDeneb
+	consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
+	beacon := newProposerTestBeacon(nil)
+	beacon.submitErr = errors.New("no successful relay response")
+	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
+
+	setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version), consensusData, 1)
+	runner.operatorSigner = fixedOperatorSigner{id: 2}
+	runner.cachedBlindedBlockSSZ = []byte("this-operators-own-block")
+	concluded := observeDutyConclusion(runner.BaseRunner)
+
+	processPostConsensusQuorum(t, runner, keySet, version)
+
+	require.Len(t, beacon.submittedBlocks, 1)
+	require.True(t, beacon.submittedBlocks[0].Blinded)
+	require.False(t, runner.State.Succeeded)
+	requireConcluded(t, concluded, dutyOutcomeNotPublished)
+}
+
+// A failed submit of this operator's own decided block, full or blinded, is still a failure: its beacon node holds
+// the payload.
+func TestProposerRunnerProcessPostConsensusSubmitFailureOfOwnBlockFailsDuty(t *testing.T) {
+	t.Parallel()
+
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%v", full), func(t *testing.T) {
+			t.Parallel()
+
+			version := spec.DataVersionDeneb
+			consensusData := ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version)
+			beacon := newProposerTestBeacon(nil)
+			beacon.submitErr = errors.New("beacon node down")
+			runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
+
+			setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version), consensusData, 1)
+			runner.cachedBlindedBlockSSZ = append([]byte(nil), consensusData.DataSSZ...)
+			if full {
+				runner.cachedFullBlock = ssvtestingutils.TestingBeaconBlockV(version)
+			}
+			concluded := observeDutyConclusion(runner.BaseRunner)
+
+			ctx, logger := context.Background(), zap.NewNop()
+			for operatorID := spectypes.OperatorID(1); operatorID < keySet.Threshold; operatorID++ {
+				msg := ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[operatorID], operatorID, version)
+				require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
+			}
+			msg := ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[keySet.Threshold], keySet.Threshold, version)
+			require.ErrorContains(t, runner.ProcessPostConsensus(ctx, logger, msg), "could not submit beacon block")
+
+			require.Len(t, beacon.submittedBlocks, 1)
+			require.Equal(t, !full, beacon.submittedBlocks[0].Blinded)
+			require.False(t, runner.State.Succeeded)
+			requireConcluded(t, concluded, dutyOutcomeFailed)
+		})
+	}
 }
 
 func gloasProposerDuty(slot phase0.Slot) *spectypes.ValidatorDuty {
@@ -465,10 +567,13 @@ func gloasSelfBuildProposal(t *testing.T, slot phase0.Slot) (*gloas.GloasProposa
 	return &gloas.GloasProposalData{Block: block, PayloadRoot: payloadRoot}, produced
 }
 
-// gloasExternalBuildProposal is the §4 value for a block won by an external builder: zero payload_root.
+// gloasExternalBuildProposal is the §4 value for a block won by an external builder: zero payload_root. The bid pays
+// the testing fee recipient, the one newProposerRunnerForTest's value check expects.
 func gloasExternalBuildProposal(slot phase0.Slot) *gloas.GloasProposalData {
 	block := gloas.TestingBeaconBlock(slot)
-	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = 5 // an external builder, not self-build
+	bid := block.Body.SignedExecutionPayloadBid.Message
+	bid.BuilderIndex = 5 // an external builder, not self-build
+	bid.FeeRecipient = spectestingutils.TestingFeeRecipient
 	return &gloas.GloasProposalData{Block: block}
 }
 
@@ -594,14 +699,20 @@ func TestProposerRunnerGloasPostConsensusNonBuilderDoesNotPublish(t *testing.T) 
 
 // The envelope root is optional per packet and reconstructs independently: when the block reaches quorum
 // first (a peer signed the block alone), the duty finishes but keeps accepting post-consensus packets until
-// the envelope reconstructs, so the reveal is not lost (SIP #94 §4).
+// the envelope reconstructs, so the reveal is not lost (SIP #94 §4). The builder operator's reveal watch
+// stays quiet: the window is still open while the envelope is a share short, and the reveal stops the watch
+// before the window closes.
 func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	t.Parallel()
 
-	ctx, logger := context.Background(), zap.NewNop()
-	proposal, produced := gloasSelfBuildProposal(t, 8)
+	const slot = phase0.Slot(8)
+	ctx := context.Background()
+	logger, unrevealed := revealMissLogger()
+	windowEnd := time.Now().Add(2 * time.Second) // so the test outlasts the window
+	proposal, produced := gloasSelfBuildProposal(t, slot)
 	beacon := newProposerTestBeacon(nil)
-	runner, keySet := newGloasProposerForPostConsensus(t, beacon, &stubDoppelganger{canSign: true}, proposal)
+	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasRevealWindowConfig(slot, windowEnd))
+	setupRunnerForPostConsensus(t, runner, keySet, gloasProposerDuty(slot), gloasConsensusData(t, proposal), 1)
 	runner.gloasDuty.producedEnvelope = produced
 
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 1, proposal, true)))
@@ -616,8 +727,10 @@ func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	require.False(t, runner.HasRunningDuty())
 	awaitingSlot, awaiting := runner.AwaitingPostConsensus()
 	require.True(t, awaiting)
-	require.Equal(t, phase0.Slot(8), awaitingSlot)
+	require.Equal(t, slot, awaitingSlot)
 	require.NotNil(t, runner.gloasDuty.producedEnvelope, "the reveal data is kept while its quorum is pending")
+	require.NotNil(t, runner.gloasDuty.revealWatch, "the builder operator watches for the reveal")
+	require.Never(t, unrevealed, 50*time.Millisecond, 5*time.Millisecond, "the window is still open")
 
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 4, proposal, true)))
 
@@ -626,6 +739,58 @@ func TestProposerRunnerGloasPostConsensusLateEnvelope(t *testing.T) {
 	require.Equal(t, produced.Envelope, beacon.submittedEnvelopes[0].SignedExecutionPayloadEnvelope.Message)
 	requireNotAwaitingPostConsensus(t, runner)
 	require.Nil(t, runner.gloasDuty.producedEnvelope)
+	require.Never(t, unrevealed, time.Until(windowEnd)+200*time.Millisecond, 10*time.Millisecond,
+		"the reveal stopped the watch before the window closed")
+}
+
+// An envelope signature that reaches quorum but fails to reconstruct for good loses the reveal, so the builder
+// operator's reveal watch counts the miss when the window closes.
+func TestProposerRunnerGloasPostConsensusLostRevealIsMissed(t *testing.T) {
+	t.Parallel()
+
+	const slot = phase0.Slot(8)
+	ctx := context.Background()
+	logger, unrevealed := revealMissLogger()
+	windowEnd := time.Now().Add(2 * time.Second) // so the test outlasts the window
+	proposal, produced := gloasSelfBuildProposal(t, slot)
+	beacon := newProposerTestBeacon(nil)
+	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasRevealWindowConfig(slot, windowEnd))
+	setupRunnerForPostConsensus(t, runner, keySet, gloasProposerDuty(slot), gloasConsensusData(t, proposal), 1)
+	runner.gloasDuty.producedEnvelope = produced
+
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 1, proposal, true)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 2, proposal, true)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 3, proposal, false))) // block alone
+	require.Len(t, beacon.submittedGloasBlocks, 1)
+
+	// The envelope shares still verify one by one but no longer combine to the validator's key, so its
+	// reconstruct fails with no bad share to drop.
+	share := runner.GetShare()
+	runner.Share[share.ValidatorIndex] = withUnrelatedValidatorKey(share)
+	err := runner.ProcessPostConsensus(ctx, logger, gloasPostConsensusMsg(t, keySet, 4, proposal, true))
+	require.ErrorContains(t, err, "invalid signatures")
+	require.False(t, isRecoverableReconstructError(err))
+
+	require.Empty(t, beacon.submittedEnvelopes)
+	require.True(t, runner.gloasDuty.envelopeHandled, "the reveal is over")
+	require.Nil(t, runner.gloasDuty.producedEnvelope)
+	require.False(t, unrevealed(), "the window is still open")
+	require.Eventually(t, unrevealed, time.Until(windowEnd)+time.Second, 10*time.Millisecond,
+		"the watch counts the lost reveal when the window closes")
+}
+
+// gloasRevealWindowConfig schedules Gloas from genesis and sets the clock so that slot's reveal window, which
+// closes as the next slot starts, closes at windowEnd, less than a slot from now.
+func gloasRevealWindowConfig(slot phase0.Slot, windowEnd time.Time) *networkconfig.Network {
+	cfg := networkconfig.TestNetworkWithGloas(0)
+	cfg.GenesisTime = windowEnd.Add(-time.Duration(slot+1) * cfg.SlotDuration)
+	return cfg
+}
+
+// revealMissLogger is a logger whose reveal-miss warnings unrevealed reports.
+func revealMissLogger() (logger *zap.Logger, unrevealed func() bool) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	return zap.New(core), func() bool { return logs.FilterMessageSnippet("self-built payload not revealed").Len() > 0 }
 }
 
 // A bad block share next to a good envelope share makes the block's reconstruction fail in a packet where the
@@ -727,19 +892,19 @@ func TestProposerRunnerProcessPostConsensusRecoversFromBadShare(t *testing.T) {
 	version := spec.DataVersionDeneb
 	beacon := newProposerTestBeacon(nil)
 	runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
-	setupRunnerForPostConsensus(t, runner, keySet, spectestingutils.TestingProposerDutyV(version),
-		spectestingutils.TestProposerBlindedBlockConsensusDataV(version), 1)
+	setupRunnerForPostConsensus(t, runner, keySet, ssvtestingutils.TestingProposerDutyV(version),
+		ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version), 1)
 	concluded := observeDutyConclusion(runner.BaseRunner)
 
-	bad := spectestingutils.PostConsensusProposerMsgV(keySet.Shares[1], 1, version)
-	bad.Messages[0].PartialSignature = spectestingutils.PostConsensusProposerMsgV(keySet.Shares[2], 2, version).Messages[0].PartialSignature
+	bad := ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[1], 1, version)
+	bad.Messages[0].PartialSignature = ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[2], 2, version).Messages[0].PartialSignature
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, bad))
-	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, spectestingutils.PostConsensusProposerMsgV(keySet.Shares[2], 2, version)))
-	err := runner.ProcessPostConsensus(ctx, logger, spectestingutils.PostConsensusProposerMsgV(keySet.Shares[3], 3, version))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[2], 2, version)))
+	err := runner.ProcessPostConsensus(ctx, logger, ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[3], 3, version))
 	require.ErrorContains(t, err, "invalid signatures")
 	require.Empty(t, concluded, "the failed reconstruct is recoverable, so the duty is not concluded failed")
 
-	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, spectestingutils.PostConsensusProposerMsgV(keySet.Shares[4], 4, version)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[4], 4, version)))
 	require.Len(t, beacon.submittedBlocks, 1)
 	requireConcluded(t, concluded, dutyOutcomeSucceeded)
 }
@@ -867,6 +1032,97 @@ func TestProposerRunnerProcessConsensusGloasSignsBlockAndEnvelope(t *testing.T) 
 	require.NotEqual(t, blockRoot, envelopeRoot)
 }
 
+// The builder operator's reveal watch warns when the reveal window closes, unless the envelope signature
+// reconstructed and stopped it first, or the node is shutting down.
+func TestProposerRunnerWatchEnvelopeReveal(t *testing.T) {
+	t.Parallel()
+
+	const slot = phase0.Slot(8)
+	watch := func(t *testing.T, ctx context.Context) (*ProposerRunner, func() bool) {
+		t.Helper()
+		runner, _, _ := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
+		logger, unrevealed := revealMissLogger()
+		runner.watchEnvelopeReveal(ctx, logger, slot, time.Now().Add(10*time.Millisecond))
+		return runner, unrevealed
+	}
+
+	t.Run("window closes", func(t *testing.T) {
+		t.Parallel()
+		_, unrevealed := watch(t, t.Context())
+		require.Eventually(t, unrevealed, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("stopped", func(t *testing.T) {
+		t.Parallel()
+		runner, unrevealed := watch(t, t.Context())
+		runner.stopRevealWatch()
+		require.Never(t, unrevealed, 100*time.Millisecond, 5*time.Millisecond)
+	})
+
+	t.Run("shutting down", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		_, unrevealed := watch(t, ctx)
+		cancel()
+		require.Never(t, unrevealed, 100*time.Millisecond, 5*time.Millisecond)
+	})
+}
+
+// An operator whose signer can't sign the §6 envelope still broadcasts its block partial: the envelope entry is
+// optional, so its failure must not cost the block's (SIP #94 §4/§6). Once the block partial is out, the failure
+// is returned with ssv-spec's ProposerEnvelopeSignFailedErrorCode. The remote signer's refusal is expected, so it
+// is logged at debug, any other failure at warn.
+func TestProposerRunnerProcessConsensusGloasEnvelopeSigningFailureKeepsBlockPartial(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		err   error
+		level zapcore.Level
+	}{
+		{name: "remote signer refusal", err: ekm.ErrEnvelopeSigningUnsupported, level: zapcore.DebugLevel},
+		{name: "other failure", err: errors.New("signing failed"), level: zapcore.WarnLevel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const slot = phase0.Slot(8)
+			ctx := context.Background()
+			runner, keySet, network := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
+			runner.signer = failingDomainSigner{BeaconSigner: runner.signer, domain: phase0.DomainType(spectypes.DomainBeaconBuilder), err: tt.err}
+			require.NoError(t, runner.StartNewDuty(ctx, zap.NewNop(), gloasProposerDuty(slot), keySet.Threshold))
+
+			core, logs := observer.New(zapcore.DebugLevel)
+			proposal, _ := gloasSelfBuildProposal(t, slot)
+			err := decideProposerDutyLogging(t, zap.New(core), runner, keySet, slot, gloasConsensusData(t, proposal))
+			requireSpecCode(t, err, spectypes.ProposerEnvelopeSignFailedErrorCode)
+			require.ErrorIs(t, err, tt.err)
+
+			var packets []*spectypes.PartialSignatureMessages
+			for _, msg := range network.BroadcastedMsgs {
+				if msg.SSVMessage == nil || msg.SSVMessage.MsgType != spectypes.SSVPartialSignatureMsgType {
+					continue
+				}
+				decoded := &spectypes.PartialSignatureMessages{}
+				require.NoError(t, decoded.Decode(msg.SSVMessage.Data))
+				if decoded.Type == spectypes.PostConsensusPartialSig {
+					packets = append(packets, decoded)
+				}
+			}
+			require.Len(t, packets, 1)
+			require.Len(t, packets[0].Messages, 1, "the block partial alone")
+			blockRoot, _, err := runner.gloasPostConsensusSigningRoots(ctx, proposal)
+			require.NoError(t, err)
+			require.Equal(t, blockRoot, packets[0].Messages[0].SigningRoot)
+
+			logged := logs.FilterMessageSnippet("sending the block partial alone").All()
+			require.Len(t, logged, 1)
+			require.Equal(t, tt.level, logged[0].Level)
+		})
+	}
+}
+
 // Post-consensus partials are validated against the running duty's slot, not the decided value's own
 // Duty.Slot (SIP #94 §4): should a value for another slot be decided, its partials are rejected, so no quorum
 // forms on it.
@@ -891,9 +1147,7 @@ func TestProposerRunnerProcessConsensusRejectsDecidedValueForAnotherSlot(t *test
 	const slot = phase0.Slot(8)
 	ctx, logger := context.Background(), zap.NewNop()
 	runner, keySet, network := newProposerRunnerForTest(t, newProposerTestBeacon(nil), &stubDoppelganger{canSign: true}, 0, gloasTestConfig(slot))
-	share := runner.GetShare()
-	runner.ValCheck = ssv.NewProposerChecker(runner.signer, runner.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
-		phase0.BLSPubKey(share.SharePubKey), runner.RunningDutySlot) // wired as the validator controller wires it
+	setControllerValCheck(runner, fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient})
 	require.NoError(t, runner.StartNewDuty(ctx, logger, gloasProposerDuty(slot), keySet.Threshold))
 	concluded := observeDutyConclusion(runner.BaseRunner)
 
@@ -1134,8 +1388,8 @@ func TestProposerRunnerExpectedPostConsensusRootsAndDomains(t *testing.T) {
 	require.False(t, roots[0].Optional)
 
 	version := spec.DataVersionDeneb
-	preGloas, keySet, _ := newProposerRunnerForTest(t, newProposerTestBeacon(spectestingutils.TestingBeaconBlockV(version)), &stubDoppelganger{canSign: true}, 0, nil)
-	setupRunnerForPostConsensus(t, preGloas, keySet, spectestingutils.TestingProposerDutyV(version), spectestingutils.TestProposerBlindedBlockConsensusDataV(version), 1)
+	preGloas, keySet, _ := newProposerRunnerForTest(t, newProposerTestBeacon(ssvtestingutils.TestingBeaconBlockV(version)), &stubDoppelganger{canSign: true}, 0, nil)
+	setupRunnerForPostConsensus(t, preGloas, keySet, ssvtestingutils.TestingProposerDutyV(version), ssvtestingutils.TestProposerBlindedBlockConsensusDataV(version), 1)
 	roots, err = preGloas.expectedPostConsensusRootsAndDomains(ctx)
 	require.NoError(t, err)
 	require.Len(t, roots, 1)
@@ -1158,7 +1412,7 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 		beacon.getGloasEnvelope = gloasTestEnvelope(t, beacon.getGloasBlock)
 		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
-		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"))
+		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"), nil)
 		require.NoError(t, err)
 		require.Equal(t, networkconfig.DataVersionGloas, input.Version)
 		require.Equal(t, slot, beacon.lastGetSlot)
@@ -1185,7 +1439,7 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 		beacon.getGloasBuilderURL = "https://b.example"
 		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
-		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"))
+		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"), nil)
 		require.NoError(t, err)
 		decoded, err := gloas.DecodeGloasProposalData(input.DataSSZ)
 		require.NoError(t, err)
@@ -1203,7 +1457,7 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 		beacon.getGloasEnvelope = gloasTestEnvelope(t, beacon.getGloasBlock)
 		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
-		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"))
+		input, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"), nil)
 		require.NoError(t, err)
 		decoded, err := gloas.DecodeGloasProposalData(input.DataSSZ)
 		require.NoError(t, err)
@@ -1218,8 +1472,98 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 		beacon.getGloasBlock = gloas.TestingBeaconBlock(slot)
 		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, nil)
 
-		_, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"))
+		_, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"), nil)
 		require.ErrorContains(t, err, "without its payload")
+	})
+}
+
+// An operator whose own block fails the value check starts no instance for the slot, so it can't vote on any
+// proposal. When the block's external bid fails the fee recipient check, paying another address than the proposer
+// preferences carry or with that address unknown, the operator falls back to a self-build and starts the instance
+// with it. A bid paying the preferences' address is proposed as is. The self-build request carries no builders, even
+// when the cluster has some, and is sent once: if the beacon node answers it with an external bid failing the check
+// too, the operator starts no instance.
+func TestProposerRunnerGloasBidFeeRecipientFallback(t *testing.T) {
+	t.Parallel()
+
+	version := networkconfig.DataVersionGloas
+	duty := ssvtestingutils.TestingProposerDutyV(version)
+	otherAddress := fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xc3}}
+	tests := []struct {
+		name      string
+		provider  ssv.CutoffFeeRecipientProvider
+		builders  bool // a builder is configured, with its auth for the slot, so the first produce carries it
+		selfBuild bool // whether the operator falls back to a self-build
+	}{
+		{name: "bid pays the preferences' fee recipient", provider: fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient}},
+		{name: "bid pays another address", provider: otherAddress, selfBuild: true},
+		{name: "fee recipient lookup fails", provider: errFeeRecipientProvider{}, selfBuild: true},
+		{name: "bid pays another address, with builders configured", provider: otherAddress, builders: true, selfBuild: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			external := gloasExternalBuildProposal(duty.Slot)
+			selfBuild, selfBuildEnvelope := gloasSelfBuildProposal(t, duty.Slot)
+			beacon := newProposerTestBeacon(nil)
+			beacon.getGloasBlock, beacon.getGloasBuilderURL = external.Block, "https://b.example"
+			beacon.selfBuildBlock, beacon.selfBuildEnvelope = selfBuild.Block, selfBuildEnvelope
+			runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasTestConfig(duty.Slot))
+			setControllerValCheck(runner, tc.provider)
+			var produceConfig *gloas.ProduceBuilderConfig // the first produce's builder config
+			if tc.builders {
+				builders, err := gloas.ResolveBuilderConfig(gloas.BuilderConfig{Entries: []gloas.BuilderEntry{{URL: "https://b.example"}}})
+				require.NoError(t, err)
+				runner.builders = builders
+				runner.requestAuthCache = ssv.NewRequestAuthCache(runner.NetworkConfig.EstimatedCurrentSlot)
+				runner.requestAuthCache.Store(duty.Slot, builders.Entries[0].Identity, &gloas.SignedBuilderRequestAuth{})
+				produceConfig = runner.gloasBuilderConfig(t.Context(), duty.Slot)
+				require.Len(t, produceConfig.Builders, 1)
+			}
+
+			require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+			processPreConsensusQuorum(t, runner, keySet, version)
+
+			require.NotNil(t, runner.State.RunningInstance, "no instance started")
+			startValue := &spectypes.ProposerConsensusData{}
+			require.NoError(t, startValue.Decode(runner.State.RunningInstance.StartValue))
+			proposal, err := gloas.DecodeGloasProposalData(startValue.DataSSZ)
+			require.NoError(t, err)
+			if !tc.selfBuild {
+				requireSameRoot(t, external.Block, proposal.Block)
+				require.Equal(t, []*gloas.ProduceBuilderConfig{produceConfig}, beacon.gloasProduceConfigs)
+				require.Equal(t, "https://b.example", runner.gloasDuty.builderURL)
+				return
+			}
+			requireSameRoot(t, selfBuild.Block, proposal.Block)
+			require.Equal(t, selfBuild.PayloadRoot, proposal.PayloadRoot)
+			require.Equal(t, []*gloas.ProduceBuilderConfig{produceConfig, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
+			require.Empty(t, runner.gloasDuty.builderURL)
+			require.Same(t, selfBuildEnvelope, runner.gloasDuty.producedEnvelope)
+		})
+	}
+
+	t.Run("beacon node answers the self-build request with an external bid", func(t *testing.T) {
+		t.Parallel()
+
+		beacon := newProposerTestBeacon(nil)
+		beacon.getGloasBlock = gloasExternalBuildProposal(duty.Slot).Block // the answer to every produce
+		runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, gloasTestConfig(duty.Slot))
+		setControllerValCheck(runner, otherAddress)
+
+		require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+		logger := zap.NewNop()
+		for operatorID := spectypes.OperatorID(1); operatorID < keySet.Threshold; operatorID++ {
+			msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
+			require.NoError(t, runner.ProcessPreConsensus(t.Context(), logger, msg))
+		}
+		finalMsg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[keySet.Threshold], keySet.Threshold, version)
+		err := runner.ProcessPreConsensus(t.Context(), logger, finalMsg)
+
+		require.ErrorIs(t, err, ssv.ErrBidFeeRecipient)
+		require.Nil(t, runner.State.RunningInstance, "an instance started")
+		require.Equal(t, []*gloas.ProduceBuilderConfig{nil, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
 	})
 }
 
@@ -1231,7 +1575,7 @@ func TestProposerRunnerStartNewDutyResetsGloasDutyState(t *testing.T) {
 
 	for _, canSign := range []bool{true, false} {
 		version := spec.DataVersionDeneb
-		beacon := newProposerTestBeacon(spectestingutils.TestingBeaconBlockV(version))
+		beacon := newProposerTestBeacon(ssvtestingutils.TestingBeaconBlockV(version))
 		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: canSign}, 0, nil)
 		runner.cachedFullBlock, runner.cachedBlindedBlockSSZ = &api.VersionedProposal{}, []byte{0x01}
 		runner.gloasDuty = gloasDutyState{
@@ -1244,7 +1588,7 @@ func TestProposerRunnerStartNewDutyResetsGloasDutyState(t *testing.T) {
 			envelopeHandled:      true,
 		}
 
-		require.NoError(t, runner.StartNewDuty(context.Background(), zap.NewNop(), spectestingutils.TestingProposerDutyV(version), 3))
+		require.NoError(t, runner.StartNewDuty(context.Background(), zap.NewNop(), ssvtestingutils.TestingProposerDutyV(version), 3))
 
 		require.Zero(t, runner.gloasDuty, "can sign: %v", canSign)
 		require.Nil(t, runner.cachedFullBlock, "can sign: %v", canSign)
@@ -1257,8 +1601,14 @@ func TestProposerRunnerStartNewDutyResetsGloasDutyState(t *testing.T) {
 // the decided value then goes through the runner's ValCheck, as every decided value does.
 func decideProposerDuty(t *testing.T, runner *ProposerRunner, keySet *spectestingutils.TestKeySet, height phase0.Slot, consensusData *spectypes.ProposerConsensusData) error {
 	t.Helper()
+	return decideProposerDutyLogging(t, zap.NewNop(), runner, keySet, height, consensusData)
+}
 
-	ctx, logger := t.Context(), zap.NewNop()
+// decideProposerDutyLogging is decideProposerDuty, logging to logger.
+func decideProposerDutyLogging(t *testing.T, logger *zap.Logger, runner *ProposerRunner, keySet *spectestingutils.TestKeySet, height phase0.Slot, consensusData *spectypes.ProposerConsensusData) error {
+	t.Helper()
+
+	ctx := t.Context()
 	runner.measurements.StartConsensus()
 	require.NoError(t, runner.decide(ctx, logger, height, consensusData, dummyValueChecker{}))
 	for _, msg := range spectestingutils.SSVDecidingMsgsForHeight(consensusData, runner.QBFTController.GetIdentifier(), specqbft.Height(height), keySet) {
@@ -1297,6 +1647,7 @@ func newProposerRunnerForTest(
 		spectestingutils.TestingValidatorIndex,
 		phase0.BLSPubKey(share.SharePubKey),
 		nil,
+		fixedFeeRecipientProvider{addr: spectestingutils.TestingFeeRecipient},
 	)
 
 	qbftConfig := protocoltesting.TestingConfig(logger, keySet)
@@ -1339,6 +1690,14 @@ func newProposerRunnerForTest(
 		return roundtimer.NewTestingTimer()
 	})
 	return proposerRunner, keySet, network
+}
+
+// setControllerValCheck gives runner the value check the validator controller wires: tied to the running duty's
+// slot, with feeRecipients for the fee recipient an external Gloas bid must pay.
+func setControllerValCheck(runner *ProposerRunner, feeRecipients ssv.CutoffFeeRecipientProvider) {
+	share := runner.GetShare()
+	runner.ValCheck = ssv.NewProposerChecker(runner.signer, runner.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
+		phase0.BLSPubKey(share.SharePubKey), runner.RunningDutySlot, feeRecipients)
 }
 
 func setupRunnerForPostConsensus(
@@ -1389,7 +1748,7 @@ func processPreConsensusQuorum(t *testing.T, runner *ProposerRunner, keySet *spe
 	ctx := context.Background()
 	logger := zap.NewNop()
 	for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
-		msg := spectestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
+		msg := ssvtestingutils.PreConsensusRandaoMsgV(keySet.Shares[operatorID], operatorID, version)
 		require.NoError(t, runner.ProcessPreConsensus(ctx, logger, msg))
 	}
 }
@@ -1400,7 +1759,7 @@ func processPostConsensusQuorum(t *testing.T, runner *ProposerRunner, keySet *sp
 	ctx := context.Background()
 	logger := zap.NewNop()
 	for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
-		msg := spectestingutils.PostConsensusProposerMsgV(keySet.Shares[operatorID], operatorID, version)
+		msg := ssvtestingutils.PostConsensusProposerMsgV(keySet.Shares[operatorID], operatorID, version)
 		require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
 	}
 }

@@ -27,7 +27,8 @@ type CheckPeerLimit func() bool
 // PeerEvent is the data passed to peer handler
 type PeerEvent struct {
 	AddrInfo peer.AddrInfo
-	Node     *enode.Node
+	// Node is the peer's record, or nil for a peer found via mDNS.
+	Node *enode.Node
 }
 
 // HandleNewPeer is the function interface for handling new peer
@@ -62,10 +63,15 @@ type Service interface {
 	DeregisterSubnets(subnets ...uint64) (updated bool, err error)
 	Bootstrap(handler HandleNewPeer) error
 	PublishENR()
+	// DiscoveryStale reports whether discovery has stopped draining its socket
+	// for longer than grace (the "wedge").
+	DiscoveryStale(grace time.Duration) bool
 }
 
 type DiscoveredPeer struct {
 	peer.AddrInfo
+	// Seq is the sequence number of the peer's record (ENR) that AddrInfo comes from, or 0 without one.
+	Seq uint64
 
 	// Tries keeps track of how many times we tried to connect to this peer.
 	Tries int

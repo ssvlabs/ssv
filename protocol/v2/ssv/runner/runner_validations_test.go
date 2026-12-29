@@ -18,7 +18,9 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/testing/mocks"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
+	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
+	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
@@ -183,7 +185,7 @@ func TestProcessPreConsensusRecoversFromBadShare(t *testing.T) {
 	}{
 		{
 			name:    "validator registration",
-			msgType: spectypes.ValidatorRegistrationPartialSig,
+			msgType: ssvtypes.ValidatorRegistrationPartialSig,
 			setup: func(t *testing.T) (Runner, *BaseRunner, func() int) {
 				bn := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
 				r, err := NewValidatorRegistrationRunner(ValidatorRegistrationRunnerOptions{
@@ -193,7 +195,7 @@ func TestProcessPreConsensusRecoversFromBadShare(t *testing.T) {
 					GasLimit:                       spectypes.DefaultGasLimit,
 				})
 				require.NoError(t, err)
-				duty := spectestingutils.TestingValidatorRegistrationDuty
+				duty := ssvtestingutils.TestingValidatorRegistrationDuty
 				start(t, r, &duty)
 				return r, r.(*ValidatorRegistrationRunner).BaseRunner, func() int { return len(bn.GetBroadcastedRoots()) }
 			},
@@ -331,11 +333,13 @@ func requireNotedFailure(t *testing.T, b *BaseRunner, concluded chan dutyConclus
 	}
 }
 
-// failingDomainSigner fails every signature under domain and passes the others to the embedded signer, so a test
-// can fail one step of a duty, such as its post-consensus signature, and leave the rest intact.
+// failingDomainSigner fails every signature under domain, with err or else a generic error, and passes the others
+// to the embedded signer, so a test can fail one step of a duty, such as its post-consensus signature, and leave
+// the rest intact.
 type failingDomainSigner struct {
 	ekm.BeaconSigner
 	domain phase0.DomainType
+	err    error
 }
 
 func (s failingDomainSigner) SignBeaconObject(
@@ -347,6 +351,9 @@ func (s failingDomainSigner) SignBeaconObject(
 	signatureDomain phase0.DomainType,
 ) (spectypes.Signature, phase0.Root, error) {
 	if signatureDomain == s.domain {
+		if s.err != nil {
+			return nil, phase0.Root{}, s.err
+		}
 		return nil, phase0.Root{}, errors.New("signing failed")
 	}
 	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)

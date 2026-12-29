@@ -18,9 +18,17 @@ import (
 
 // TestNetworkWithGloas returns a copy of TestNetwork with the Gloas (ePBS) fork scheduled at
 // forkEpoch, for tests that exercise Gloas fork-gated behavior. TestNetwork itself has no Gloas fork.
+// Forks TestNetwork schedules after forkEpoch move to it, so the forks stay in order and ForkAtEpoch
+// agrees with IsGloas.
 func TestNetworkWithGloas(forkEpoch phase0.Epoch) *Network {
 	beacon := *TestNetwork.Beacon
 	beacon.Forks = maps.Clone(TestNetwork.Beacon.Forks)
+	for version, fork := range beacon.Forks {
+		if fork.Epoch > forkEpoch {
+			fork.Epoch = forkEpoch
+			beacon.Forks[version] = fork
+		}
+	}
 	beacon.Forks[DataVersionGloas] = phase0.Fork{Epoch: forkEpoch}
 
 	network := *TestNetwork

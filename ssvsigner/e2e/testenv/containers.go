@@ -8,10 +8,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/go-connections/nat"
 	_ "github.com/lib/pq"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -85,7 +85,7 @@ func (env *TestEnvironment) startPostgreSQL() error {
 				"POSTGRES_USER":     postgresUser,
 				"POSTGRES_PASSWORD": postgresPassword,
 			},
-			WaitingFor: wait.ForSQL("5432/tcp", "postgres", func(host string, port nat.Port) string {
+			WaitingFor: wait.ForSQL("5432/tcp", "postgres", func(host string, port dockernetwork.Port) string {
 				return buildPostgresConnStr(host, port.Port())
 			}).WithStartupTimeout(30 * time.Second),
 		},
@@ -139,7 +139,7 @@ func (env *TestEnvironment) startWeb3Signer() error {
 
 	web3SignerReq := testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "consensys/web3signer:25.11.0",
+			Image:        env.web3SignerImage,
 			ExposedPorts: []string{"9000/tcp"},
 			Networks:     []string{env.networkName},
 			NetworkAliases: map[string][]string{
@@ -153,20 +153,20 @@ func (env *TestEnvironment) startWeb3Signer() error {
 					Target: "/certs",
 				})
 			},
-			Cmd: []string{
+			Cmd: append(append([]string{
 				"--http-listen-host=0.0.0.0",
 				"--http-host-allowlist=*",
 				"--tls-keystore-file=/certs/web3signer.p12",
 				"--tls-keystore-password-file=/certs/web3signer_password.txt",
 				"--tls-known-clients-file=/certs/web3signer_known_clients.txt",
 				"eth2",
-				"--network=mainnet",
+			}, env.web3SignerNetworkFlags...),
 				"--slashing-protection-enabled=true",
 				fmt.Sprintf("--slashing-protection-db-url=jdbc:postgresql://postgres:5432/%s", postgresDB),
 				fmt.Sprintf("--slashing-protection-db-username=%s", postgresUser),
 				fmt.Sprintf("--slashing-protection-db-password=%s", postgresPassword),
 				"--key-manager-api-enabled=true",
-			},
+			),
 			WaitingFor: waitStrategy,
 		},
 		Started: true,

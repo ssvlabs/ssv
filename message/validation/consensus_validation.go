@@ -57,7 +57,16 @@ func (mv *messageValidator) validateConsensusMessage(
 		return consensusMessage, err
 	}
 
-	state := mv.validatorState(ssvMessage.GetID(), committeeInfo)
+	// The stateless checks above (size, decode, topic, domain, semantics) run without the per-message
+	// validation mutex, so a message that fails them creates no lock entry.
+	if err := ctx.Err(); err != nil {
+		return consensusMessage, err
+	}
+	validationMu := mv.getValidationLock(ssvMessage.GetID())
+	validationMu.Lock()
+	defer validationMu.Unlock()
+
+	state, cached := mv.peekValidatorState(ssvMessage.GetID(), committeeInfo)
 
 	if err := mv.validateQBFTLogic(signedSSVMessage, consensusMessage, committeeInfo, receivedFrom, receivedAt, state); err != nil {
 		return consensusMessage, err
@@ -86,6 +95,9 @@ func (mv *messageValidator) validateConsensusMessage(
 		}
 	}
 
+	if !cached {
+		mv.storeValidatorState(ssvMessage.GetID(), state)
+	}
 	if err := mv.updateConsensusState(signedSSVMessage, consensusMessage, committeeInfo, receivedFrom, state); err != nil {
 		return consensusMessage, err
 	}
@@ -107,7 +119,17 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 	// Rule: If role is invalid
 	if !mv.validRoleAtSlot(role, slot) {
 		e := ErrInvalidRole
-		e.got = fmt.Sprintf("%v (%d) @ slot %v", role, role, slot)
+		e.got = fmt.Sprintf("%v (%d) @ slot %v", ssvtypes.RunnerRoleToString(role), role, slot)
+		return e
+	}
+
+	// Rule: Duty role has consensus (true except for ValidatorRegistration, VoluntaryExit, PTC
+	// attestation, and proposer preferences). Checked before the full data rules, so such a message's
+	// full data is never hashed.
+	if role == ssvtypes.RoleValidatorRegistration || role == spectypes.RoleVoluntaryExit ||
+		role == spectypes.RolePTCAttester || role == spectypes.RoleProposerPreferences {
+		e := ErrUnexpectedConsensusMessage
+		e.got = ssvtypes.RunnerRoleToString(role)
 		return e
 	}
 
@@ -132,6 +154,21 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		// Rule: Prepare or commit messages must not have full data
 		if msgType == specqbft.PrepareMsgType || (msgType == specqbft.CommitMsgType && len(signers) == 1) {
 			return ErrPrepareOrCommitWithFullData
+		}
+
+		// Rule: Full data must not exceed its role's largest value at any fork (maxFullDataSizeFor). Checked before
+		// its SHA-256, and ignored rather than rejected while honest nodes still relay such messages: older nodes,
+		// and other implementations until the limits are a network rule (ssv-spec#683). The legacy aggregator's limit
+		// is tighter than its Gloas value check, so a node without this rule validates, relays and can decide a value
+		// over it. Flip to reject once ssv-spec's validation rules have the limits and every implementation (Anchor
+		// included) enforces them. For an oversized message this makes every later reject, the leader, duplicate and
+		// signature ones included, an ignore, which gains a sender nothing: one without a key can have any message
+		// ignored anyway (e.g. with a wrong domain).
+		if maxSize := maxFullDataSizeFor(role); len(signedSSVMessage.FullData) > maxSize {
+			e := ErrFullDataTooBig
+			e.got = len(signedSSVMessage.FullData)
+			e.want = maxSize
+			return e
 		}
 
 		hashedFullData, err := specqbft.HashDataRoot(signedSSVMessage.FullData)
@@ -159,15 +196,6 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		return e
 	}
 
-	// Rule: Duty role has consensus (true except for ValidatorRegistration, VoluntaryExit, PTC
-	// attestation, and proposer preferences)
-	if role == spectypes.RoleValidatorRegistration || role == spectypes.RoleVoluntaryExit ||
-		role == spectypes.RolePTCAttester || role == spectypes.RoleProposerPreferences {
-		e := ErrUnexpectedConsensusMessage
-		e.got = role
-		return e
-	}
-
 	// Rule: reject consensus rounds above the role's cap (defined in roundtimer.MaxRound, shared with the
 	// instance cutoff so the two cannot drift).
 	maxRound, err := mv.maxRound(role)
@@ -190,8 +218,48 @@ func (mv *messageValidator) validateConsensusMessageSemantics(
 		return e
 	}
 
-	if err := mv.validateJustifications(consensusMessage); err != nil {
+	justificationWithFullData, err := mv.validateJustifications(consensusMessage)
+	if err != nil {
 		return err
+	}
+
+	// Rule: commit must not carry a data round (a commit that does can't be aggregated)
+	if msgType == specqbft.CommitMsgType && consensusMessage.DataRound != specqbft.NoRound {
+		e := ErrUnexpectedDataRound
+		e.got = consensusMessage.DataRound
+		return e
+	}
+
+	// Rule: A round change that reports no prepared round must not have full data.
+	// An unprepared round change proposes nothing, so nothing reads its full data, and nodes do not
+	// attach any. This runs after every rejecting semantic rule above, so they all still apply to
+	// this shape (including H(FullData) == Root) unless its full data is over its role's limit,
+	// which ErrFullDataTooBig ignores ahead of them. It runs before signature verification and the
+	// duplicate and different-proposal-data checks, so those rejects become ignores for this shape.
+	// It is ignored rather than rejected until all nodes enforce this rule, since older nodes still
+	// relay such messages. Flip to reject once all nodes enforce this rule.
+	if msgType == specqbft.RoundChangeMsgType && consensusMessage.DataRound == specqbft.NoRound &&
+		len(signedSSVMessage.FullData) != 0 {
+		return ErrUnpreparedRoundChangeWithFullData
+	}
+
+	// Rule: A justification must not have full data. Nodes embed justifications without it, and ssv-spec#673
+	// refuses to decode one that has it. Placed and ignored like the rule above, since older nodes, which decode
+	// such a justification, still relay it. Flip to reject once all nodes enforce this rule.
+	if justificationWithFullData {
+		return ErrJustificationWithFullData
+	}
+
+	// Rule: A proposal, a prepared round change, and a decided message must have full data.
+	// Signatures don't cover FullData, and the QBFT instance drops a copy without it
+	// (H(FullData) != Root), so such a copy is not recorded in the signer's state. Nodes always attach
+	// full data. Placed and ignored like the rule above, so the leader, duplicate and signature
+	// rejects become ignores for these shapes. Flip to reject once all nodes enforce it.
+	needsFullData := msgType == specqbft.ProposalMsgType ||
+		(msgType == specqbft.RoundChangeMsgType && consensusMessage.DataRound != specqbft.NoRound) ||
+		(msgType == specqbft.CommitMsgType && len(signers) > 1)
+	if needsFullData && len(signedSSVMessage.FullData) == 0 {
+		return ErrMissingFullData
 	}
 
 	return nil
@@ -310,7 +378,7 @@ func (mv *messageValidator) validateQBFTMessageByDutyLogic(
 
 	// Rule: current slot(height) must be between duty's starting slot and:
 	// - duty's starting slot + 34 (committee, aggregator, and aggregator committee)
-	// - duty's starting slot + 3 (other types)
+	// - duty's starting slot + 3 (proposer and sync committee contribution)
 	if err := mv.validateSlotTime(msgSlot, role, receivedAt); err != nil {
 		return err
 	}
@@ -319,7 +387,7 @@ func (mv *messageValidator) validateQBFTMessageByDutyLogic(
 		// Rule: Round must be between `estimated round msg received at` - allowedRoundsInPast and
 		// `estimated round msg received at` + allowedRoundsInFuture. Only for non-decided messages.
 		// Keep this after slot-time and slot-advance validation so late/old-slot messages preserve
-		// their original errors.
+		// their original errors and the height it converts to a time is already bounded.
 		if err := mv.roundBelongsToAllowedSpread(signedSSVMessage, consensusMessage, receivedAt); err != nil {
 			return err
 		}
@@ -395,36 +463,47 @@ func (mv *messageValidator) processSignerState(
 	return nil
 }
 
-func (mv *messageValidator) validateJustifications(message *specqbft.Message) error {
-	pj, err := message.GetPrepareJustifications()
-	if err != nil {
-		e := ErrMalformedPrepareJustifications
-		e.innerErr = err
-		return e
-	}
-
+// validateJustifications applies the rejecting rules on a message's justifications and reports whether one carries
+// full data, which validateConsensusMessageSemantics ignores only once every rejecting rule has passed.
+func (mv *messageValidator) validateJustifications(message *specqbft.Message) (withFullData bool, err error) {
 	// Rule: Can only exist for Proposal messages
-	if len(pj) != 0 && message.MsgType != specqbft.ProposalMsgType {
+	if len(message.PrepareJustification) != 0 && message.MsgType != specqbft.ProposalMsgType {
 		e := ErrUnexpectedPrepareJustifications
 		e.got = message.MsgType
-		return e
-	}
-
-	rcj, err := message.GetRoundChangeJustifications()
-	if err != nil {
-		e := ErrMalformedRoundChangeJustifications
-		e.innerErr = err
-		return e
+		return false, e
 	}
 
 	// Rule: Can only exist for Proposal or Round-Change messages
-	if len(rcj) != 0 && message.MsgType != specqbft.ProposalMsgType && message.MsgType != specqbft.RoundChangeMsgType {
+	if len(message.RoundChangeJustification) != 0 && message.MsgType != specqbft.ProposalMsgType && message.MsgType != specqbft.RoundChangeMsgType {
 		e := ErrUnexpectedRoundChangeJustifications
 		e.got = message.MsgType
-		return e
+		return false, e
 	}
 
-	return nil
+	pjWithFullData, err := decodeJustifications(message.PrepareJustification, ErrMalformedPrepareJustifications)
+	if err != nil {
+		return false, err
+	}
+	rcjWithFullData, err := decodeJustifications(message.RoundChangeJustification, ErrMalformedRoundChangeJustifications)
+	if err != nil {
+		return false, err
+	}
+	return pjWithFullData || rcjWithFullData, nil
+}
+
+// decodeJustifications returns malformed if a justification doesn't decode, and reports whether one carries full
+// data. It decodes them all, where the spec's decoding stops at the first with full data, so a malformed one after
+// it still rejects.
+func decodeJustifications(justifications [][]byte, malformed Error) (withFullData bool, err error) {
+	for _, data := range justifications {
+		justification := &spectypes.SignedSSVMessage{}
+		if err := justification.UnmarshalSSZ(data); err != nil {
+			malformed.innerErr = err
+			return false, malformed
+		}
+		withFullData = withFullData || len(justification.FullData) != 0
+	}
+	return withFullData, nil
 }
 
 func (mv *messageValidator) maxRound(role spectypes.RunnerRole) (specqbft.Round, error) {
@@ -433,6 +512,26 @@ func (mv *messageValidator) maxRound(role spectypes.RunnerRole) (specqbft.Round,
 		return 0, fmt.Errorf("unknown role")
 	}
 	return maxRound, nil
+}
+
+// maxFullDataSizeFor returns the largest FullData a role's consensus message may carry: the role's largest value at
+// any fork (see the consensus-value constants).
+func maxFullDataSizeFor(role spectypes.RunnerRole) int {
+	switch role {
+	case spectypes.RoleCommittee:
+		return maxCommitteeValueSize
+	case spectypes.RoleProposer:
+		return maxProposerValueSize
+	case spectypes.RoleAggregatorCommittee:
+		return maxAggregatorCommitteeValueSize
+	case ssvtypes.RoleAggregator:
+		return maxAggregatorValueSize
+	case ssvtypes.RoleSyncCommitteeContribution:
+		return maxSyncCommitteeContributionValueSize
+	default:
+		// Roles without consensus are rejected before this check (ErrUnexpectedConsensusMessage).
+		return maxFullDataSize
+	}
 }
 
 func (mv *messageValidator) estimatedRoundAt(role spectypes.RunnerRole, slot phase0.Slot, timeIntoSlot time.Duration) (specqbft.Round, error) {

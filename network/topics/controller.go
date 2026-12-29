@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 
+	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/queue"
 )
 
@@ -54,6 +55,7 @@ const topicValidatorTimeout = 5 * time.Second
 type topicsCtrl struct {
 	ctx    context.Context
 	logger *zap.Logger // struct logger to implement i.Closer
+	netCfg *networkconfig.Network
 	ps     *pubsub.PubSub
 	// scoreParamsFactory is a function that helps to set scoring params on topics
 	scoreParamsFactory func(string) *pubsub.TopicScoreParams
@@ -68,6 +70,7 @@ type topicsCtrl struct {
 func NewTopicsController(
 	ctx context.Context,
 	logger *zap.Logger,
+	netCfg *networkconfig.Network,
 	msgHandler PubsubMessageHandler,
 	msgValidator messageValidator,
 	subFilter SubFilter,
@@ -77,6 +80,7 @@ func NewTopicsController(
 	ctrl := &topicsCtrl{
 		ctx:                ctx,
 		logger:             logger,
+		netCfg:             netCfg,
 		ps:                 pubSub,
 		scoreParamsFactory: scoreParams,
 		msgValidator:       msgValidator,
@@ -207,7 +211,7 @@ func (ctrl *topicsCtrl) Broadcast(topicName string, data []byte, timeout time.Du
 				// the validator can't compute without an import cycle back into this package.
 				ctrl.logger.Debug("outbound message dropped by local validation",
 					zap.String("topic", topicName),
-					zap.String("msgID", hex.EncodeToString([]byte(MsgID(data)))),
+					zap.String("msgID", hex.EncodeToString([]byte(PublishMsgID(ctrl.netCfg, topicName, data)))),
 					zap.String("verdict", valErr.Reason))
 				return
 			}

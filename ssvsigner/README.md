@@ -62,6 +62,13 @@ Consensys tutorial: https://docs.web3signer.consensys.io/get-started/start-web3s
   address
     - Either download and unpack `web3signer` from https://github.com/Consensys/web3signer/releases
     - Or use `web3signer` Docker image
+- From the Gloas fork on, use Web3Signer 26.9.0 or later (26.12.0 or later on Hoodi), with your network's
+  Gloas fork in its schedule, and an SSV-Signer release with Gloas support: older versions lack the request
+  types for payload attestations, proposer preferences and builder request auths, and Gloas support in the
+  aggregate request. (Web3Signer 25.11.0 does sign the Gloas block; the other requests fail as errors.) The self-built execution-payload envelope can't be
+  signed remotely (Web3Signer needs the full execution payload, which operators don't share), so a remote
+  signer counts against `f` like an offline operator: a cluster reveals a self-built payload only while at
+  most `f` of its operators sign remotely or are offline.
 
 Docker example:
 
@@ -370,14 +377,21 @@ SSV-Signer exposes the following API endpoints:
 | `/v1/validators/sign/{identifier}` | POST   | Sign a payload with a specific validator share          |
 | `/v1/operator/identity`            | GET    | Get the operator's public key                           |
 | `/v1/operator/sign`                | POST   | Sign data with the operator's key                       |
-| `/v1/operator/encrypt`             | POST   | Encrypt data with the operator-derived storage key using the same encrypted format as local mode |
+| `/v1/operator/encrypt`             | POST   | Encrypt data with the operator-derived data protection key using the same encrypted format as local mode (not the key that encrypts local share keys) |
 | `/v1/operator/decrypt`             | POST   | Decrypt data from that same encrypted format |
 
 The SSV node probes `/v1/operator/encrypt` and `/v1/operator/decrypt` on startup. Older `ssv-signer` versions that
-explicitly do not expose these endpoints remain supported for legacy plaintext network-key storage, but a database
-that already contains an encrypted P2P network key requires an `ssv-signer` version that supports these endpoints
-or the original local operator key that encrypted that database. Other fetch failures are treated as startup
-errors rather than downgrading protection silently.
+explicitly do not expose these endpoints remain supported for legacy plaintext network-key storage. Other fetch
+failures are treated as startup errors rather than downgrading protection silently.
+
+When upgrading from an `ssv-signer` version without the data protection key, upgrade every replica behind one endpoint
+before restarting nodes: the probe encrypts and decrypts in separate requests, so a node can fail to start against old
+and new replicas.
+
+Only unreleased builds wrote an encrypted P2P network key, and every later release rewrites it in plaintext on start.
+A database that still contains one requires the original local operator key or the `ssv-signer` version that encrypted
+it, since these endpoints now use a different key. With an `ssv-signer` that has them, set `NetworkPrivateKey` to
+replace the stored key instead, which changes the peer ID.
 
 ## Common Issues and Troubleshooting
 

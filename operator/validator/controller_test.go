@@ -13,6 +13,7 @@ import (
 	"time"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/herumi/bls-eth-go-binary/bls"
@@ -44,10 +45,12 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/qbft"
 	"github.com/ssvlabs/ssv/protocol/v2/qbft/roundtimer"
 	"github.com/ssvlabs/ssv/protocol/v2/queue/worker"
+	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/queue"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/runner"
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/validator"
 	"github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	storagemocks "github.com/ssvlabs/ssv/registry/storage/mocks"
@@ -282,12 +285,56 @@ func TestHandleNonCommitteeMessages_RoleGuard(t *testing.T) {
 		}
 	}
 
-	t.Run("non-committee, non-aggregator-committee roles are ignored", func(t *testing.T) {
+	t.Run("roles without proposal-derived roots are ignored", func(t *testing.T) {
 		msg := newConsensusMsg(types.RoleAggregator, &specqbft.Message{MsgType: specqbft.ProposalMsgType})
 
 		// ncv is nil: if the role guard didn't short-circuit before touching ncv, this would panic.
 		err := ctr.handleNonCommitteeMessages(t.Context(), msg, nil)
 		require.NoError(t, err)
+	})
+
+	t.Run("proposer role with non-proposal consensus message is ignored", func(t *testing.T) {
+		msg := newConsensusMsg(spectypes.RoleProposer, &specqbft.Message{MsgType: specqbft.CommitMsgType})
+
+		err := ctr.handleNonCommitteeMessages(t.Context(), msg, nil)
+		require.NoError(t, err)
+	})
+
+	t.Run("gloas proposer proposal teaches the observer its envelope root", func(t *testing.T) {
+		// The envelope quorum riding the proposer's post-consensus packet is told apart from the block's
+		// only if the proposal reached SaveRoots first.
+		const slot = phase0.Slot(40)
+		builderDomain := phase0.Domain{0x0b}
+		beaconNode := beacon.NewMockBeaconNode(gomock.NewController(t))
+		beaconNode.EXPECT().DomainData(gomock.Any(), gomock.Any(), phase0.DomainType(spectypes.DomainBeaconBuilder)).Return(builderDomain, nil)
+
+		envelopeRoots := ttlcache.New(ttlcache.WithTTL[phase0.Root, struct{}](time.Hour))
+		msg := newConsensusMsg(spectypes.RoleProposer, &specqbft.Message{MsgType: specqbft.ProposalMsgType, Height: specqbft.Height(slot)})
+		ncv := validator.NewCommitteeObserver(msg.MsgID, validator.CommitteeObserverOptions{
+			Logger:        logger,
+			BeaconConfig:  networkconfig.TestNetworkWithGloas(0).Beacon,
+			EnvelopeRoots: envelopeRoots,
+			DomainCache:   validator.NewDomainCache(beaconNode, time.Hour),
+		})
+
+		proposal := &gloas.GloasProposalData{Block: gloas.TestingBeaconBlock(slot), PayloadRoot: phase0.Root{0x99}}
+		dataSSZ, err := proposal.Encode()
+		require.NoError(t, err)
+		fullData, err := (&spectypes.ProposerConsensusData{
+			Duty:    spectypes.ValidatorDuty{Type: spectypes.BNRoleProposer, Slot: slot, ValidatorIndex: 1},
+			Version: networkconfig.DataVersionGloas,
+			DataSSZ: dataSSZ,
+		}).Encode()
+		require.NoError(t, err)
+		msg.SignedSSVMessage = &spectypes.SignedSSVMessage{FullData: fullData}
+
+		require.NoError(t, ctr.handleNonCommitteeMessages(t.Context(), msg, ncv))
+
+		envelope, err := proposal.DeriveBlindedEnvelope()
+		require.NoError(t, err)
+		envelopeRoot, err := spectypes.ComputeETHSigningRoot(envelope, builderDomain)
+		require.NoError(t, err)
+		require.True(t, envelopeRoots.Has(envelopeRoot))
 	})
 
 	t.Run("aggregator-committee role with non-proposal consensus message is ignored", func(t *testing.T) {
@@ -547,6 +594,11 @@ func TestSetupValidators(t *testing.T) {
 	// A valid validator public key that the committee's shares don't reconstruct.
 	otherValidatorPK, _ := buildValidCommittee(t, operatorIds)
 
+	// A committee that reconstructs its validator public key, but whose operator 3 has a zero secret
+	// share, so its share public key is the identity point.
+	zeroShareValidatorPK, zeroShareOperators := buildCommitteeWithZeroShare(t, operatorIds, 3)
+	require.Equal(t, append([]byte{0xc0}, make([]byte, 47)...), []byte(zeroShareOperators[2].SharePubKey))
+
 	shareWithMetaData := &types.SSVShare{
 		Share: spectypes.Share{
 			ValidatorIndex:  1,
@@ -712,6 +764,33 @@ func TestSetupValidators(t *testing.T) {
 						Committee:       operators[:],
 						ValidatorPubKey: otherValidatorPK,
 						SharePubKey:     shareKey,
+					},
+					Status:                    v1.ValidatorStateActiveOngoing,
+					ActivationEpoch:           activationEpoch,
+					ExitEpoch:                 exitEpoch,
+					BeaconMetadataLastUpdated: time.Now(),
+				},
+			},
+			recipientFound:    false,
+			initedValidators:  0,
+			initErr:           "",
+			startedValidators: 0,
+			startErrs:         0,
+			bcMockTimes:       0,
+			validatorStartFunc: func(validator *validator.Validator) (bool, error) {
+				return true, nil
+			},
+			operatorData: allOperatorData,
+		},
+		{
+			name: "committee has an identity share public key",
+			shares: []*types.SSVShare{
+				{
+					Share: spectypes.Share{
+						ValidatorIndex:  1,
+						Committee:       zeroShareOperators,
+						ValidatorPubKey: zeroShareValidatorPK,
+						SharePubKey:     zeroShareOperators[0].SharePubKey,
 					},
 					Status:                    v1.ValidatorStateActiveOngoing,
 					ActivationEpoch:           activationEpoch,
@@ -1311,7 +1390,7 @@ func setupTestValidator(t *testing.T, validatorPk spectypes.ValidatorPK, ownerAd
 		},
 
 		Queues: map[spectypes.RunnerRole]queue.Queue{
-			spectypes.RoleValidatorRegistration: queue.New(log.TestLogger(t), 1000),
+			types.RoleValidatorRegistration: queue.New(log.TestLogger(t), 1000),
 		},
 	}
 }
@@ -1388,6 +1467,35 @@ func buildValidCommittee(t *testing.T, operatorIDs []uint64) (spectypes.Validato
 		committee[i] = &spectypes.ShareMember{Signer: id, SharePubKey: share.GetPublicKey().Serialize()}
 	}
 	return spectypes.ValidatorPK(poly[0].GetPublicKey().Serialize()), committee
+}
+
+// buildCommitteeWithZeroShare is buildValidCommittee with the polynomial f = (x - zeroAt) * g, g random
+// of degree quorum-2: f still has degree quorum-1, but operator zeroAt's secret share is zero.
+func buildCommitteeWithZeroShare(t *testing.T, operatorIDs []uint64, zeroAt uint64) (spectypes.ValidatorPK, []*spectypes.ShareMember) {
+	threshold.Init()
+	quorum, _ := types.ComputeQuorumAndPartialQuorum(uint64(len(operatorIDs)))
+	g := make([]bls.Fr, quorum-1)
+	for i := range g {
+		g[i].SetByCSPRNG()
+	}
+	eval := func(x uint64) *bls.PublicKey {
+		var fx, acc, z, d bls.Fr
+		fx.SetInt64(int64(x))
+		for i := len(g) - 1; i >= 0; i-- { // Horner
+			bls.FrMul(&acc, &acc, &fx)
+			bls.FrAdd(&acc, &acc, &g[i])
+		}
+		z.SetInt64(int64(zeroAt))
+		bls.FrSub(&d, &fx, &z)
+		bls.FrMul(&acc, &acc, &d)
+		return bls.CastToSecretKey(&acc).GetPublicKey()
+	}
+
+	committee := make([]*spectypes.ShareMember, len(operatorIDs))
+	for i, id := range operatorIDs {
+		committee[i] = &spectypes.ShareMember{Signer: id, SharePubKey: eval(id).Serialize()}
+	}
+	return spectypes.ValidatorPK(eval(0).Serialize()), committee
 }
 
 func createPubKey(input byte) spectypes.ValidatorPK {
@@ -1804,6 +1912,47 @@ func TestSetupRunnersProposerFPostBooleFork(t *testing.T) {
 	require.Equal(t, expected, proposerF(state, specqbft.FirstRound))
 }
 
+// SetupRunners ties the proposer's and the aggregator's value checks to the runners it builds: once a runner has a
+// duty, its value check rejects a value for another slot.
+func TestSetupRunnersValueCheckRunningDutySlot(t *testing.T) {
+	netCfg := buildProposerFTestNetworkConfig(t, phase0.Epoch(math.MaxUint64)) // pre-Boole-fork, so the aggregator runner is built too
+	share := &types.SSVShare{
+		Share: spectypes.Share{
+			ValidatorIndex:  1,
+			ValidatorPubKey: createPubKey(byte('3')),
+			SharePubKey:     make([]byte, 48),
+		},
+	}
+	operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+	runners, err := SetupRunners(t.Context(), share, operator, nil, nil, &validator.CommonOptions{NetworkConfig: netCfg})
+	require.NoError(t, err)
+
+	proposerRunner, ok := runners[spectypes.RoleProposer].(*runner.ProposerRunner)
+	require.True(t, ok, "expected *runner.ProposerRunner")
+	aggregatorRunner, ok := runners[types.RoleAggregator].(*runner.AggregatorRunner)
+	require.True(t, ok, "expected *runner.AggregatorRunner")
+
+	const runningSlot = phase0.Slot(100)
+	for _, tc := range []struct {
+		role       spectypes.BeaconRole
+		baseRunner *runner.BaseRunner
+		checkValue func([]byte) error
+		code       int
+	}{
+		{spectypes.BNRoleProposer, proposerRunner.BaseRunner, proposerRunner.ValCheck.CheckValue, spectypes.ProposerDutySlotMismatchErrorCode},
+		{spectypes.BNRoleAggregator, aggregatorRunner.BaseRunner, aggregatorRunner.ValCheck.CheckValue, spectypes.QBFTValueInvalidErrorCode},
+	} {
+		tc.baseRunner.State = runner.NewRunnerState(3, &spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot})
+		value, err := (&spectypes.ProposerConsensusData{Duty: spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot + 1}}).Encode()
+		require.NoError(t, err)
+
+		var specErr *spectypes.Error
+		require.ErrorAs(t, tc.checkValue(value), &specErr, "role %s", tc.role)
+		require.Equal(t, tc.code, specErr.Code, "role %s", tc.role)
+		require.ErrorContains(t, specErr, "does not match running duty slot", "role %s", tc.role)
+	}
+}
+
 // TestSetupRunnersCutOffRoundPerRole pins that a runner's QBFT instances give up at the role's cutoff
 // (roundtimer.CutOffRoundFor): right after the proposer's round cap, and at the cluster-wide CutOffRound
 // for a role whose cap is not below it.
@@ -1868,6 +2017,213 @@ func TestSetupRunnersGloasRoles(t *testing.T) {
 			_, preferences := runners[spectypes.RoleProposerPreferences]
 			require.Equal(t, tt.want, ptc, "PTC attester runner")
 			require.Equal(t, tt.want, preferences, "proposer preferences runner")
+		})
+	}
+}
+
+// unslashableSigner reports no block as slashable. The proposer value check calls no other signer method.
+type unslashableSigner struct{ ekm.BeaconSigner }
+
+func (unslashableSigner) IsBeaconBlockSlashable(phase0.BLSPubKey, phase0.Slot) error { return nil }
+
+// feeRecipientAsk is one GetFeeRecipientAt call: whose fee recipient, as of which cutoff.
+type feeRecipientAsk struct {
+	owner  common.Address
+	cutoff uint64
+}
+
+// recordingFeeRecipients answers every GetFeeRecipientAt call with addr, and records it.
+type recordingFeeRecipients struct {
+	addr bellatrix.ExecutionAddress
+	asks []feeRecipientAsk
+}
+
+func (f *recordingFeeRecipients) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	f.asks = append(f.asks, feeRecipientAsk{owner: owner, cutoff: cutoff})
+	return f.addr, nil
+}
+
+// noDependentRootBeacon has no proposer-duties dependent root, so a proposer-preferences duty stops right after
+// reading its fee recipient.
+type noDependentRootBeacon struct{ beacon.BeaconNode }
+
+func (noDependentRootBeacon) ProposerDutiesDependentRoot(context.Context, phase0.Epoch) (phase0.Root, error) {
+	return phase0.Root{}, errors.New("no dependent root")
+}
+
+func (noDependentRootBeacon) LastProposerDutiesDependentRoot(phase0.Epoch) (phase0.Root, bool) {
+	return phase0.Root{}, false
+}
+
+// SetupRunners gives the proposer value check and the proposer preferences the same fee recipient: the share owner's
+// as of the slot's cutoff (SIP #94 §5). An external Gloas bid paying it passes the check, one paying another address
+// doesn't.
+func TestSetupRunnersCutoffFeeRecipient(t *testing.T) {
+	netCfg := networkconfig.TestNetworkWithGloas(0)
+	const epoch = phase0.Epoch(3)
+	slot := netCfg.FirstSlotAtEpoch(epoch) + 5
+	owner := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	recipients := &recordingFeeRecipients{addr: bellatrix.ExecutionAddress{0xb2}}
+
+	share := &types.SSVShare{
+		Share: spectypes.Share{
+			ValidatorIndex:  1,
+			ValidatorPubKey: createPubKey(byte('4')),
+			SharePubKey:     make([]byte, 48),
+		},
+		OwnerAddress: owner,
+	}
+	operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+	options := &validator.CommonOptions{
+		NetworkConfig: netCfg,
+		Beacon:        noDependentRootBeacon{},
+		Signer:        unslashableSigner{},
+		FeeRecipients: recipients,
+	}
+
+	runners, err := SetupRunners(t.Context(), share, operator, nil, nil, options)
+	require.NoError(t, err)
+	proposerRunner, ok := runners[spectypes.RoleProposer].(*runner.ProposerRunner)
+	require.True(t, ok, "expected *runner.ProposerRunner")
+
+	externalBidPaying := func(addr bellatrix.ExecutionAddress) []byte {
+		block := gloas.TestingBeaconBlock(slot)
+		block.ProposerIndex = share.ValidatorIndex
+		bid := block.Body.SignedExecutionPayloadBid.Message
+		bid.BuilderIndex, bid.FeeRecipient = 3, addr
+		dataSSZ, err := (&gloas.GloasProposalData{Block: block}).Encode()
+		require.NoError(t, err)
+		value, err := (&spectypes.ProposerConsensusData{
+			Duty: spectypes.ValidatorDuty{
+				Type:           spectypes.BNRoleProposer,
+				PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+				ValidatorIndex: share.ValidatorIndex,
+				Slot:           slot,
+			},
+			Version: networkconfig.DataVersionGloas,
+			DataSSZ: dataSSZ,
+		}).Encode()
+		require.NoError(t, err)
+		return value
+	}
+
+	require.NoError(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(recipients.addr)))
+	require.ErrorIs(t, proposerRunner.ValCheck.CheckValue(externalBidPaying(bellatrix.ExecutionAddress{0xc3})), ssv.ErrBidFeeRecipient)
+
+	preferencesDuty := &spectypes.ValidatorDuty{
+		Type:           spectypes.BNRoleProposerPreferences,
+		PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+		ValidatorIndex: share.ValidatorIndex,
+		Slot:           slot,
+	}
+	require.NoError(t, runners[spectypes.RoleProposerPreferences].StartNewDuty(t.Context(), zap.NewNop(), preferencesDuty, 3))
+
+	cutoff := uint64(netCfg.EpochStartTime(epoch - 1).Unix()) // #nosec G115 -- genesis is after the Unix epoch
+	ask := feeRecipientAsk{owner: owner, cutoff: cutoff}
+	require.Equal(t, []feeRecipientAsk{ask, ask, ask}, recipients.asks, "two value checks, then the preferences")
+}
+
+// gasLimitRecordingSigner records the gas limit of each validator registration and proposer preference it is asked to
+// sign, then refuses, which ends the duty.
+type gasLimitRecordingSigner struct {
+	ekm.BeaconSigner
+	registrations []uint64
+	preferences   []uint64
+}
+
+func (s *gasLimitRecordingSigner) SignBeaconObject(
+	_ context.Context,
+	obj spectypes.HashRoot,
+	_ phase0.Domain,
+	_ phase0.BLSPubKey,
+	_ phase0.Slot,
+	_ phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	switch o := obj.(type) {
+	case *v1.ValidatorRegistration:
+		s.registrations = append(s.registrations, o.GasLimit)
+	case *gloas.ProposerPreferences:
+		s.preferences = append(s.preferences, o.TargetGasLimit)
+	}
+	return nil, phase0.Root{}, errors.New("not signing")
+}
+
+// gasLimitTestBeacon serves what a validator-registration and a proposer-preferences duty read before signing.
+type gasLimitTestBeacon struct{ beacon.BeaconNode }
+
+func (gasLimitTestBeacon) DomainData(context.Context, phase0.Epoch, phase0.DomainType) (phase0.Domain, error) {
+	return phase0.Domain{}, nil
+}
+
+func (gasLimitTestBeacon) ProposerDutiesDependentRoot(context.Context, phase0.Epoch) (phase0.Root, error) {
+	return phase0.Root{0x01}, nil
+}
+
+// fixedFeeRecipientStore serves the same fee recipient for every validator registration.
+type fixedFeeRecipientStore struct{ registrystorage.ValidatorStore }
+
+func (fixedFeeRecipientStore) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+	return bellatrix.ExecutionAddress{0xb2}, nil
+}
+
+// SetupRunners gives each side of the Gloas fork its own gas-limit setting: validator registrations sign
+// ExperimentalGasLimit, proposer preferences ExperimentalGasLimitEPBS, and neither reaches the other. Unset, both sign
+// DefaultGasLimit (the test network has no gas-limit schedule).
+func TestSetupRunnersGasLimitPerFork(t *testing.T) {
+	const gloasEpoch = phase0.Epoch(10)
+	netCfg := networkconfig.TestNetworkWithGloas(gloasEpoch)
+	require.Empty(t, netCfg.GasLimitSchedule, "the default fallback below assumes no schedule")
+	lastPreGloasSlot := netCfg.FirstSlotAtEpoch(gloasEpoch) - 1
+	firstGloasSlot := netCfg.FirstSlotAtEpoch(gloasEpoch)
+
+	tests := map[string]struct {
+		gasLimit, gasLimitEPBS            uint64
+		wantRegistration, wantPreferences uint64
+	}{
+		"neither set":         {wantRegistration: runner.DefaultGasLimit, wantPreferences: runner.DefaultGasLimit},
+		"both set":            {gasLimit: 60_000_000, gasLimitEPBS: 120_000_000, wantRegistration: 60_000_000, wantPreferences: 120_000_000},
+		"only the pre-Gloas":  {gasLimit: 60_000_000, wantRegistration: 60_000_000, wantPreferences: runner.DefaultGasLimit},
+		"only the post-Gloas": {gasLimitEPBS: 120_000_000, wantRegistration: runner.DefaultGasLimit, wantPreferences: 120_000_000},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			share := &types.SSVShare{
+				Share: spectypes.Share{
+					ValidatorIndex:  1,
+					ValidatorPubKey: createPubKey(byte('5')),
+					SharePubKey:     make([]byte, 48),
+				},
+			}
+			operator := &spectypes.CommitteeMember{OperatorID: 1, Committee: buildProposerFTestCommittee()}
+			signer := &gasLimitRecordingSigner{}
+			options := &validator.CommonOptions{
+				NetworkConfig: netCfg,
+				Beacon:        gasLimitTestBeacon{},
+				Signer:        signer,
+				FeeRecipients: &recordingFeeRecipients{addr: bellatrix.ExecutionAddress{0xb2}},
+				GasLimit:      tt.gasLimit,
+				GasLimitEPBS:  tt.gasLimitEPBS,
+			}
+
+			runners, err := SetupRunners(t.Context(), share, operator, nil, fixedFeeRecipientStore{}, options)
+			require.NoError(t, err)
+
+			duty := func(role spectypes.BeaconRole, slot phase0.Slot) *spectypes.ValidatorDuty {
+				return &spectypes.ValidatorDuty{
+					Type:           role,
+					PubKey:         phase0.BLSPubKey(share.ValidatorPubKey),
+					ValidatorIndex: share.ValidatorIndex,
+					Slot:           slot,
+				}
+			}
+			// Both duties fail at the signer's refusal; only what they asked it to sign matters.
+			_ = runners[types.RoleValidatorRegistration].StartNewDuty(t.Context(), zap.NewNop(),
+				duty(types.BNRoleValidatorRegistration, lastPreGloasSlot), 3)
+			_ = runners[spectypes.RoleProposerPreferences].StartNewDuty(t.Context(), zap.NewNop(),
+				duty(spectypes.BNRoleProposerPreferences, firstGloasSlot), 3)
+
+			require.Equal(t, []uint64{tt.wantRegistration}, signer.registrations, "validator registration")
+			require.Equal(t, []uint64{tt.wantPreferences}, signer.preferences, "proposer preferences")
 		})
 	}
 }

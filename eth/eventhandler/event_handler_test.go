@@ -816,7 +816,7 @@ func TestHandleBlockEventsStream(t *testing.T) {
 			valShare, exists = eh.nodeStorage.Shares().Get(nil, valPubKey)
 			require.False(t, exists)
 			require.Nil(t, valShare)
-			requireKeyManagerDataToNotExist(t, eh, 3, validatorData1)
+			requireShareRemovedButSlashingDataKept(t, eh, 3, validatorData1)
 		})
 	})
 
@@ -1048,6 +1048,18 @@ func TestHandleBlockEventsStream(t *testing.T) {
 		feeRecipient, err := eh.nodeStorage.GetFeeRecipient(testAddr)
 		require.NoError(t, err)
 		require.Equal(t, testAddr2.Bytes(), feeRecipient[:])
+
+		// The change is recorded at its block's timestamp (SIP-94 §5): a cutoff before the block still
+		// reads the earlier value, the owner's own address.
+		header, err := client.HeaderByNumber(ctx, new(big.Int).SetUint64(block.BlockNumber))
+		require.NoError(t, err)
+		eh.nodeStorage.SetFeeRecipientEventCoverage(header.Time + 1)
+		feeRecipient, err = eh.nodeStorage.GetFeeRecipientAt(testAddr, header.Time)
+		require.NoError(t, err)
+		require.Equal(t, testAddr2.Bytes(), feeRecipient[:])
+		feeRecipient, err = eh.nodeStorage.GetFeeRecipientAt(testAddr, header.Time-1)
+		require.NoError(t, err)
+		require.Equal(t, testAddr.Bytes(), feeRecipient[:])
 	})
 
 	// DO / UNDO in one block tests
@@ -1399,6 +1411,18 @@ func setupEventHandler(
 	})
 	require.NoError(t, err)
 
+	return setupEventHandlerWithDB(t, ctx, logger, network, operator, useMockCtrl, db)
+}
+
+func setupEventHandlerWithDB(
+	t *testing.T,
+	ctx context.Context,
+	logger *zap.Logger,
+	network *networkconfig.Network,
+	operator *testOperator,
+	useMockCtrl bool,
+	db basedb.Database,
+) (*EventHandler, *mocks.MockTaskExecutor, error) {
 	storageMap := ibftstorage.NewStores()
 	nodeStorage, operatorData := setupOperatorStorage(logger, db, operator)
 
@@ -1489,15 +1513,6 @@ func setupOperatorStorage(logger *zap.Logger, db basedb.Database, operator *test
 	encodedPubKey, err := operator.privateKey.Public().Base64()
 	if err != nil {
 		logger.Fatal("failed to encode operator public key", zap.Error(err))
-	}
-
-	if err := nodeStorage.SavePrivateKeyHash(operator.privateKey.StorageHash()); err != nil {
-		logger.Fatal("couldn't setup operator private key", zap.Error(err))
-	}
-
-	_, found, err := nodeStorage.GetPrivateKeyHash()
-	if err != nil || !found {
-		logger.Fatal("failed to get operator private key", zap.Error(err))
 	}
 
 	operatorData, found, err := nodeStorage.GetOperatorDataByPubKey(nil, encodedPubKey)
@@ -1711,36 +1726,126 @@ func requireSlashingProtectionStampInWindow(t *testing.T, netCfg *networkconfig.
 	require.LessOrEqual(t, highestProposal, to)
 }
 
-func requireKeyManagerDataToExist(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData) {
+// requireKeyManagerData checks the key manager's view of one share: whether its account is present
+// (among expectedAccounts in total) and whether its slashing records are present.
+func requireKeyManagerData(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData, accountPresent, recordsPresent bool) {
+	t.Helper()
 	sharePubKey := validatorData.operatorsShares[0].sec.GetPublicKey().Serialize()
 	accounts, err := eh.keyManager.(*ekm.LocalKeyManager).ListAccounts()
 	require.NoError(t, err)
 	require.Equal(t, expectedAccounts, len(accounts))
-	require.True(t, shareExist(accounts, sharePubKey))
+	require.Equal(t, accountPresent, shareExist(accounts, sharePubKey))
 
 	highestAttestation, found, err := eh.keyManager.(*ekm.LocalKeyManager).RetrieveHighestAttestation(phase0.BLSPubKey(sharePubKey))
 	require.NoError(t, err)
-	require.True(t, found)
-	require.NotNil(t, highestAttestation)
+	require.Equal(t, recordsPresent, found)
+	require.Equal(t, recordsPresent, highestAttestation != nil)
 
 	_, found, err = eh.keyManager.(*ekm.LocalKeyManager).RetrieveHighestProposal(phase0.BLSPubKey(sharePubKey))
 	require.NoError(t, err)
-	require.True(t, found)
+	require.Equal(t, recordsPresent, found)
 }
 
+// requireKeyManagerDataToExist requires the share's account and records, as after it was added.
+func requireKeyManagerDataToExist(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData) {
+	t.Helper()
+	requireKeyManagerData(t, eh, expectedAccounts, validatorData, true, true)
+}
+
+// requireKeyManagerDataToNotExist requires neither, as for a share that was never added (malformed
+// event).
 func requireKeyManagerDataToNotExist(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData) {
-	sharePubKey := validatorData.operatorsShares[0].sec.GetPublicKey().Serialize()
-	accounts, err := eh.keyManager.(*ekm.LocalKeyManager).ListAccounts()
-	require.NoError(t, err)
-	require.Equal(t, expectedAccounts, len(accounts))
-	require.False(t, shareExist(accounts, sharePubKey))
+	t.Helper()
+	requireKeyManagerData(t, eh, expectedAccounts, validatorData, false, false)
+}
 
-	highestAttestation, found, err := eh.keyManager.(*ekm.LocalKeyManager).RetrieveHighestAttestation(phase0.BLSPubKey(sharePubKey))
-	require.NoError(t, err)
-	require.False(t, found)
-	require.Nil(t, highestAttestation)
+// requireShareRemovedButSlashingDataKept requires the records but not the account, as after the share
+// was removed (see ekm.KeyManager.RemoveShare).
+func requireShareRemovedButSlashingDataKept(t *testing.T, eh *EventHandler, expectedAccounts int, validatorData *testValidatorData) {
+	t.Helper()
+	requireKeyManagerData(t, eh, expectedAccounts, validatorData, false, true)
+}
 
-	_, found, err = eh.keyManager.(*ekm.LocalKeyManager).RetrieveHighestProposal(phase0.BLSPubKey(sharePubKey))
+// Processing a block moves the fee recipient event coverage to the block's timestamp, and a
+// FeeRecipientAddressUpdated event is recorded at it. The handler looks no timestamp up: the execution client
+// delivers the logs with it.
+func TestFeeRecipientEventTimestamps(t *testing.T) {
+	logger, err := zap.NewDevelopment()
 	require.NoError(t, err)
-	require.False(t, found)
+
+	ctx := t.Context()
+	ops, err := createOperators(1, 0)
+	require.NoError(t, err)
+
+	eh, _, err := setupEventHandler(t, ctx, logger, networkconfig.TestNetwork, ops[0], false)
+	require.NoError(t, err)
+
+	owner := ethcommon.HexToAddress("0x1111111111111111111111111111111111111111")
+	recipientA := ethcommon.HexToAddress("0x000000000000000000000000000000000000000a")
+	recipientB := ethcommon.HexToAddress("0x000000000000000000000000000000000000000b")
+	contractABI, err := contract.ContractMetaData.GetAbi()
+	require.NoError(t, err)
+	feeRecipientLog := func(blockNumber uint64, recipient ethcommon.Address) ethtypes.Log {
+		abiEvent := contractABI.Events[FeeRecipientAddressUpdated]
+		data, err := abiEvent.Inputs.NonIndexed().Pack(recipient)
+		require.NoError(t, err)
+		return ethtypes.Log{
+			BlockNumber: blockNumber,
+			Topics:      []ethcommon.Hash{abiEvent.ID, ethcommon.BytesToHash(owner.Bytes())},
+			Data:        data,
+		}
+	}
+	process := func(blocks ...executionclient.BlockLogs) error {
+		eventsCh := make(chan executionclient.BlockLogs, len(blocks))
+		for _, block := range blocks {
+			eventsCh <- block
+		}
+		close(eventsCh)
+		_, _, err := eh.HandleBlockEventsStream(ctx, eventsCh, false)
+		return err
+	}
+
+	// A block without a timestamp leaves the coverage unknown.
+	require.NoError(t, process(executionclient.BlockLogs{BlockNumber: 10}))
+	require.Zero(t, eh.nodeStorage.FeeRecipientEventCoverage())
+
+	// The block's timestamp is used for its events, and becomes the coverage.
+	require.NoError(t, process(executionclient.BlockLogs{
+		BlockNumber: 11,
+		Timestamp:   1_100,
+		Logs:        []ethtypes.Log{feeRecipientLog(11, recipientA)},
+	}))
+	require.Equal(t, uint64(1_100), eh.nodeStorage.FeeRecipientEventCoverage())
+
+	// A log that carries its own timestamp keeps it.
+	logB := feeRecipientLog(12, recipientB)
+	logB.BlockTimestamp = 1_200
+	require.NoError(t, process(executionclient.BlockLogs{
+		BlockNumber: 12,
+		Timestamp:   1_200,
+		Logs:        []ethtypes.Log{logB},
+	}))
+
+	eh.nodeStorage.SetFeeRecipientEventCoverage(2_000)
+	for cutoff, want := range map[uint64]ethcommon.Address{
+		1_099: owner,
+		1_100: recipientA,
+		1_199: recipientA,
+		1_200: recipientB,
+	} {
+		got, err := eh.nodeStorage.GetFeeRecipientAt(owner, cutoff)
+		require.NoError(t, err)
+		require.Equal(t, want.Bytes(), got[:], "cutoff %d", cutoff)
+	}
+
+	// No timestamp on the block or the log (the execution client fills it in, so this is a local event): the
+	// change is recorded without one, and counts as made at the owner's last known change.
+	require.NoError(t, process(executionclient.BlockLogs{
+		BlockNumber: 13,
+		Logs:        []ethtypes.Log{feeRecipientLog(13, recipientA)},
+	}))
+	got, err := eh.nodeStorage.GetFeeRecipientAt(owner, 1_200)
+	require.NoError(t, err)
+	require.Equal(t, recipientA.Bytes(), got[:])
+	require.Equal(t, uint64(2_000), eh.nodeStorage.FeeRecipientEventCoverage())
 }

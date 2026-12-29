@@ -78,6 +78,38 @@ func GetAggregateAndProof(cd *spectypes.ProposerConsensusData) (*spec.VersionedA
 	}
 }
 
+// AggregateAndProofFork returns the fork that introduced the container GetAggregateAndProof decodes the version's
+// aggregate-and-proof as: Phase0 before Electra, Electra for Electra and Fulu, and Gloas for Gloas.
+func AggregateAndProofFork(version spec.DataVersion) spec.DataVersion {
+	switch {
+	case version >= spec.DataVersionGloas:
+		return spec.DataVersionGloas
+	case version >= spec.DataVersionElectra:
+		return spec.DataVersionElectra
+	default:
+		return spec.DataVersionPhase0
+	}
+}
+
+// GetAggregatorIndexAndData returns the aggregator index of an aggregator duty's aggregate-and-proof and the data of the
+// attestation it aggregates.
+func GetAggregatorIndexAndData(cd *spectypes.ProposerConsensusData) (phase0.ValidatorIndex, *phase0.AttestationData, error) {
+	_, aggregateAndProof, err := GetAggregateAndProof(cd)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch aggregateAndProof := aggregateAndProof.(type) {
+	case *phase0.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	case *electra.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	case *eth2gloas.AggregateAndProof:
+		return aggregateAndProof.AggregatorIndex, aggregateAndProof.Aggregate.Data, nil
+	default:
+		return 0, nil, fmt.Errorf("unexpected aggregate and proof type %T", aggregateAndProof)
+	}
+}
+
 // GetSyncCommitteeContributions decodes the sync-committee-contribution payload carried in a (legacy,
 // pre-AggregatorCommittee) sync committee contribution duty's ProposerConsensusData.DataSSZ.
 // It is a Deprecated compat shim: v1.2.3 ssv-spec removed ValidatorConsensusData.GetSyncCommitteeContributions()
@@ -97,7 +129,7 @@ func GetSyncCommitteeContributions(cd *spectypes.ProposerConsensusData) (spectyp
 func ValidateConsensusData(cd *spectypes.ProposerConsensusData) error {
 	switch cd.Duty.Type {
 	case spectypes.BNRoleProposer:
-		if err := cd.Validate(); err != nil {
+		if _, _, err := PreGloasBlockData(cd); err != nil {
 			return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
 		}
 	case spectypes.BNRoleAggregator:
@@ -108,8 +140,8 @@ func ValidateConsensusData(cd *spectypes.ProposerConsensusData) error {
 		if _, err := GetSyncCommitteeContributions(cd); err != nil {
 			return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
 		}
-	case spectypes.BNRoleValidatorRegistration:
-		return spectypes.NewError(spectypes.ValidatorRegistrationNoConsensusPhaseErrorCode, "validator registration has no consensus data")
+	case BNRoleValidatorRegistration:
+		return spectypes.NewError(ValidatorRegistrationNoConsensusPhaseErrorCode, "validator registration has no consensus data")
 	case spectypes.BNRoleVoluntaryExit:
 		return spectypes.NewError(spectypes.ValidatorExitNoConsensusPhaseErrorCode, "voluntary exit has no consensus data")
 	default:

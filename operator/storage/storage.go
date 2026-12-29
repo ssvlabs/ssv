@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -22,6 +23,7 @@ var (
 	OperatorStoragePrefix = []byte("operator/")
 	lastProcessedBlockKey = []byte("syncOffset") // TODO: temporarily left as syncOffset for compatibility, consider renaming and adding a migration for that
 	configKey             = []byte("config")
+	operatorKeyCheckDBKey = "key-check"
 	hashedPrivkeyDBKey    = "hashed-private-key"
 	pubkeyDBKey           = "public-key"
 )
@@ -36,6 +38,10 @@ type Storage interface {
 	SaveLastProcessedBlock(rw basedb.ReadWriter, offset *big.Int) error
 	GetLastProcessedBlock(r basedb.Reader) (*big.Int, bool, error)
 
+	GetRegistryForkSchedule(r basedb.Reader) (*RegistryForkSchedule, bool, error)
+	SaveRegistryForkSchedule(rw basedb.ReadWriter, schedule *RegistryForkSchedule) error
+	RegistryDropPending() (bool, error)
+
 	GetConfig(rw basedb.ReadWriter) (*ConfigLock, bool, error)
 	SaveConfig(rw basedb.ReadWriter, config *ConfigLock) error
 	DeleteConfig(rw basedb.ReadWriter) error
@@ -47,8 +53,10 @@ type Storage interface {
 	Shares() registrystorage.Shares
 	ValidatorStore() registrystorage.ValidatorStore
 
+	GetOperatorKeyCheckValue() ([]byte, bool, error)
+	SaveOperatorKeyCheckValue(value []byte) error
 	GetPrivateKeyHash() ([]byte, bool, error)
-	SavePrivateKeyHash(privKeyHash []byte) error
+	DropPrivateKeyHash() error
 
 	GetPublicKey() (string, bool, error)
 	SavePublicKey(pubKey string) error
@@ -144,8 +152,36 @@ func (s *storage) GetFeeRecipient(owner common.Address) (bellatrix.ExecutionAddr
 	return s.recipientStore.GetFeeRecipient(owner)
 }
 
-func (s *storage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress) (*registrystorage.RecipientData, error) {
-	return s.recipientStore.SaveRecipientData(rw, owner, feeRecipient)
+func (s *storage) GetFeeRecipientAt(owner common.Address, cutoff uint64) (bellatrix.ExecutionAddress, error) {
+	return s.recipientStore.GetFeeRecipientAt(owner, cutoff)
+}
+
+func (s *storage) FeeRecipientHistoryThrough(r basedb.Reader) (uint64, bool, error) {
+	return s.recipientStore.FeeRecipientHistoryThrough(r)
+}
+
+func (s *storage) SetFeeRecipientHistoryThrough(rw basedb.ReadWriter, block uint64) error {
+	return s.recipientStore.SetFeeRecipientHistoryThrough(rw, block)
+}
+
+func (s *storage) RebuildFeeRecipientHistory(updates []registrystorage.FeeRecipientUpdate, throughBlock uint64) error {
+	return s.recipientStore.RebuildFeeRecipientHistory(updates, throughBlock)
+}
+
+func (s *storage) FeeRecipientEventCoverage() uint64 {
+	return s.recipientStore.FeeRecipientEventCoverage()
+}
+
+func (s *storage) SetFeeRecipientEventCoverage(blockTimestamp uint64) {
+	s.recipientStore.SetFeeRecipientEventCoverage(blockTimestamp)
+}
+
+func (s *storage) SaveRecipientData(rw basedb.ReadWriter, owner common.Address, feeRecipient bellatrix.ExecutionAddress, block registrystorage.EventBlock) (*registrystorage.RecipientData, error) {
+	return s.recipientStore.SaveRecipientData(rw, owner, feeRecipient, block)
+}
+
+func (s *storage) FlushRecipientData(rw basedb.ReadWriter) error {
+	return s.recipientStore.FlushRecipientData(rw)
 }
 
 func (s *storage) DeleteRecipientData(rw basedb.ReadWriter, owner common.Address) error {
@@ -160,10 +196,22 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 	return s.recipientStore.BumpNonce(rw, owner)
 }
 
+// DropRegistryData drops what the node builds from the contract's events: shares, operators, recipients
+// with their nonces, the last processed block and the fork schedule record. The drops are separate
+// writes, so a mark is set before the first and removed after the last: a node that stopped in between
+// finds it at the next start (RegistryDropPending) and has to drop again before it syncs.
 func (s *storage) DropRegistryData() error {
-	err := s.dropLastProcessedBlock()
+	err := s.db.Set(OperatorStoragePrefix, registryDropPendingKey, []byte{1})
+	if err != nil {
+		return fmt.Errorf("mark registry drop pending: %w", err)
+	}
+	err = s.dropLastProcessedBlock()
 	if err != nil {
 		return fmt.Errorf("drop last processed block: %w", err)
+	}
+	err = s.dropRegistryForkSchedule()
+	if err != nil {
+		return fmt.Errorf("drop registry fork schedule: %w", err)
 	}
 	err = s.DropShares()
 	if err != nil {
@@ -177,13 +225,31 @@ func (s *storage) DropRegistryData() error {
 	if err != nil {
 		return fmt.Errorf("drop recipients: %w", err)
 	}
+	err = s.db.Delete(OperatorStoragePrefix, registryDropPendingKey)
+	if err != nil {
+		return fmt.Errorf("clear registry drop pending: %w", err)
+	}
 	return nil
+}
+
+// RegistryDropPending reports whether a DropRegistryData started and didn't finish.
+func (s *storage) RegistryDropPending() (bool, error) {
+	_, found, err := s.db.Get(OperatorStoragePrefix, registryDropPendingKey)
+	if err != nil {
+		return false, fmt.Errorf("db: %w", err)
+	}
+	return found, nil
 }
 
 // TODO: review what's not needed anymore and delete
 
+// SaveLastProcessedBlock also records that the fee recipient history is kept through the block: the events
+// are processed by this version, which keeps it.
 func (s *storage) SaveLastProcessedBlock(rw basedb.ReadWriter, offset *big.Int) error {
-	return s.db.Using(rw).Set(OperatorStoragePrefix, lastProcessedBlockKey, offset.Bytes())
+	if err := s.db.Using(rw).Set(OperatorStoragePrefix, lastProcessedBlockKey, offset.Bytes()); err != nil {
+		return err
+	}
+	return s.recipientStore.SetFeeRecipientHistoryThrough(rw, offset.Uint64())
 }
 
 func (s *storage) dropLastProcessedBlock() error {
@@ -216,7 +282,21 @@ func (s *storage) GetLastProcessedBlock(r basedb.Reader) (*big.Int, bool, error)
 	return offset, found, nil
 }
 
-// GetPrivateKeyHash return sha256 hashed private key
+// GetOperatorKeyCheckValue returns the value that identifies the operator key.
+func (s *storage) GetOperatorKeyCheckValue() ([]byte, bool, error) {
+	obj, found, err := s.db.Get(OperatorStoragePrefix, []byte(operatorKeyCheckDBKey))
+	if err != nil || !found {
+		return nil, found, err
+	}
+	return obj.Value, true, nil
+}
+
+// SaveOperatorKeyCheckValue saves the value that identifies the operator key.
+func (s *storage) SaveOperatorKeyCheckValue(value []byte) error {
+	return s.db.Set(OperatorStoragePrefix, []byte(operatorKeyCheckDBKey), value)
+}
+
+// GetPrivateKeyHash returns the private key hash older versions store.
 func (s *storage) GetPrivateKeyHash() ([]byte, bool, error) {
 	obj, found, err := s.db.Get(OperatorStoragePrefix, []byte(hashedPrivkeyDBKey))
 	if !found {
@@ -236,10 +316,23 @@ func (s *storage) GetPrivateKeyHash() ([]byte, bool, error) {
 	return privateKeyBytes, found, nil
 }
 
-// SavePrivateKeyHash saves operator private key hash
-func (s *storage) SavePrivateKeyHash(hashedKey []byte) error {
-	hashedKeyHex := hex.EncodeToString(hashedKey) // key is stored hex-encoded
-	return s.db.Set(OperatorStoragePrefix, []byte(hashedPrivkeyDBKey), []byte(hashedKeyHex))
+// DropPrivateKeyHash drops every stored version of the private key hash, rather than deleting it:
+// a delete would leave older versions on disk until compaction. Badger rewrites the
+// tables holding it; pebble's DropPrefix only writes tombstones (local signing always uses badger).
+func (s *storage) DropPrivateKeyHash() error {
+	if err := s.db.DropPrefix([]byte(string(OperatorStoragePrefix) + hashedPrivkeyDBKey)); err != nil {
+		return err
+	}
+
+	// Badger's DropPrefix returns nil even if compacting level 0 fails, which leaves the hash there.
+	_, found, err := s.db.Get(OperatorStoragePrefix, []byte(hashedPrivkeyDBKey))
+	if err != nil {
+		return err
+	}
+	if found {
+		return errors.New("private key hash still stored: badger could not compact level 0 (out of disk space?); the next start retries")
+	}
+	return nil
 }
 
 // GetPublicKey returns public key.

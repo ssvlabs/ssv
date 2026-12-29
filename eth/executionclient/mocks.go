@@ -15,6 +15,7 @@ import (
 	reflect "reflect"
 
 	ethereum "github.com/ethereum/go-ethereum"
+	common "github.com/ethereum/go-ethereum/common"
 	types "github.com/ethereum/go-ethereum/core/types"
 	contract "github.com/ssvlabs/ssv/eth/contract"
 	gomock "go.uber.org/mock/gomock"
@@ -42,6 +43,21 @@ func NewMockProvider(ctrl *gomock.Controller) *MockProvider {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockProvider) EXPECT() *MockProviderMockRecorder {
 	return m.recorder
+}
+
+// BlockTimestamp mocks base method.
+func (m *MockProvider) BlockTimestamp(ctx context.Context, number uint64, hash common.Hash) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BlockTimestamp", ctx, number, hash)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BlockTimestamp indicates an expected call of BlockTimestamp.
+func (mr *MockProviderMockRecorder) BlockTimestamp(ctx, number, hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockTimestamp", reflect.TypeOf((*MockProvider)(nil).BlockTimestamp), ctx, number, hash)
 }
 
 // ChainID mocks base method.
@@ -199,6 +215,21 @@ func NewMockSingleClientProvider(ctrl *gomock.Controller) *MockSingleClientProvi
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockSingleClientProvider) EXPECT() *MockSingleClientProviderMockRecorder {
 	return m.recorder
+}
+
+// BlockTimestamp mocks base method.
+func (m *MockSingleClientProvider) BlockTimestamp(ctx context.Context, number uint64, hash common.Hash) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BlockTimestamp", ctx, number, hash)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BlockTimestamp indicates an expected call of BlockTimestamp.
+func (mr *MockSingleClientProviderMockRecorder) BlockTimestamp(ctx, number, hash any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockTimestamp", reflect.TypeOf((*MockSingleClientProvider)(nil).BlockTimestamp), ctx, number, hash)
 }
 
 // ChainID mocks base method.

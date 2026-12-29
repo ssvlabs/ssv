@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -78,6 +81,12 @@ type DiscV5Service struct {
 
 	conn       *net.UDPConn
 	sharedConn *SharedUDPConn
+	// socketConn wraps conn to time the post-fork listener's reads (see
+	// DiscoveryStale).
+	socketConn *TimedConn
+	// stalenessReg reports socketConn's read staleness as a gauge; unregistered
+	// on close.
+	stalenessReg metric.Registration
 
 	ssvConfig *networkconfig.SSV
 	subnets   commons.Subnets
@@ -86,15 +95,48 @@ type DiscV5Service struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	// panicLogMu guards panicLogs, which rate-limits reportRecoveredPanic per skip reason.
+	panicLogMu sync.Mutex
+	panicLogs  map[skipReason]*panicLogState
+}
+
+// panicLogState tracks, for one skip reason, when reportRecoveredPanic last
+// logged a panic and how many it has left unlogged since.
+type panicLogState struct {
+	lastLog   time.Time
+	notLogged uint64
 }
 
 func NewDiscV5Service(pctx context.Context, logger *zap.Logger, opts *Options) (*DiscV5Service, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	dvs := newDiscV5Service(pctx, logger.Named(log.NameDiscoveryService), opts)
+
+	logger.Debug(
+		"configuring discv5 discovery",
+		zap.Any("discV5Opts", opts.DiscV5Opts),
+		zap.Any("hostAddress", opts.HostAddress),
+		zap.Any("hostDNS", opts.HostDNS),
+	)
+	if err := dvs.initDiscV5Listener(opts); err != nil {
+		// initDiscV5Listener unwinds its own resources, but the context
+		// newDiscV5Service derived is ours to release on this failure path — the
+		// discarded service's Close (which would cancel it) never runs.
+		dvs.cancel()
+		return nil, err
+	}
+	return dvs, nil
+}
+
+// newDiscV5Service returns a service wired from opts, with its own context
+// derived from pctx, but without a discv5 listener: NewDiscV5Service starts
+// one, and tests that don't need the network set their own.
+func newDiscV5Service(pctx context.Context, logger *zap.Logger, opts *Options) *DiscV5Service {
 	ctx, cancel := context.WithCancel(pctx)
-	dvs := DiscV5Service{
-		logger:              logger.Named(log.NameDiscoveryService),
+	return &DiscV5Service{
+		logger:              logger,
 		ctx:                 ctx,
 		cancel:              cancel,
 		conns:               opts.ConnIndex,
@@ -105,21 +147,6 @@ func NewDiscV5Service(pctx context.Context, logger *zap.Logger, opts *Options) (
 		discoveredPeersPool: opts.DiscoveredPeersPool,
 		trimmedRecently:     opts.TrimmedRecently,
 	}
-
-	logger.Debug(
-		"configuring discv5 discovery",
-		zap.Any("discV5Opts", opts.DiscV5Opts),
-		zap.Any("hostAddress", opts.HostAddress),
-		zap.Any("hostDNS", opts.HostDNS),
-	)
-	if err := dvs.initDiscV5Listener(opts); err != nil {
-		// initDiscV5Listener unwinds its own resources, but the context we
-		// derived above is ours to release on this failure path — the discarded
-		// service's Close (which would cancel it) never runs.
-		cancel()
-		return nil, err
-	}
-	return &dvs, nil
 }
 
 // Close implements io.Closer and is idempotent: a repeat call would panic
@@ -136,6 +163,9 @@ func (dvs *DiscV5Service) Close() error {
 func (dvs *DiscV5Service) close() error {
 	if dvs.cancel != nil {
 		dvs.cancel()
+	}
+	if dvs.stalenessReg != nil {
+		_ = dvs.stalenessReg.Unregister()
 	}
 	// Order matters. The post-fork listener produces into sharedConn.Unhandled,
 	// so it must be fully stopped before that channel is closed — closing it
@@ -157,6 +187,15 @@ func (dvs *DiscV5Service) close() error {
 		}
 	}
 	return nil
+}
+
+// DiscoveryStale reports whether the discv5 socket has wedged: read, then unread
+// for longer than grace (see TimedConn.StaleFor). False with no socket to judge.
+func (dvs *DiscV5Service) DiscoveryStale(grace time.Duration) bool {
+	if dvs.socketConn == nil {
+		return false
+	}
+	return dvs.socketConn.StaleFor(grace)
 }
 
 // Self returns self node
@@ -192,8 +231,9 @@ func (dvs *DiscV5Service) Node(logger *zap.Logger, info peer.AddrInfo) (*enode.N
 // if we reached peers limit, make sure to accept peers with more than 1 shared subnet,
 // which lets other components to determine whether we'll want to connect to this node or not.
 //
-// All peer filtering is done inside checkPeer (not as discover() filters) so that
-// every skip reason is tracked with structured metrics and windowed summary logs.
+// All of Bootstrap's peer filtering is done in checkPeer (not as discover() filters) so that
+// every skip reason is tracked with structured metrics and windowed summary logs; a recovered
+// handler panic is only counted and logged by reportRecoveredPanic.
 func (dvs *DiscV5Service) Bootstrap(handler HandleNewPeer) error {
 	const logWindowSize = 50
 
@@ -358,7 +398,13 @@ func (dvs *DiscV5Service) checkPeer(ctx context.Context, e PeerEvent) error {
 		return newPeerSkipError(skipReasonNoSharedSubnets, fmt.Errorf("no shared subnets: own=%s peer=%s", dvs.subnets.StringHumanReadable(), peerSubnets.StringHumanReadable()))
 	}
 
-	if dvs.discoveredPeersPool.Has(pid) {
+	// Skip a peer already in the pool unless its record is newer (lookups can still return older ones). A newer
+	// record at another address replaces the entry: an entry that keeps failing never expires, as each retry
+	// refreshes its TTL, so the node would keep dialing the old address until restarted. At the same address, the
+	// pool only takes the newer sequence number, so that a lookup's older record at another address can't replace
+	// the entry later.
+	known, alreadyDiscovered := dvs.discoveredPeersPool.Get(pid)
+	if alreadyDiscovered && e.Node.Seq() <= known.Seq {
 		recordPeerSkipped(ctx, skipReasonAlreadyDiscovered)
 		return newPeerSkipError(skipReasonAlreadyDiscovered, errors.New("peer already discovered recently"))
 	}
@@ -367,6 +413,16 @@ func (dvs *DiscV5Service) checkPeer(ctx context.Context, e PeerEvent) error {
 	if !dvs.limitNodeFilter(e.Node) {
 		recordPeerSkipped(ctx, skipReasonReachedLimit)
 		return newPeerSkipError(skipReasonReachedLimit, errors.New("reached limit"))
+	}
+
+	if alreadyDiscovered && !slices.EqualFunc(known.Addrs, e.AddrInfo.Addrs, ma.Multiaddr.Equal) {
+		dvs.logger.Debug("discovered peer at a new address",
+			fields.PeerID(pid),
+			zap.Stringers("known_addrs", known.Addrs),
+			zap.Uint64("known_seq", known.Seq),
+			zap.Stringers("new_addrs", e.AddrInfo.Addrs),
+			zap.Uint64("new_seq", e.Node.Seq()),
+		)
 	}
 
 	peerAcceptedCounter.Add(ctx, 1)
@@ -402,6 +458,11 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 	}
 	dvs.conn = udpConn
 
+	// Only the post-fork listener reads the socket, so only it gets the timed
+	// wrapper (see DiscoveryStale).
+	socketConn := NewTimedConn(udpConn)
+	dvs.socketConn = socketConn
+
 	// Registered before anything else can fail, so every error path below
 	// releases the socket. Runs last of the deferred cleanups, by which point a
 	// listener may already have closed it.
@@ -409,6 +470,7 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 		if err != nil {
 			_ = udpConn.Close()
 			dvs.conn = nil
+			dvs.socketConn = nil
 		}
 	}()
 
@@ -424,7 +486,6 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 		protocolID = DefaultSSVProtocolID
 	}
 
-	// New discovery, with ProtocolID restriction, to be kept post-fork
 	unhandled := make(chan discover.ReadPacket, unhandledChanSize)
 	sharedConn := NewSharedUDPConn(dvs.ctx, dvs.logger, udpConn, unhandled)
 	dvs.sharedConn = sharedConn
@@ -448,12 +509,14 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 		dvs.sharedConn = nil
 	}()
 
+	// The post-fork listener speaks the SSV protocol ID: it reads the socket and
+	// forwards the packets it can't decode to unhandled.
 	dv5PostForkCfg, err := opts.DiscV5Cfg(dvs.logger, WithProtocolID(protocolID), WithUnhandled(unhandled))
 	if err != nil {
 		return err
 	}
 
-	dv5PostForkListener, err := listenV5(udpConn, localNode, *dv5PostForkCfg)
+	dv5PostForkListener, err := listenV5(socketConn, localNode, *dv5PostForkCfg)
 	if err != nil {
 		return fmt.Errorf("could not create discV5 listener: %w", err)
 	}
@@ -467,7 +530,9 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 		fields.ProtocolID(protocolID),
 	)
 
-	// Previous discovery, without ProtocolID restriction, to be discontinued after the fork
+	// The pre-fork listener speaks go-ethereum's default protocol ID, reading what
+	// the post-fork one forwards via sharedConn; kept for nodes that predate the
+	// fork (see forkingDV5Listener).
 	dv5PreForkCfg, err := opts.DiscV5Cfg(dvs.logger)
 	if err != nil {
 		return err
@@ -488,6 +553,14 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 	dvs.dv5Listener = NewForkingDV5Listener(dvs.logger, dv5PreForkListener, dv5PostForkListener, 5*time.Second)
 	dvs.bootnodes = dv5PreForkCfg.Bootnodes // Just take bootnodes from one of the config since they're equal
 
+	// Registered last, so a failed init leaves no callback behind. It fails only
+	// on instrument misuse, and the gauge is optional: log rather than fail.
+	if reg, regErr := observeDiscoveryReadStaleness(socketConn); regErr != nil {
+		dvs.logger.Warn("could not register discovery read-staleness gauge", zap.Error(regErr))
+	} else {
+		dvs.stalenessReg = reg
+	}
+
 	return nil
 }
 
@@ -501,7 +574,7 @@ func (dvs *DiscV5Service) initDiscV5Listener(discOpts *Options) (err error) {
 func (dvs *DiscV5Service) discover(ctx context.Context, handler HandleNewPeer, interval time.Duration, filters ...NodeFilter) {
 	iterator := dvs.dv5Listener.RandomNodes()
 	for _, f := range filters {
-		iterator = enode.Filter(iterator, f)
+		iterator = enode.Filter(iterator, dvs.recoveringFilter(ctx, f))
 	}
 	// selfID is used to exclude current node
 	selfID := dvs.dv5Listener.LocalNode().Node().ID().TerminalString()
@@ -524,16 +597,83 @@ func (dvs *DiscV5Service) discover(ctx context.Context, handler HandleNewPeer, i
 			if n.ID().TerminalString() == selfID {
 				continue
 			}
-			ai, err := ToPeer(n)
-			if err != nil {
-				continue
-			}
-			handler(PeerEvent{
-				AddrInfo: *ai,
-				Node:     n,
-			})
+			dvs.handleDiscoveredNode(ctx, n, handler)
 		}
 	}
+}
+
+// handleDiscoveredNode passes a discovered node to handler, and recovers, logs
+// and counts a panic while handling it.
+func (dvs *DiscV5Service) handleDiscoveredNode(ctx context.Context, n *enode.Node, handler HandleNewPeer) {
+	defer func() {
+		if r := recover(); r != nil {
+			dvs.reportRecoveredPanic(ctx, skipReasonHandlerPanic, "recovered from panic while handling discovered node", n, r)
+		}
+	}()
+
+	ai, err := ToPeer(n)
+	if err != nil {
+		return
+	}
+	handler(PeerEvent{
+		AddrInfo: *ai,
+		Node:     n,
+	})
+}
+
+// recoveringFilter wraps a node filter so that a panic in it rejects that node
+// and discovery moves on. Filters run inside the iterator's Next, outside
+// handleDiscoveredNode's recover.
+func (dvs *DiscV5Service) recoveringFilter(ctx context.Context, f NodeFilter) NodeFilter {
+	return func(n *enode.Node) (accept bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				accept = false
+				dvs.reportRecoveredPanic(ctx, skipReasonFilterPanic, "recovered from panic while filtering discovered node", n, r)
+			}
+		}()
+		return f(n)
+	}
+}
+
+// panicLogInterval is the minimum time between two logs of recovered panics
+// with the same skip reason.
+const panicLogInterval = time.Minute
+
+// reportRecoveredPanic counts a panic recovered while processing a discovered
+// node and logs it with its stack, at most once per panicLogInterval per skip
+// reason; each log counts the panics of its reason left unlogged since the
+// previous one.
+func (dvs *DiscV5Service) reportRecoveredPanic(ctx context.Context, reason skipReason, msg string, n *enode.Node, r any) {
+	recordPeerSkipped(ctx, reason)
+
+	dvs.panicLogMu.Lock()
+	// Created on first use, so a DiscV5Service built as a struct literal can't
+	// panic here, in the recover path.
+	if dvs.panicLogs == nil {
+		dvs.panicLogs = make(map[skipReason]*panicLogState)
+	}
+	state, ok := dvs.panicLogs[reason]
+	if !ok {
+		state = &panicLogState{}
+		dvs.panicLogs[reason] = state
+	}
+	if time.Since(state.lastLog) < panicLogInterval {
+		state.notLogged++
+		dvs.panicLogMu.Unlock()
+		return
+	}
+	state.lastLog = time.Now()
+	notLogged := state.notLogged
+	state.notLogged = 0
+	dvs.panicLogMu.Unlock()
+
+	dvs.logger.Error(msg,
+		zap.Any("panic", r),
+		zap.Stack("stack"),
+		zap.Uint64("panics_not_logged", notLogged),
+		fields.TargetNodeENR(n),
+	)
 }
 
 // RegisterSubnets adds the given subnets and publish the updated node record

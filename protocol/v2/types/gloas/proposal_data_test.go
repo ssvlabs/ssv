@@ -3,6 +3,9 @@ package gloas
 import (
 	"testing"
 
+	"github.com/attestantio/go-eth2-client/spec/deneb"
+	"github.com/attestantio/go-eth2-client/spec/electra"
+	eth2gloas "github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
 
@@ -39,6 +42,53 @@ func TestGloasProposalDataMatchesSpecWire(t *testing.T) {
 func TestDecodeGloasProposalDataRejectsGarbage(t *testing.T) {
 	_, err := DecodeGloasProposalData([]byte("garbage"))
 	require.Error(t, err)
+}
+
+// ValidateListLimits holds the block body's lists, the parent's execution requests and the bid's blob
+// commitments to their Gloas limits. ssv-spec's value-check vectors pin each limit.
+func TestGloasProposalDataValidateListLimits(t *testing.T) {
+	require.NoError(t, (&GloasProposalData{Block: TestingBeaconBlock(8)}).ValidateListLimits())
+
+	exits := TestingBeaconBlock(8)
+	exits.Body.VoluntaryExits = make([]*phase0.SignedVoluntaryExit, specgloas.MaxVoluntaryExits+1)
+	require.ErrorContains(t, (&GloasProposalData{Block: exits}).ValidateListLimits(), "17 voluntary exits")
+
+	withdrawals := TestingBeaconBlock(8)
+	withdrawals.Body.ParentExecutionRequests.Withdrawals = make([]*electra.WithdrawalRequest, specgloas.MaxWithdrawalRequestsPerPayload+1)
+	require.ErrorContains(t, (&GloasProposalData{Block: withdrawals}).ValidateListLimits(), "17 withdrawal requests")
+
+	commitments := TestingBeaconBlock(8)
+	commitments.Body.SignedExecutionPayloadBid.Message.BlobKZGCommitments = make([]deneb.KZGCommitment, specgloas.MaxBlobCommitmentsPerBlock+1)
+	require.ErrorContains(t, (&GloasProposalData{Block: commitments}).ValidateListLimits(), "4097 blob KZG commitments")
+
+	require.Error(t, (&GloasProposalData{Block: &BeaconBlock{}}).ValidateListLimits())
+}
+
+// ValidateListLimits holds each attestation of an attester slashing to the Gloas limit on attesting indices. The
+// pinned ssv-spec has no vector for it, so this pins the limit, on both sides, for either attestation.
+func TestGloasProposalDataValidateListLimitsAttestingIndices(t *testing.T) {
+	const limit = 131072 // MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT
+	withSlashing := func(slashing *eth2gloas.AttesterSlashing) *GloasProposalData {
+		block := TestingBeaconBlock(8)
+		block.Body.AttesterSlashings = []*eth2gloas.AttesterSlashing{slashing}
+		return &GloasProposalData{Block: block}
+	}
+	attestation := func(attestingIndices int) *eth2gloas.IndexedAttestation {
+		return &eth2gloas.IndexedAttestation{AttestingIndices: make([]uint64, attestingIndices)}
+	}
+
+	atLimit := &eth2gloas.AttesterSlashing{Attestation1: attestation(limit), Attestation2: attestation(limit)}
+	require.NoError(t, withSlashing(atLimit).ValidateListLimits())
+
+	firstOver := &eth2gloas.AttesterSlashing{Attestation1: attestation(limit + 1), Attestation2: attestation(0)}
+	require.ErrorContains(t, withSlashing(firstOver).ValidateListLimits(), "131073 attesting indices")
+
+	secondOver := &eth2gloas.AttesterSlashing{Attestation1: attestation(0), Attestation2: attestation(limit + 1)}
+	require.ErrorContains(t, withSlashing(secondOver).ValidateListLimits(), "131073 attesting indices")
+
+	// A nil slashing or attestation has no indices.
+	require.NoError(t, withSlashing(nil).ValidateListLimits())
+	require.NoError(t, withSlashing(&eth2gloas.AttesterSlashing{}).ValidateListLimits())
 }
 
 func TestGloasProposalDataSelfBuild(t *testing.T) {

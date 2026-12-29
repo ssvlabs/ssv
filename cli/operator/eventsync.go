@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 
 	"go.uber.org/zap"
@@ -35,6 +36,12 @@ func syncContractEvents(
 	keyManager ekm.KeyManager,
 	doppelgangerHandler eventhandler.DoppelgangerProvider,
 ) (*eventsyncer.EventSyncer, func(context.Context) error, error) {
+	// Before any event is processed: a registry synced under another fork schedule must not resume.
+	// newNode has dropped such a registry already, so this only fails if that was skipped.
+	if err := ensureRegistryForkSchedule(ctx, logger, networkConfig, nodeStorage, executionClient, false); err != nil {
+		return nil, nil, err
+	}
+
 	eventFilterer, err := executionClient.Filterer()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to set up event filterer: %w", err)
@@ -55,6 +62,7 @@ func syncContractEvents(
 		doppelgangerHandler,
 		eventhandler.WithFullNode(),
 		eventhandler.WithLogger(logger),
+		eventhandler.WithBlockTimeSource(executionClient),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to setup event data handler: %w", err)
@@ -78,8 +86,15 @@ func syncContractEvents(
 			return nil, nil, fmt.Errorf("error occurred while running event data handler: %w", err)
 		}
 
-		// No ongoing sync in local-events mode.
+		// No ongoing sync in local-events mode: the local events are all there is, so there are no later
+		// fee recipient events for the proposer preferences to wait for.
+		nodeStorage.SetFeeRecipientEventCoverage(math.MaxUint64)
 		return eventSyncer, nil, nil
+	}
+
+	// A fee recipient history that misses some of the processed blocks is rebuilt before the sync goes on.
+	if err := eventHandler.BackfillFeeRecipientHistory(ctx, executionClient.FetchHistoricalLogs); err != nil {
+		return nil, nil, fmt.Errorf("could not backfill the fee recipient history: %w", err)
 	}
 
 	// Determine the block to resume contract sync from.

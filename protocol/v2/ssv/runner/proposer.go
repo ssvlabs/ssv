@@ -59,8 +59,9 @@ type ProposerRunner struct {
 	// decided QBFT round can submit the full block + blobs after signatures are
 	// collected, while still proposing a blinded value during QBFT.
 	cachedFullBlock *api.VersionedProposal
-	// cachedBlindedBlockSSZ is a fingerprint of the cachedFullBlock, it is stored here
-	// for efficient validation (so we re-use it instead of re-calculating).
+	// cachedBlindedBlockSSZ is the blinded SSZ of the block this operator fetched, full or blinded.
+	// Post-consensus compares the decided value with it to tell whether this operator's beacon node
+	// produced the decided block.
 	cachedBlindedBlockSSZ []byte
 
 	// builders is the cluster's direct-builder config, resolved once at construction: the produceBlockV4
@@ -100,6 +101,9 @@ type gloasDutyState struct {
 	// envelopeHandled is set once the reveal is settled: its signature reconstructed, or failed in a way no
 	// later share can fix. The reveal runs at most once.
 	envelopeHandled bool
+	// revealWatch counts a reveal miss when the slot ends unless the envelope signature reconstructs first
+	// (watchEnvelopeReveal). Only the builder operator starts it, as it submits the block.
+	revealWatch *time.Timer
 }
 
 var _ PostConsensusAwaiter = (*ProposerRunner)(nil)
@@ -234,7 +238,7 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 	// we are always fetching Ethereum block here just in case we need to propose it).
 	var input *spectypes.ProposerConsensusData
 	if r.NetworkConfig.IsGloasAtSlot(duty.Slot) {
-		input, err = r.gloasProposalInput(ctx, logger, duty, fullSig)
+		input, err = r.gloasProposalInput(ctx, logger, duty, fullSig, r.gloasBuilderConfig(ctx, duty.Slot))
 		if err != nil {
 			return err
 		}
@@ -276,11 +280,11 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 			return fmt.Errorf("could not marshal blinded beacon block: %w", err)
 		}
 
-		// Store the original block (we are only interested in full blocks) for later re-use
-		// in the post-consensus phase.
+		// Keep the fetched block for post-consensus: its blinded SSZ to recognize it once decided,
+		// and, if full, the block itself to submit with its payload.
+		r.cachedBlindedBlockSSZ = byts
 		if !vBlk.Blinded {
 			r.cachedFullBlock = vBlk
-			r.cachedBlindedBlockSSZ = byts
 		}
 
 		input = &spectypes.ProposerConsensusData{
@@ -291,22 +295,39 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 	}
 
 	r.measurements.StartConsensus()
-	if err := r.decide(ctx, logger, duty.Slot, input, r.ValCheck); err != nil {
+	err = r.decide(ctx, logger, duty.Slot, input, r.ValCheck)
+	if errors.Is(err, ssv.ErrBidFeeRecipient) {
+		// The block's external bid doesn't pay the proposer preferences' fee recipient, or this operator can't read
+		// that one. Rather than start no instance, and so vote on no proposal for the slot, it proposes a self-build,
+		// which the check passes: a self-build pays nothing.
+		logger.Warn("gloas bid fails the fee recipient check, falling back to a self-build", zap.Error(err))
+		if input, err = r.gloasProposalInput(ctx, logger, duty, fullSig, gloas.SelfBuildProduceConfig()); err != nil {
+			return fmt.Errorf("self-build fallback: %w", err)
+		}
+		r.measurements.StartConsensus()
+		err = r.decide(ctx, logger, duty.Slot, input, r.ValCheck)
+	}
+	if err != nil {
 		return fmt.Errorf("qbft-decide: %w", err)
 	}
 
 	return nil
 }
 
-// gloasProposalInput fetches the Gloas (ePBS) block this operator would propose and wraps it as the QBFT
-// consensus value: GloasProposalData, the block plus the self-build payload_root (SIP #94 §4). The block
-// carries only the execution-payload bid, so unlike the pre-Gloas path there is no blinding; the
-// payload_root — hash_tree_root(envelope.payload), the one envelope field the block does not commit to —
-// lets every operator derive and sign the §6 envelope in the block's post-consensus round. Zero for an
-// external bid.
-func (r *ProposerRunner) gloasProposalInput(ctx context.Context, logger *zap.Logger, duty *spectypes.ValidatorDuty, randaoReveal []byte) (*spectypes.ProposerConsensusData, error) {
+// gloasProposalInput fetches the Gloas (ePBS) block this operator would propose, sending builderConfig as the
+// produceBlockV4 POST body, and wraps it as the QBFT consensus value: GloasProposalData, the block plus the
+// self-build payload_root (SIP #94 §4). The block carries only the execution-payload bid, so unlike the pre-Gloas
+// path there is no blinding; the payload_root — hash_tree_root(envelope.payload), the one envelope field the block
+// does not commit to — lets every operator derive and sign the §6 envelope in the block's post-consensus round.
+// Zero for an external bid.
+func (r *ProposerRunner) gloasProposalInput(
+	ctx context.Context,
+	logger *zap.Logger,
+	duty *spectypes.ValidatorDuty,
+	randaoReveal []byte,
+	builderConfig *gloas.ProduceBuilderConfig,
+) (*spectypes.ProposerConsensusData, error) {
 	start := time.Now()
-	builderConfig := r.gloasBuilderConfig(ctx, duty.Slot)
 	produced, err := r.GetBeaconNode().GetGloasBeaconBlock(ctx, duty.Slot, r.graffiti, randaoReveal, builderConfig)
 	if err != nil {
 		return nil, fmt.Errorf("get gloas beacon block: %w", err)
@@ -372,8 +393,7 @@ func (r *ProposerRunner) gloasProposalInput(ctx context.Context, logger *zap.Log
 // gloasBuilderConfig assembles the produceBlockV4 POST body from the cluster's direct-builder config and
 // the per-slot reconstructed auths (beacon-APIs#630), or nil when nothing is configured (the goclient then
 // POSTs a neutral local-build config). Builders whose auth missed quorum this slot are omitted and counted
-// by the auth-unavailable metric; the top-level p2p knobs are always carried. The goclient falls back
-// to GET per beacon node that predates #630.
+// by the auth-unavailable metric; the top-level p2p knobs are always carried.
 func (r *ProposerRunner) gloasBuilderConfig(ctx context.Context, slot phase0.Slot) *gloas.ProduceBuilderConfig {
 	if !r.builders.Configured() {
 		return nil
@@ -452,7 +472,7 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 		// operator's own produced envelope, the payload and blobs go now rather than at the next proposal.
 		r.matchProducedEnvelope(logger, proposalData)
 	} else {
-		versionedBlock, signingRoot, err := cd.GetBlockData()
+		versionedBlock, signingRoot, err := ssvtypes.PreGloasBlockData(cd)
 		if err != nil {
 			return fmt.Errorf("could not get block data from consensus data: %w", err)
 		}
@@ -486,6 +506,7 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 	}
 	entries := []*spectypes.PartialSignatureMessage{msg}
 
+	var envelopeSignErr error
 	if proposalData != nil && proposalData.SelfBuild() {
 		// The §6 blinded envelope derives from the decided value alone, so every operator signs its root
 		// under DomainBeaconBuilder as a second entry of the block's packet — the reveal needs no round of
@@ -504,9 +525,23 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 			phase0.DomainType(spectypes.DomainBeaconBuilder),
 		)
 		if err != nil {
-			return fmt.Errorf("failed signing blinded envelope: %w", err)
+			// The envelope entry is optional, so a signing failure mustn't cost the block entry: send the block
+			// alone, leave the envelope to the other operators, and return the failure once the block is sent, as
+			// ssv-spec does. A remote signer refuses the envelope on every self-built proposal, so its refusal
+			// is logged at debug rather than warn.
+			if errors.Is(err, ekm.ErrEnvelopeSigningUnsupported) {
+				logger.Debug("remote signer can't sign the blinded envelope, sending the block partial alone",
+					fields.Slot(cd.Duty.Slot))
+			} else {
+				logger.Warn("could not sign the blinded envelope, sending the block partial alone",
+					fields.Slot(cd.Duty.Slot), zap.Error(err))
+			}
+			span.AddEvent("blinded envelope not signed")
+			envelopeSignErr = withCode(spectypes.ProposerEnvelopeSignFailedErrorCode,
+				fmt.Errorf("could not sign the blinded envelope: %w", err))
+		} else {
+			entries = append(entries, envelopeMsg)
 		}
-		entries = append(entries, envelopeMsg)
 	}
 
 	postConsensusMsg := &spectypes.PartialSignatureMessages{
@@ -524,7 +559,7 @@ func (r *ProposerRunner) ProcessConsensus(ctx context.Context, logger *zap.Logge
 	logger.Debug(broadcastedPostConsensusMsgEvent)
 	span.AddEvent(broadcastedPostConsensusMsgEvent)
 
-	return nil
+	return envelopeSignErr
 }
 
 func (r *ProposerRunner) ProcessPostConsensus(ctx context.Context, logger *zap.Logger, signedMsg *spectypes.PartialSignatureMessages) (err error) {
@@ -571,28 +606,27 @@ func (r *ProposerRunner) ProcessPostConsensus(ctx context.Context, logger *zap.L
 	span.AddEvent(submittingBlockProposalEvent)
 	logger.Info(submittingBlockProposalEvent)
 
-	// If this operator is the leader of the decided round and it originally
-	// fetched a full (non-blinded) block, prefer submitting the full locally
-	// cached block (including blobs for Deneb/Electra/Fulu) - but only if
-	// the root of the decided block matches our locally cached block root.
-	// Other operators will keep submitting the blinded variant.
-	// TODO: should we send the block at all if we're not the leader? It's probably not effective but
-	//		I left it for now to keep backwards compatibility.
-	vBlk, _, err := validatorConsensusData.GetBlockData()
+	// The leader of the decided round submits its cached full block (with blobs) if the decided block
+	// is the one it fetched; every other submit uses the decided blinded block. All operators submit, as
+	// in ssv-spec's submitDecidedBlock, which keeps a builder block publishable if the leader's fails.
+	// A beacon node lacking the payload (no builder, another relay, or another operator's local block)
+	// can't publish it, so a failed submit of a block this operator's beacon node didn't produce is
+	// expected: it concludes the duty not_published rather than failed.
+	vBlk, _, err := ssvtypes.PreGloasBlockData(validatorConsensusData)
 	if err != nil {
 		return fmt.Errorf("could not get block data from consensus data: %w", err)
 	}
+	ownBlock := bytes.Equal(validatorConsensusData.DataSSZ, r.cachedBlindedBlockSSZ)
 	leaderID := r.State.RunningInstance.Proposer()
 	if r.cachedFullBlock != nil && leaderID == r.operatorSigner.GetOperatorID() {
-		if bytes.Equal(validatorConsensusData.DataSSZ, r.cachedBlindedBlockSSZ) {
+		if ownBlock {
 			logger.Debug("leader will use the original full block for proposal submission")
 			vBlk = r.cachedFullBlock
-		} else {
-			logger.Debug(
-				"leader will use the decided block for proposal submission because decided block root hash doesn't match cached block root hash",
-				zap.String("decided_block_ssz", hex.EncodeToString(validatorConsensusData.DataSSZ)),
-				zap.String("cached_block_ssz", hex.EncodeToString(r.cachedBlindedBlockSSZ)),
-			)
+		} else if ce := logger.Check(zap.DebugLevel,
+			"leader will use the decided block for proposal submission because decided block root hash doesn't match cached block root hash",
+		); ce != nil {
+			// Hashing both blocks for their roots delays the submit, so it's done only when this is logged.
+			ce.Write(blockRootField("decided_block_root", vBlk), blockRootField("cached_block_root", r.cachedFullBlock))
 		}
 	}
 
@@ -601,6 +635,13 @@ func (r *ProposerRunner) ProcessPostConsensus(ctx context.Context, logger *zap.L
 
 	start := time.Now()
 	if err := r.GetBeaconNode().SubmitBeaconBlock(ctx, vBlk, specSig); err != nil {
+		if !ownBlock {
+			const notPublishedEvent = "could not submit another operator's beacon block"
+			span.AddEvent(notPublishedEvent)
+			logger.Info(notPublishedEvent, fields.Slot(validatorConsensusData.Duty.Slot), zap.Error(err))
+			r.markDutyNotPublished(err)
+			return nil
+		}
 		recordFailedSubmission(ctx, spectypes.BNRoleProposer)
 		const errMsg = "could not submit beacon block"
 		logger.Error(errMsg, fields.Slot(validatorConsensusData.Duty.Slot), zap.Error(err))
@@ -748,6 +789,9 @@ func (r *ProposerRunner) submitGloasBlock(ctx context.Context, logger *zap.Logge
 	recordPostConsensusDuration(ctx, r.measurements.PostConsensusTime(), spectypes.RoleProposer)
 	r.doppelgangerHandler.ReportQuorum(r.GetShare().ValidatorIndex)
 	r.gloasDuty.blockSubmitAttempted = true
+	if r.gloasDuty.envelopeSigningRoot != [32]byte{} && r.matchProducedEnvelope(logger, proposalData) == envelopeMatchBuilder {
+		r.watchEnvelopeReveal(ctx, logger, cd.Duty.Slot, r.NetworkConfig.SlotStartTime(cd.Duty.Slot+1))
+	}
 
 	const submittingBlockProposalEvent = "submitting block proposal"
 	span.AddEvent(submittingBlockProposalEvent)
@@ -774,18 +818,21 @@ func (r *ProposerRunner) submitGloasBlock(ctx context.Context, logger *zap.Logge
 // the reveal — but only on the builder operator, the one whose own produceBlockV4 response holds the
 // decided block, so that its produced envelope is the one the decided value commits to. Every other
 // operator reconstructs and publishes nothing (SIP #94 §6). The duty's outcome is the block's, already
-// recorded; a failure here is logged and counted (recordEnvelopePublish) but does not re-conclude the duty.
+// recorded; a failure here is logged and counted (recordEnvelopePublish, or watchEnvelopeReveal for a lost
+// reconstruct) but does not re-conclude the duty.
 func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger, cd *spectypes.ProposerConsensusData, proposalData *gloas.GloasProposalData, signingRoot [32]byte) error {
 	sig, err := r.reconstructPostConsensusSig(signingRoot)
 	if err != nil {
 		if !isRecoverableReconstructError(err) {
-			// No bad share to drop, so no later share can fix it: the reveal is lost.
+			// No bad share to drop, so no later share can fix it: the reveal is lost, and the reveal watch
+			// counts the miss when the slot ends.
 			r.gloasDuty.envelopeHandled = true
 			r.releaseProducedEnvelope()
 		}
 		return err
 	}
 	r.gloasDuty.envelopeHandled = true
+	r.stopRevealWatch()
 
 	switch r.matchProducedEnvelope(logger, proposalData) {
 	case envelopeMatchBuilder:
@@ -821,6 +868,28 @@ func (r *ProposerRunner) publishEnvelope(ctx context.Context, logger *zap.Logger
 	return nil
 }
 
+// watchEnvelopeReveal warns and counts a reveal miss if the envelope signature hasn't reconstructed by
+// deadline, the end of the reveal window (see awaitingEnvelope): the self-built block then lands without its
+// payload. The signature may have reached no quorum (as when more than f operators sign remotely or are
+// offline), failed to reconstruct for good, or still been waiting on the block submit. Only the builder
+// operator, the one that would publish the reveal, starts it, just before submitting the block.
+func (r *ProposerRunner) watchEnvelopeReveal(ctx context.Context, logger *zap.Logger, slot phase0.Slot, deadline time.Time) {
+	r.gloasDuty.revealWatch = time.AfterFunc(time.Until(deadline), func() {
+		if ctx.Err() != nil {
+			return // shutting down
+		}
+		recordEnvelopeRevealMiss(ctx)
+		logger.Warn("self-built payload not revealed before the slot ended", fields.Slot(slot))
+	})
+}
+
+// stopRevealWatch stops the reveal watch, if running: the envelope signature has reconstructed.
+func (r *ProposerRunner) stopRevealWatch() {
+	if r.gloasDuty.revealWatch != nil {
+		r.gloasDuty.revealWatch.Stop()
+	}
+}
+
 // envelopeMatch is the outcome of matching this operator's produced envelope to the decided value.
 type envelopeMatch uint8
 
@@ -848,11 +917,29 @@ func (r *ProposerRunner) matchProducedEnvelope(logger *zap.Logger, proposalData 
 		r.gloasDuty.envelopeMatch = envelopeMatchBuilder
 	default:
 		r.gloasDuty.envelopeMatch = envelopeMatchOther
+		r.warnOwnBlockWithoutReveal(logger, proposalData)
 	}
 	if r.gloasDuty.envelopeMatch != envelopeMatchBuilder {
 		r.releaseProducedEnvelope()
 	}
 	return r.gloasDuty.envelopeMatch
+}
+
+// warnOwnBlockWithoutReveal warns when the decided block is this operator's own self-built produce but its
+// produced envelope doesn't match the decided value (another envelope field, or a payload root it didn't
+// produce). No operator publishes the reveal then, and this is the only operator that can tell.
+func (r *ProposerRunner) warnOwnBlockWithoutReveal(logger *zap.Logger, proposalData *gloas.GloasProposalData) {
+	if r.gloasDuty.producedEnvelope == nil {
+		return
+	}
+	root, err := proposalData.Block.HashTreeRoot()
+	if err != nil || root != r.gloasDuty.producedRoot {
+		return
+	}
+	payloadRoot, err := r.gloasDuty.producedEnvelope.Envelope.Payload.HashTreeRoot()
+	logger.Warn("own block decided but the produced envelope doesn't match the decided value, not publishing",
+		fields.Slot(proposalData.Block.Slot),
+		zap.Bool("payload_root_matches", err == nil && phase0.Root(payloadRoot) == proposalData.PayloadRoot))
 }
 
 // releaseProducedEnvelope drops the reveal data — the payload, blobs and proofs behind a self-build
@@ -906,18 +993,12 @@ func (r *ProposerRunner) awaitingEnvelope() bool {
 	return !hasQuorum
 }
 
-// RunningDutySlot is the slot of the duty this runner last started, finished or not, or 0 before its first
-// duty (or on a nil runner). It feeds the value check's running-slot check, which skips on 0; like
-// ssv-spec's, it keeps a finished duty's slot.
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
 func (r *ProposerRunner) RunningDutySlot() phase0.Slot {
-	if r == nil || r.BaseRunner == nil {
+	if r == nil {
 		return 0
 	}
-	slot, err := r.currentDutySlot()
-	if err != nil {
-		return 0
-	}
-	return slot
+	return r.runningDutySlot()
 }
 
 // AwaitingPostConsensus implements PostConsensusAwaiter: the finished duty's slot while awaitingEnvelope
@@ -981,7 +1062,7 @@ func (r *ProposerRunner) expectedPostConsensusRootsAndDomains(context.Context) (
 		return gloasPostConsensusRoots(proposalData)
 	}
 
-	_, root, err := validatorConsensusData.GetBlockData()
+	_, root, err := ssvtypes.PreGloasBlockData(validatorConsensusData)
 	if err != nil {
 		return nil, fmt.Errorf("could not get block data: %w", err)
 	}
@@ -1221,6 +1302,16 @@ func extractExecutionInfo(vBlk *api.VersionedProposal) (executionInfo, error) {
 	default:
 		return executionInfo{}, fmt.Errorf("unsupported block version %d", vBlk.Version)
 	}
+}
+
+// blockRootField logs vBlk's root under key (a blinded block shares its full block's root), or the error
+// computing it.
+func blockRootField(key string, vBlk *api.VersionedProposal) zap.Field {
+	root, err := vBlk.Root()
+	if err != nil {
+		return zap.NamedError(key+"_err", err)
+	}
+	return zap.String(key, hex.EncodeToString(root[:]))
 }
 
 func proposalCommonFields(vBlk *api.VersionedProposal) ([]zap.Field, []attribute.KeyValue) {

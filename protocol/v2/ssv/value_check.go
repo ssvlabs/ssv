@@ -2,9 +2,11 @@ package ssv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -24,14 +26,14 @@ type voteChecker struct {
 	signer          ekm.BeaconSigner
 	slot            phase0.Slot
 	sharePublicKeys []phase0.BLSPubKey
-	expectedVote    *spectypes.BeaconVote
+	expectedVote    *ssvtypes.PreGloasBeaconVote
 }
 
 func NewVoteChecker(
 	signer ekm.BeaconSigner,
 	slot phase0.Slot,
 	sharePublicKeys []phase0.BLSPubKey,
-	expectedVote *spectypes.BeaconVote,
+	expectedVote *ssvtypes.PreGloasBeaconVote,
 ) ValueChecker {
 	return &voteChecker{
 		signer:          signer,
@@ -42,12 +44,16 @@ func NewVoteChecker(
 }
 
 func (v *voteChecker) CheckValue(value []byte) error {
-	bv := spectypes.BeaconVote{}
+	bv := ssvtypes.PreGloasBeaconVote{}
 	if err := bv.Decode(value); err != nil {
 		return spectypes.WrapError(spectypes.DecodeBeaconVoteErrorCode, fmt.Errorf("failed decoding beacon vote: %w", err))
 	}
 
 	if err := bv.Validate(); err != nil {
+		return err
+	}
+
+	if err := checkVoteEpochs(bv.Source, bv.Target, v.expectedVote.Source, v.expectedVote.Target); err != nil {
 		return err
 	}
 
@@ -68,15 +74,21 @@ func (v *voteChecker) CheckValue(value []byte) error {
 		}
 	}
 
-	// Implemented according to sips/majority_fork_protection.md: compare epochs only.
-	if bv.Source.Epoch != v.expectedVote.Source.Epoch {
-		return fmt.Errorf("unexpected source epoch %v, expected %v", bv.Source.Epoch, v.expectedVote.Source.Epoch)
-	}
+	return nil
+}
 
-	if bv.Target.Epoch != v.expectedVote.Target.Epoch {
-		return fmt.Errorf("unexpected target epoch %v, expected %v", bv.Target.Epoch, v.expectedVote.Target.Epoch)
+// checkVoteEpochs is the majority-fork protection (sips/majority_fork_protection.md): the vote's source and target
+// must be of the expected epochs. Only the epochs are compared. The vote checkers run it where ssv-spec's
+// BeaconVoteValueCheckF does, so a vote that fails several checks reports the spec's error.
+func checkVoteEpochs(source, target, expectedSource, expectedTarget *phase0.Checkpoint) error {
+	if source.Epoch != expectedSource.Epoch {
+		return spectypes.NewError(spectypes.CheckpointMismatch,
+			fmt.Sprintf("unexpected source epoch %v, expected %v", source.Epoch, expectedSource.Epoch))
 	}
-
+	if target.Epoch != expectedTarget.Epoch {
+		return spectypes.NewError(spectypes.CheckpointMismatch,
+			fmt.Sprintf("unexpected target epoch %v, expected %v", target.Epoch, expectedTarget.Epoch))
+	}
 	return nil
 }
 
@@ -115,10 +127,14 @@ func NewGloasVoteChecker(
 func (v *gloasVoteChecker) CheckValue(value []byte) error {
 	bv := gloas.GloasBeaconVote{}
 	if err := bv.Decode(value); err != nil {
-		return spectypes.WrapError(spectypes.DecodeGloasBeaconVoteErrorCode, fmt.Errorf("failed decoding gloas beacon vote: %w", err))
+		return spectypes.WrapError(spectypes.DecodeBeaconVoteErrorCode, fmt.Errorf("failed decoding gloas beacon vote: %w", err))
 	}
 
 	if err := bv.Validate(); err != nil {
+		return err
+	}
+
+	if err := checkVoteEpochs(bv.Source, bv.Target, v.expectedVote.Source, v.expectedVote.Target); err != nil {
 		return err
 	}
 
@@ -129,7 +145,7 @@ func (v *gloasVoteChecker) CheckValue(value []byte) error {
 	// re-runs this check on re-proposals and the decided value — and without one the check is skipped
 	// (SIP #94 §2, issue #3035).
 	if bv.AttestationDataIndex == 1 && v.sameSlotBlockRoot != nil && bv.BlockRoot == *v.sameSlotBlockRoot {
-		return spectypes.NewError(spectypes.GloasBeaconVoteInvalidIndexErrorCode, "gloas attestation data index 1 for a same-slot block")
+		return spectypes.NewError(spectypes.BeaconVoteSameSlotIndexErrorCode, "gloas attestation data index 1 for a same-slot block")
 	}
 
 	attestationData := &phase0.AttestationData{
@@ -149,21 +165,22 @@ func (v *gloasVoteChecker) CheckValue(value []byte) error {
 		}
 	}
 
-	// Epoch-only majority-fork protection (sips/majority_fork_protection.md), as in NewVoteChecker.
-	if bv.Source.Epoch != v.expectedVote.Source.Epoch {
-		return fmt.Errorf("unexpected source epoch %v, expected %v", bv.Source.Epoch, v.expectedVote.Source.Epoch)
-	}
-	if bv.Target.Epoch != v.expectedVote.Target.Epoch {
-		return fmt.Errorf("unexpected target epoch %v, expected %v", bv.Target.Epoch, v.expectedVote.Target.Epoch)
-	}
-
 	return nil
 }
 
-type aggregatorCommitteeChecker struct{}
+type aggregatorCommitteeChecker struct {
+	beaconConfig    *networkconfig.Beacon
+	runningDutySlot func() phase0.Slot
+}
 
-func NewAggregatorCommitteeChecker() ValueChecker {
-	return &aggregatorCommitteeChecker{}
+// NewAggregatorCommitteeChecker validates the aggregator committee's consensus value. runningDutySlot reports the
+// slot of the duty the runner is running, whose fork the value's Version must name. The pin is skipped when
+// runningDutySlot is nil (isolated value checks) or reports 0 (no duty started yet).
+func NewAggregatorCommitteeChecker(beaconConfig *networkconfig.Beacon, runningDutySlot func() phase0.Slot) ValueChecker {
+	return &aggregatorCommitteeChecker{
+		beaconConfig:    beaconConfig,
+		runningDutySlot: runningDutySlot,
+	}
 }
 
 func (v *aggregatorCommitteeChecker) CheckValue(value []byte) error {
@@ -174,7 +191,20 @@ func (v *aggregatorCommitteeChecker) CheckValue(value []byte) error {
 			fmt.Errorf("failed decoding aggregator committee consensus data: %w", err),
 		)
 	}
-	if err := cd.Validate(); err != nil {
+
+	// The leader stamps Version, and the fork it names picks how the attestations decode and which roots the
+	// aggregators sign. Gloas and Electra attestations encode alike but merkleize differently, so a value naming
+	// another fork than the slot's would pass validation and have the cluster sign aggregates the beacon node
+	// rejects. Honest leaders stamp the slot's fork.
+	if v.runningDutySlot != nil {
+		if slot := v.runningDutySlot(); slot != 0 {
+			if want, _ := v.beaconConfig.ForkAtEpoch(v.beaconConfig.EstimatedEpochAtSlot(slot)); cd.Version != want {
+				return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
+			}
+		}
+	}
+
+	if err := ssvtypes.ValidateAggregatorCommitteeConsensusData(cd); err != nil {
 		return fmt.Errorf("invalid value: %w", err)
 	}
 
@@ -227,6 +257,19 @@ func validateNoDuplicateAggregatorCommittee(cd *spectypes.AggregatorCommitteeCon
 	})
 }
 
+// CutoffFeeRecipientProvider gives one validator's fee recipient as it stood at a cutoff, a Unix timestamp:
+// FeeRecipientAddressUpdated events in later execution blocks don't count (SIP #94 §5). The proposer preferences
+// sign it, and the proposer value check requires external bids to pay it. GetFeeRecipientAt fails with
+// registrystorage.ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and
+// with registrystorage.ErrFeeRecipientUnknown for a cutoff before a rebuilt history's first change.
+type CutoffFeeRecipientProvider interface {
+	GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error)
+}
+
+// ErrBidFeeRecipient marks the proposer value check's rejection of an external Gloas bid over its fee recipient: the
+// bid doesn't pay the one the slot's proposer preferences carry, or that one can't be read (see checkBidFeeRecipient).
+var ErrBidFeeRecipient = errors.New("gloas bid fee recipient check failed")
+
 type proposerChecker struct {
 	signer          ekm.BeaconSigner
 	beaconConfig    *networkconfig.Beacon
@@ -234,13 +277,15 @@ type proposerChecker struct {
 	validatorIndex  phase0.ValidatorIndex
 	sharePublicKey  phase0.BLSPubKey
 	runningDutySlot func() phase0.Slot
+	feeRecipients   CutoffFeeRecipientProvider
 }
 
 // NewProposerChecker validates the proposer's consensus value. runningDutySlot reports the slot of the duty
 // the runner is running, so a value for any other slot is rejected before consensus can commit it (SIP #94
 // §4). The runner re-runs this check on the decided value, its only guard on that value's slot, so its
 // checker must get a runningDutySlot. The slot check is skipped when runningDutySlot is nil (isolated value
-// checks, with no runner behind them) or reports 0 (no duty started yet).
+// checks, with no runner behind them) or reports 0 (no duty started yet). feeRecipients supplies the fee
+// recipient a Gloas external bid must pay (see checkBidFeeRecipient); nil rejects every external bid.
 func NewProposerChecker(
 	signer ekm.BeaconSigner,
 	beaconConfig *networkconfig.Beacon,
@@ -248,6 +293,7 @@ func NewProposerChecker(
 	validatorIndex phase0.ValidatorIndex,
 	sharePublicKey phase0.BLSPubKey,
 	runningDutySlot func() phase0.Slot,
+	feeRecipients CutoffFeeRecipientProvider,
 ) ValueChecker {
 	return &proposerChecker{
 		signer:          signer,
@@ -256,6 +302,7 @@ func NewProposerChecker(
 		validatorIndex:  validatorIndex,
 		sharePublicKey:  sharePublicKey,
 		runningDutySlot: runningDutySlot,
+		feeRecipients:   feeRecipients,
 	}
 }
 
@@ -267,11 +314,14 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 
 	var slot phase0.Slot
 	if gloasProposal != nil {
+		if err := v.checkBidFeeRecipient(gloasProposal); err != nil {
+			return err
+		}
 		// Gloas blocks have no spectypes block version; checkValidatorConsensusData already decoded the
 		// node-side value and verified block.Slot == duty slot, so reuse it rather than decode again.
 		slot = gloasProposal.Block.Slot
 	} else {
-		blockData, _, bdErr := cd.GetBlockData()
+		blockData, _, bdErr := ssvtypes.PreGloasBlockData(cd)
 		if bdErr != nil {
 			return fmt.Errorf("could not get block data: %w", bdErr)
 		}
@@ -283,27 +333,86 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 	return v.signer.IsBeaconBlockSlashable(v.sharePublicKey, slot)
 }
 
-type aggregatorChecker struct {
-	beaconConfig   *networkconfig.Beacon
-	validatorPK    spectypes.ValidatorPK
-	validatorIndex phase0.ValidatorIndex
+// checkBidFeeRecipient requires an external bid to pay the fee recipient the slot's proposer preferences carry
+// (SIP #94 §4): the builder pays bid.value to bid.fee_recipient, which builders take from the preferences. Like the
+// preferences, it reads the owner's fee recipient as of the proposal epoch's cutoff, so every operator expects the
+// same address and a change after the cutoff doesn't turn away bids made for the slot. With no provider, or a failed
+// lookup, the bid is rejected. A self-build bid pays nothing (its value must be 0), so it isn't checked. Every
+// rejection wraps ErrBidFeeRecipient.
+func (v *proposerChecker) checkBidFeeRecipient(proposal *gloas.GloasProposalData) error {
+	if proposal.SelfBuild() {
+		return nil
+	}
+	if v.feeRecipients == nil {
+		return fmt.Errorf("%w: no fee recipient provider", ErrBidFeeRecipient)
+	}
+	cutoff := v.beaconConfig.ProposerPreferencesFeeRecipientCutoff(v.beaconConfig.EstimatedEpochAtSlot(proposal.Block.Slot))
+	want, err := v.feeRecipients.GetFeeRecipientAt(cutoff)
+	if err != nil {
+		return fmt.Errorf("%w: could not get the fee recipient as of the cutoff: %w", ErrBidFeeRecipient, err)
+	}
+	if got := proposal.Block.Body.SignedExecutionPayloadBid.Message.FeeRecipient; got != want {
+		// TODO(#3086): use ProposerBidFeeRecipientMismatchErrorCode once the pinned ssv-spec has it (ssv-spec#633).
+		return fmt.Errorf("%w: %w", ErrBidFeeRecipient, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode,
+			fmt.Sprintf("bid pays %s, not the proposer preferences' %s", got, want)))
+	}
+	return nil
 }
 
+type aggregatorChecker struct {
+	beaconConfig    *networkconfig.Beacon
+	validatorPK     spectypes.ValidatorPK
+	validatorIndex  phase0.ValidatorIndex
+	runningDutySlot func() phase0.Slot
+}
+
+// NewAggregatorChecker validates the legacy (per-validator) aggregator's consensus value. runningDutySlot reports the
+// slot of the duty the runner is running, which the value's duty must be for. The pin is skipped when runningDutySlot
+// is nil (isolated value checks) or reports 0 (no duty started yet).
 func NewAggregatorChecker(
 	beaconConfig *networkconfig.Beacon,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
+	runningDutySlot func() phase0.Slot,
 ) ValueChecker {
 	return &aggregatorChecker{
-		beaconConfig:   beaconConfig,
-		validatorPK:    validatorPK,
-		validatorIndex: validatorIndex,
+		beaconConfig:    beaconConfig,
+		validatorPK:     validatorPK,
+		validatorIndex:  validatorIndex,
+		runningDutySlot: runningDutySlot,
 	}
 }
 
 func (v *aggregatorChecker) CheckValue(value []byte) error {
-	_, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, nil)
-	return err
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleAggregator, v.validatorPK, v.validatorIndex, v.runningDutySlot)
+	if err != nil {
+		return err
+	}
+
+	// Version picks the container the aggregate-and-proof decodes as, and so the root the operators sign. The chain
+	// accepts only the container of the slot's fork (the Gloas one at Gloas slots, SIP #94 §2), so under any other the
+	// aggregate is lost. Versions that share it, such as Electra at Fulu slots, decode alike and pass. An honest leader
+	// takes Version from its beacon node, which names the slot's fork.
+	slotFork, _ := v.beaconConfig.ForkAtEpoch(v.beaconConfig.EstimatedEpochAtSlot(cd.Duty.Slot))
+	if ssvtypes.AggregateAndProofFork(cd.Version) != ssvtypes.AggregateAndProofFork(slotFork) {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
+	}
+
+	// The aggregate-and-proof must be the duty's: its aggregator must be the duty's validator (SIP #94 §2), whose key
+	// signs it, and its attestation must be of the duty's slot, which the selection proof is for. The beacon node
+	// rejects any other, so the value fails consensus instead of losing the aggregate; an honest leader's is always the
+	// duty's. The selection proof and the aggregate's signature remain the leader's word.
+	aggregatorIndex, data, err := ssvtypes.GetAggregatorIndexAndData(cd)
+	if err != nil {
+		return err
+	}
+	if aggregatorIndex != cd.Duty.ValidatorIndex {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "aggregator index does not match duty validator index")
+	}
+	if data.Slot != cd.Duty.Slot {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "aggregate slot does not match duty slot")
+	}
+	return nil
 }
 
 type syncCommitteeContributionChecker struct {
@@ -332,7 +441,7 @@ func (v *syncCommitteeContributionChecker) CheckValue(value []byte) error {
 // checkValidatorConsensusData decodes and validates a ProposerConsensusData value. On the Gloas
 // proposer path it also decodes the node-side block and returns it (nil otherwise) so callers reuse it
 // instead of decoding the ~MB block a second time. A non-nil runningDutySlot ties the value to the running
-// duty's slot (see NewProposerChecker).
+// duty's slot.
 func checkValidatorConsensusData(
 	value []byte,
 	beaconConfig *networkconfig.Beacon,
@@ -343,63 +452,61 @@ func checkValidatorConsensusData(
 ) (*spectypes.ProposerConsensusData, *gloas.GloasProposalData, error) {
 	cd := &spectypes.ProposerConsensusData{}
 	if err := cd.Decode(value); err != nil {
-		return nil, nil, fmt.Errorf("failed decoding consensus data: %w", err)
+		err = fmt.Errorf("failed decoding consensus data: %w", err)
+		// ssv-spec has an error code for it on the proposer only.
+		if expectedType == spectypes.BNRoleProposer {
+			err = spectypes.WrapError(spectypes.ProposerConsensusDataDecodeErrorCode, err)
+		}
+		return nil, nil, err
 	}
 
-	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance
-	// finish on it: the running duty could then never complete, and operators would sign a block for a slot
-	// they aren't running (SIP #94 §4). Checked first, as ssv-spec's ProposerValueCheckF does.
+	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance finish on
+	// it, and the operators would sign for a duty they aren't running. Checked first, as ssv-spec's ProposerValueCheckF
+	// does (SIP #94 §4); ssv-spec has an error code for it on the proposer only.
 	if runningDutySlot != nil {
 		if want := runningDutySlot(); want != 0 && cd.Duty.Slot != want {
-			return cd, nil, spectypes.NewError(spectypes.ProposerDutySlotMismatchErrorCode, "consensus data duty slot does not match running duty slot")
+			code := spectypes.QBFTValueInvalidErrorCode
+			if expectedType == spectypes.BNRoleProposer {
+				code = spectypes.ProposerDutySlotMismatchErrorCode
+			}
+			return cd, nil, spectypes.NewError(code, "consensus data duty slot does not match running duty slot")
 		}
 	}
 
 	var gloasProposal *gloas.GloasProposalData
 	if cd.Duty.Type == spectypes.BNRoleProposer && beaconConfig.IsGloasAtSlot(cd.Duty.Slot) {
 		// The leader-stamped Version must equal the slot's fork (SIP #94 §4). ssv-spec's ProposerValueCheckF
-		// branches to Gloas on cd.Version, whereas we branch on the slot; without this pin a value on a
+		// accepts only a Gloas Version, whereas we pick the fork from the slot; without this pin a value on a
 		// Gloas slot carrying another Version would be accepted here (slot-based) but rejected there
 		// (version-based), splitting the value check across a mixed cluster. Honest proposers always stamp
 		// Version == the slot's fork. (The reverse, a Gloas Version on a pre-Gloas slot, takes the else
-		// branch and is rejected by GetBlockData's unknown-version error.)
+		// branch and is rejected by PreGloasBlockData's unknown-version error.)
 		if cd.Version != networkconfig.DataVersionGloas {
 			return cd, nil, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "value version does not match slot fork")
 		}
-		// Gloas values are opaque to ValidateConsensusData's GetBlockData path; decode the §4 wrapper here.
+		// Gloas values are opaque to ValidateConsensusData's pre-Gloas decoding; decode the §4 wrapper here.
 		proposal, err := gloas.DecodeGloasProposalData(cd.DataSSZ)
 		if err != nil {
-			return cd, nil, spectypes.WrapError(spectypes.UnmarshalSSZErrorCode, fmt.Errorf("failed decoding gloas proposal data: %w", err))
+			return cd, nil, spectypes.WrapError(spectypes.QBFTValueInvalidErrorCode, fmt.Errorf("failed decoding gloas proposal data: %w", err))
 		}
-		// Pin the block's own slot to the duty slot: the block is signed under block.Slot and slashing
-		// protection keys on it, so a leader that decoupled the two could harvest a signature for another
-		// slot — an equivocation the slashing DB would miss. Also bounds block.Slot to the far-future check.
-		if proposal.Block.Slot != cd.Duty.Slot {
-			return cd, nil, spectypes.NewError(spectypes.ProposerBlockSlotMismatchErrorCode, "gloas block slot does not match duty slot")
-		}
-		// Pin the block's proposer to the duty's validator, whose key every operator signs the block root with: a
-		// leader stamping another index would have the cluster sign a block the beacon node rejects, losing the
-		// slot, so the value fails consensus instead (SIP #94 §4).
-		if proposal.Block.ProposerIndex != cd.Duty.ValidatorIndex {
-			return cd, nil, spectypes.NewError(spectypes.ProposerBlockProposerIndexMismatchErrorCode, "gloas block proposer index does not match duty validator index")
-		}
-		// payload_root MUST be zero iff the bid is not self-build (SIP #94 §4): a self-build value carries
-		// the §6 payload_root every operator derives the envelope to sign from, an external bid carries
-		// none. An honest leader never trips it.
-		if proposal.SelfBuild() == (proposal.PayloadRoot == phase0.Root{}) {
-			return cd, nil, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas payload_root presence does not match self-build bid")
+		// Decoding doesn't bound the block's lists, and the beacon chain rejects a block over any of their limits
+		// (SIP #94 §4), so such a value fails consensus instead of losing the slot.
+		if err := proposal.ValidateListLimits(); err != nil {
+			return cd, nil, spectypes.WrapError(spectypes.QBFTValueInvalidErrorCode, fmt.Errorf("gloas block lists: %w", err))
 		}
 		gloasProposal = proposal
 	} else if err := ssvtypes.ValidateConsensusData(cd); err != nil {
 		return cd, nil, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "invalid value")
 	}
 
-	if expectedType != cd.Duty.Type {
-		return cd, nil, spectypes.NewError(spectypes.WrongBeaconRoleTypeErrorCode, "wrong beacon role type")
-	}
-
+	// The duty is checked in the order of ssv-spec's dutyValueCheck, and the Gloas block and bid after it as in
+	// ProposerValueCheckF, so a value that fails several checks reports the spec's error.
 	if beaconConfig.EstimatedEpochAtSlot(cd.Duty.Slot) > beaconConfig.EstimatedCurrentEpoch()+1 {
 		return cd, nil, spectypes.NewError(spectypes.DutyEpochTooFarFutureErrorCode, "duty epoch is into far future")
+	}
+
+	if expectedType != cd.Duty.Type {
+		return cd, nil, spectypes.NewError(spectypes.WrongBeaconRoleTypeErrorCode, "wrong beacon role type")
 	}
 
 	if !bytes.Equal(validatorPK[:], cd.Duty.PubKey[:]) {
@@ -408,6 +515,36 @@ func checkValidatorConsensusData(
 
 	if validatorIndex != cd.Duty.ValidatorIndex {
 		return cd, nil, spectypes.NewError(spectypes.WrongValidatorIndexErrorCode, "wrong validator index")
+	}
+
+	if gloasProposal != nil {
+		// Pin the block's own slot to the duty slot: the block is signed under block.Slot and slashing
+		// protection keys on it, so a leader that decoupled the two could harvest a signature for another
+		// slot — an equivocation the slashing DB would miss. Also bounds block.Slot to the far-future check.
+		if gloasProposal.Block.Slot != cd.Duty.Slot {
+			return cd, nil, spectypes.NewError(spectypes.ProposerBlockSlotMismatchErrorCode, "gloas block slot does not match duty slot")
+		}
+		// Pin the block's proposer to the duty's validator, whose key every operator signs the block root with: a
+		// leader stamping another index would have the cluster sign a block the beacon node rejects, losing the
+		// slot, so the value fails consensus instead (SIP #94 §4).
+		if gloasProposal.Block.ProposerIndex != cd.Duty.ValidatorIndex {
+			return cd, nil, spectypes.NewError(spectypes.ProposerBlockProposerIndexMismatchErrorCode, "gloas block proposer index does not match duty validator index")
+		}
+		// The bid must be this block's, for its slot and on its parent: the beacon chain rejects any other
+		// (process_execution_payload_bid), so the value fails consensus instead of losing the slot.
+		bid := gloasProposal.Block.Body.SignedExecutionPayloadBid.Message
+		if bid.Slot != gloasProposal.Block.Slot {
+			return cd, nil, spectypes.NewError(spectypes.ProposerBidSlotMismatchErrorCode, "gloas bid slot does not match block slot")
+		}
+		if bid.ParentBlockRoot != gloasProposal.Block.ParentRoot {
+			return cd, nil, spectypes.NewError(spectypes.ProposerBidParentRootMismatchErrorCode, "gloas bid parent block root does not match block parent root")
+		}
+		// payload_root MUST be zero iff the bid is not self-build (SIP #94 §4): a self-build value carries
+		// the §6 payload_root every operator derives the envelope to sign from, an external bid carries
+		// none. An honest leader never trips it.
+		if gloasProposal.SelfBuild() == (gloasProposal.PayloadRoot == phase0.Root{}) {
+			return cd, nil, spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "gloas payload_root presence does not match self-build bid")
+		}
 	}
 
 	return cd, gloasProposal, nil

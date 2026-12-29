@@ -9,6 +9,7 @@ import (
 	"github.com/ssvlabs/ssv/api"
 	exportercore "github.com/ssvlabs/ssv/exporter"
 	"github.com/ssvlabs/ssv/ibft/storage"
+	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
 type PubKeyLengthError struct {
@@ -28,7 +29,7 @@ type DecidedParticipant struct {
 
 func toParticipantResponse(role spectypes.BeaconRole, entry storage.ParticipantsRangeEntry) *DecidedParticipant {
 	response := &DecidedParticipant{
-		Role:      role.String(),
+		Role:      ssvtypes.BeaconRoleToString(role),
 		Slot:      uint64(entry.Slot),
 		PublicKey: hex.EncodeToString(entry.PubKey[:]),
 	}
@@ -103,7 +104,7 @@ type DecidedsRequest struct {
 	// To is the ending slot (inclusive).
 	To uint64 `json:"to" format:"int64" minimum:"0"`
 	// Roles is a comma-separated list of beacon roles to include.
-	Roles api.RoleSlice `json:"roles" swaggertype:"array,string" enums:"ATTESTER,AGGREGATOR,PROPOSER,SYNC_COMMITTEE,SYNC_COMMITTEE_CONTRIBUTION" binding:"required"`
+	Roles api.RoleSlice `json:"roles" swaggertype:"array,string" enums:"ATTESTER,AGGREGATOR,PROPOSER,SYNC_COMMITTEE,SYNC_COMMITTEE_CONTRIBUTION,PTC_ATTESTER,PROPOSER_PREFERENCES" binding:"required"`
 	// PubKeys is a comma-separated list of validator public keys (hex, 96 chars per key).
 	PubKeys api.HexSlice `json:"pubkeys" swaggertype:"array,string" format:"hex" minLength:"96" maxLength:"96" pattern:"^[0-9a-f]{96}$"`
 	// Indices is a comma-separated list of validator indices.

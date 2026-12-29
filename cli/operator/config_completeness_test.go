@@ -34,6 +34,7 @@ func Test_config_defaults_complete(t *testing.T) {
 		"eth2.CommonTimeout", "eth2.LongTimeout", "eth2.ProposalSoftTimeout",
 		"p2p.PubsubMsgCacheTTL", "p2p.PubsubOutQueueSize", "p2p.PubsubValidateThrottle",
 		"p2p.PubsubValidationQueueSize", "ssv.ValidatorOptions.ExperimentalGasLimit",
+		"ssv.ValidatorOptions.ExperimentalGasLimitEPBS",
 	} {
 		intentionallyZero[p] = struct{}{}
 	}
