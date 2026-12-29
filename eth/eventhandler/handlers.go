@@ -164,12 +164,18 @@ func (eh *EventHandler) handleValidatorAdded(
 		return nil, err
 	}
 
-	if err := eh.validateOperators(txn, event.OperatorIds); err != nil {
-		var malformedEventError *MalformedEventError
-		if errors.As(err, &malformedEventError) {
-			logger.Warn("malformed event: invalid operators", zap.Error(err))
-		}
-		return nil, err
+	if err := validateOperators(event.OperatorIds); err != nil {
+		logger.Warn("malformed event: invalid operators", zap.Error(err))
+		return nil, &MalformedEventError{Err: err}
+	}
+
+	operatorsExist, err := eh.nodeStorage.OperatorsExist(txn, event.OperatorIds)
+	if err != nil {
+		return nil, fmt.Errorf("look up operators: %w", err)
+	}
+	if !operatorsExist {
+		logger.Warn("malformed event: not all operators exist")
+		return nil, &MalformedEventError{Err: ErrOperatorDataNotFound}
 	}
 
 	// The layout follows from the length. Which layout the event may use follows from the share PoP

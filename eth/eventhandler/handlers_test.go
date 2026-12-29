@@ -810,7 +810,7 @@ func TestHandleClusterReactivatedShareKeyInUse(t *testing.T) {
 }
 
 // setupValidatorAddedTest returns an event handler running as ops[0] of four new operators, all four
-// registered as validateOperators requires, and their IDs. The event handler has its own copy of the test
+// registered as handleValidatorAdded requires, and their IDs. The event handler has its own copy of the test
 // beacon config, so that advanceEpochs can move its clock.
 func setupValidatorAddedTest(t *testing.T, ctx context.Context) (*EventHandler, []*testOperator, []uint64) {
 	t.Helper()

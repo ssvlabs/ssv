@@ -509,11 +509,18 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 		wantMsgs []string
 	}{
 		{
+			name: "duplicated operator",
+			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
+				event.OperatorIds[len(event.OperatorIds)-1] = event.OperatorIds[len(event.OperatorIds)-2]
+			},
+			wantMsgs: []string{"malformed event: invalid operators"},
+		},
+		{
 			name: "unknown operator",
 			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
 				event.OperatorIds[len(event.OperatorIds)-1] = 99
 			},
-			wantMsgs: []string{"malformed event: invalid operators"},
+			wantMsgs: []string{"malformed event: not all operators exist"},
 		},
 		{
 			name:     "no proofs",
