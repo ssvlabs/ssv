@@ -6,6 +6,7 @@ import (
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 )
@@ -86,4 +87,40 @@ func TestOperatorIDReady(t *testing.T) {
 	data := &registrystorage.OperatorData{ID: 123}
 	store.SetOperatorData(data)
 	assert.True(t, store.OperatorIDReady())
+}
+
+// The operator's ID is reported once it's known: here with its OperatorAdded event, on later starts right away.
+func TestOperatorInfoMetric(t *testing.T) {
+	const newID, knownID = 4242, 4243
+
+	before := reportedOperators(t)
+	store := New(nil)
+	require.Equal(t, before, reportedOperators(t))
+
+	store.SetOperatorData(&registrystorage.OperatorData{ID: newID})
+	require.Equal(t, int64(1), reportedOperators(t)[newID])
+
+	New(&registrystorage.OperatorData{ID: knownID})
+	require.Equal(t, int64(1), reportedOperators(t)[knownID])
+}
+
+// reportedOperators returns the values of the operator info metric by operator ID.
+func reportedOperators(t *testing.T) map[int64]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, pkgTestMetricReader.Collect(t.Context(), &rm))
+	operators := make(map[int64]int64)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			require.Equal(t, "ssv.operator.info", m.Name)
+			gauge, ok := m.Data.(metricdata.Gauge[int64])
+			require.True(t, ok, "%s is not an int64 gauge", m.Name)
+			for _, dp := range gauge.DataPoints {
+				id, ok := dp.Attributes.Value("ssv.operator.id")
+				require.True(t, ok)
+				operators[id.AsInt64()] = dp.Value
+			}
+		}
+	}
+	return operators
 }

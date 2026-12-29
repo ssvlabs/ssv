@@ -74,7 +74,8 @@ func (ods *operatorDataStore) SetOperatorData(od *registrystorage.OperatorData) 
 	}
 }
 
-// setOperatorIDReady marks the operator ID as ready.
+// setOperatorIDReady marks the operator ID as ready and reports it as a metric.
 func (ods *operatorDataStore) setOperatorIDReady() {
 	ods.operatorIDReady = true
+	recordOperatorInfo(ods.operatorData.ID)
 }
