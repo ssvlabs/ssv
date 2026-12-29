@@ -71,6 +71,7 @@
   "ssv.CustomNetwork": "CUSTOM_NETWORK",
   "ssv.Network": "NETWORK",
   "ssv.ValidatorOptions.ExperimentalGasLimit": "EXPERIMENTAL_GAS_LIMIT",
+  "ssv.ValidatorOptions.ExperimentalGasLimitEPBS": "EXPERIMENTAL_GAS_LIMIT_EPBS",
   "ssv.ValidatorOptions.FullNode": "FULLNODE",
   "ssv.ValidatorOptions.HistorySyncBatchSize": "HISTORY_SYNC_BATCH_SIZE",
   "ssv.ValidatorOptions.MetadataUpdateInterval": "METADATA_UPDATE_INTERVAL",
