@@ -32,6 +32,8 @@ func init() {
 	model.NameValidationScheme = model.LegacyValidation // nolint: staticcheck
 }
 
+// Initialize sets up the global logger and the metrics and traces providers. Call it before anything records a
+// metric: until then metrics are dropped.
 func Initialize(ctx context.Context, appName, appVersion string, options ...Option) (shutdown func(context.Context) error, err error) {
 	var (
 		localLogger   = zap.NewNop()
@@ -91,6 +93,7 @@ func Initialize(ctx context.Context, appName, appVersion string, options ...Opti
 
 	shutdownFuncs = append(shutdownFuncs, shutdownFnc)
 	otel.SetMeterProvider(meterProvider)
+	metrics.EmitBaselines(ctx)
 
 	localLogger.
 		With(zap.Bool("traces_enabled", config.traces.enabled)).

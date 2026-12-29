@@ -36,14 +36,10 @@ func newMessageRouterWithMetrics(logger *zap.Logger, droppedCounter metric.Int64
 func routerDropAddOpsByReason() map[string][]metric.AddOption {
 	return map[string][]metric.AddOption{
 		routerDropReasonContextCanceled: {
-			metric.WithAttributeSet(attribute.NewSet(
-				attribute.String("ssv.validator.router.drop_reason", routerDropReasonContextCanceled),
-			)),
+			metric.WithAttributeSet(attribute.NewSet(routerDropReasonAttribute(routerDropReasonContextCanceled))),
 		},
 		routerDropReasonBufferFull: {
-			metric.WithAttributeSet(attribute.NewSet(
-				attribute.String("ssv.validator.router.drop_reason", routerDropReasonBufferFull),
-			)),
+			metric.WithAttributeSet(attribute.NewSet(routerDropReasonAttribute(routerDropReasonBufferFull))),
 		},
 	}
 }
@@ -105,7 +101,7 @@ func (r *messageRouter) recordDrop(ctx context.Context, reason string) {
 	// still records (no silent miss). Adding a new reason should also extend
 	// routerDropAddOpsByReason to keep the hot path zero-alloc.
 	r.droppedCounter.Add(ctx, 1,
-		metric.WithAttributes(attribute.String("ssv.validator.router.drop_reason", reason)),
+		metric.WithAttributes(routerDropReasonAttribute(reason)),
 	)
 }
 

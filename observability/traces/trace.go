@@ -12,7 +12,7 @@ import (
 )
 
 // logger is defined as global var here to keep package API as simple as possible (instead of returning error we log them with this logger in some places)
-var logger *zap.Logger
+var logger = zap.NewNop()
 
 const traceIDByteLen = 16
 

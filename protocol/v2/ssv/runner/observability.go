@@ -168,6 +168,42 @@ var (
 			metric.WithDescription("ahead-of-time Gloas builder-preferences submit calls to the beacon node, by outcome — batch-level, one call per reconstructed auth root")))
 )
 
+func init() {
+	for _, role := range []spectypes.BeaconRole{
+		spectypes.BNRoleAttester,
+		spectypes.BNRoleAggregator,
+		spectypes.BNRoleProposer,
+		spectypes.BNRoleSyncCommittee,
+		spectypes.BNRoleSyncCommitteeContribution,
+		spectypes.BNRolePTCAttester,
+		spectypes.BNRoleProposerPreferences,
+	} {
+		metrics.RegisterBaseline(failedSubmissionCounter, observability.BeaconRoleAttribute(role))
+	}
+
+	// Everything about block proposals is rare, successes included.
+	for _, outcome := range []dutyOutcome{
+		dutyOutcomeSucceeded,
+		dutyOutcomeFailed,
+		dutyOutcomeStuck,
+		dutyOutcomeNoQuorum,
+		dutyOutcomeNotPublished,
+	} {
+		metrics.RegisterBaseline(dutyOutcomeCounter, dutyOutcomeAttributes(spectypes.RoleProposer, outcome)...)
+	}
+	for _, source := range []proposalBuildSource{buildSourceBuilder, buildSourceLocal} {
+		metrics.RegisterBaseline(proposalBuildSourceCounter, observability.BuildSourceAttribute(string(source)))
+	}
+	for _, value := range []bool{true, false} {
+		metrics.RegisterBaseline(envelopeBuildMatchCounter, observability.EnvelopeBuildMatchAttribute(value))
+		metrics.RegisterBaseline(envelopePublishCounter, observability.SubmitOutcomeAttribute(value))
+		metrics.RegisterBaseline(builderPreferencesSubmitCounter, observability.SubmitOutcomeAttribute(value))
+	}
+	metrics.RegisterBaseline(envelopeRevealMissCounter)
+	metrics.RegisterBaseline(requestAuthReconstructionCounter)
+	metrics.RegisterBaseline(requestAuthUnavailableCounter)
+}
+
 func recordSuccessfulSubmission(ctx context.Context, count int64, epoch phase0.Epoch, role spectypes.BeaconRole) {
 	submissions.Record(ctx, count, epoch, role)
 }
@@ -177,11 +213,14 @@ func recordFailedSubmission(ctx context.Context, role spectypes.BeaconRole) {
 }
 
 func recordDutyOutcome(ctx context.Context, role spectypes.RunnerRole, outcome dutyOutcome) {
-	dutyOutcomeCounter.Add(ctx, 1,
-		metric.WithAttributes(
-			observability.RunnerRoleAttribute(role),
-			observability.DutyOutcomeAttribute(string(outcome)),
-		))
+	dutyOutcomeCounter.Add(ctx, 1, metric.WithAttributes(dutyOutcomeAttributes(role, outcome)...))
+}
+
+func dutyOutcomeAttributes(role spectypes.RunnerRole, outcome dutyOutcome) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		observability.RunnerRoleAttribute(role),
+		observability.DutyOutcomeAttribute(string(outcome)),
+	}
 }
 
 // proposalBuildSource is a submitted Gloas proposal's build source: whether the decided bid commits to
@@ -214,11 +253,7 @@ func recordProposalBuildSource(ctx context.Context, source proposalBuildSource) 
 // that is counted by ssv.runner.envelope.publishes. A match that could not be established is not counted
 // either way (see matchProducedEnvelope).
 func recordEnvelopeBuildMatch(ctx context.Context, self bool) {
-	match := "other"
-	if self {
-		match = "self"
-	}
-	envelopeBuildMatchCounter.Add(ctx, 1, metric.WithAttributes(observability.EnvelopeBuildMatchAttribute(match)))
+	envelopeBuildMatchCounter.Add(ctx, 1, metric.WithAttributes(observability.EnvelopeBuildMatchAttribute(self)))
 }
 
 // recordEnvelopePublish counts the builder operator's §6 envelope publish by outcome. It is kept apart from

@@ -31,6 +31,12 @@ const (
 	statusReady   executionClientStatus = "ready"
 )
 
+// bloom cross-check outcomes reported via bloomCheckCounter.
+const (
+	bloomOutcomeRecovery      = "recovery"
+	bloomOutcomeFalsePositive = "false_positive"
+)
+
 var (
 	meter = otel.Meter(observabilityName)
 
@@ -103,6 +109,12 @@ var (
 			observability.InstrumentName(observabilityNamespace, "bloom.checks"),
 			metric.WithDescription("number of bloom cross-check outcomes by type")))
 )
+
+func init() {
+	metrics.RegisterBaseline(multiClientMethodErrorsCounter)
+	metrics.RegisterBaseline(bloomCheckCounter, bloomOutcomeAttribute(bloomOutcomeRecovery))
+	metrics.RegisterBaseline(bloomCheckCounter, bloomOutcomeAttribute(bloomOutcomeFalsePositive))
+}
 
 func recordRequest(
 	ctx context.Context,
@@ -178,13 +190,23 @@ func resetExecutionClientStatusGauge(ctx context.Context, nodeAddr string) {
 	}
 }
 
+// startClientSwitchCounter starts the switch counter at zero for every switch the multi client can make, which
+// is always to the next address in the list (see metrics.RegisterBaseline).
+func startClientSwitchCounter(ctx context.Context, addrs []string) {
+	for i, addr := range addrs {
+		clientSwitchCounter.Add(ctx, 0, clientSwitchAttributes(addr, addrs[(i+1)%len(addrs)]))
+	}
+}
+
 // recordClientSwitch records a client switch event
 func recordClientSwitch(ctx context.Context, fromAddr, toAddr string) {
-	clientSwitchCounter.Add(ctx, 1,
-		metric.WithAttributes(
-			executionClientFromAddrAttribute(fromAddr),
-			executionClientToAddrAttribute(toAddr),
-		),
+	clientSwitchCounter.Add(ctx, 1, clientSwitchAttributes(fromAddr, toAddr))
+}
+
+func clientSwitchAttributes(fromAddr, toAddr string) metric.MeasurementOption {
+	return metric.WithAttributes(
+		executionClientFromAddrAttribute(fromAddr),
+		executionClientToAddrAttribute(toAddr),
 	)
 }
 
@@ -248,9 +270,9 @@ func bloomOutcomeAttribute(outcome string) attribute.KeyValue {
 }
 
 func recordBloomRecovery(ctx context.Context) {
-	bloomCheckCounter.Add(ctx, 1, metric.WithAttributes(bloomOutcomeAttribute("recovery")))
+	bloomCheckCounter.Add(ctx, 1, metric.WithAttributes(bloomOutcomeAttribute(bloomOutcomeRecovery)))
 }
 
 func recordBloomFalsePositive(ctx context.Context) {
-	bloomCheckCounter.Add(ctx, 1, metric.WithAttributes(bloomOutcomeAttribute("false_positive")))
+	bloomCheckCounter.Add(ctx, 1, metric.WithAttributes(bloomOutcomeAttribute(bloomOutcomeFalsePositive)))
 }

@@ -78,6 +78,13 @@ var (
 			metric.WithDescription("seconds since the discv5 socket was last read; -1 until the first read")))
 )
 
+func init() {
+	metrics.RegisterBaseline(unhandledPacketsDroppedCounter)
+	// Peers are skipped for the other reasons all the time.
+	metrics.RegisterBaseline(peerRejectionsCounter, peerSkipReasonAttribute(skipReasonHandlerPanic))
+	metrics.RegisterBaseline(peerRejectionsCounter, peerSkipReasonAttribute(skipReasonFilterPanic))
+}
+
 func recordUnhandledPacketDropped(ctx context.Context) {
 	unhandledPacketsDroppedCounter.Add(ctx, 1)
 }

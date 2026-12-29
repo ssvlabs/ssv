@@ -77,7 +77,12 @@ func BuildSourceAttribute(source string) attribute.KeyValue {
 	return attribute.String("ssv.validator.duty.build_source", source)
 }
 
-func EnvelopeBuildMatchAttribute(match string) attribute.KeyValue {
+// EnvelopeBuildMatchAttribute labels a signed execution-payload envelope by whether this operator built it.
+func EnvelopeBuildMatchAttribute(self bool) attribute.KeyValue {
+	match := "other"
+	if self {
+		match = "self"
+	}
 	return attribute.String("ssv.validator.duty.envelope_build_match", match)
 }
 

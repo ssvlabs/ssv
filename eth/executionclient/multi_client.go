@@ -93,6 +93,8 @@ func NewMulti(ctx context.Context, nodeAddrs []string, contractAddr ethcommon.Ad
 		opt(multiClient)
 	}
 
+	startClientSwitchCounter(ctx, nodeAddrs)
+
 	multiClient.logger.Debug("connecting")
 
 	var connected bool
