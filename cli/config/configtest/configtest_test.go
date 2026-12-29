@@ -11,6 +11,23 @@ import (
 
 // The real configs pass every check, so these tests feed the checks configs that must fail them.
 
+func TestAssertDefaultsComplete(t *testing.T) {
+	cfg := &struct {
+		Seeded   string `yaml:"Seeded" env:"SEEDED"`
+		Zero     int    `yaml:"Zero" env:"ZERO"`
+		Required string `yaml:"Required" env:"REQUIRED" env-required:"true"`
+	}{Seeded: "seeded"}
+
+	AssertDefaultsComplete(t, cfg, []string{"Zero"})
+
+	// One run reports every problem.
+	failures := failuresOf(t, func(t testing.TB) { AssertDefaultsComplete(t, cfg, []string{"Seeded", "Removed"}) })
+	require.Len(t, failures, 3)
+	require.Contains(t, failures[0], "Zero (ZERO) is zero after ApplyDefaults")
+	require.Contains(t, failures[1], `entry "Seeded" now has a default`)
+	require.Contains(t, failures[2], `stale intentionallyZero entry "Removed"`)
+}
+
 func TestAssertEnvNamesGolden(t *testing.T) {
 	type cfg struct {
 		A string `yaml:"A" env:"A"`

@@ -24,6 +24,37 @@ func AssertDefaultsGolden(t testing.TB, goldenPath string, cfg any) {
 	assertGolden(t, goldenPath, cfg, func(d globalcfg.FieldDoc) string { return d.Default })
 }
 
+// AssertDefaultsComplete checks that every env-backed field is non-zero, except the YAML paths in
+// intentionallyZero, which must all still exist and be zero. The caller applies the defaults to cfg
+// first.
+//
+// The golden can't do this, since regenerating it accepts any zero. Here a new field without a
+// default, or a section whose ApplyDefaults isn't wired into the root, forces a deliberate choice:
+// seed the default, or declare the zero intentional. env-required fields are exempt, as cleanenv
+// enforces those.
+func AssertDefaultsComplete(t testing.TB, cfg any, intentionallyZero []string) {
+	t.Helper()
+
+	zeroRendering := map[string]bool{"": true, "0": true, "false": true, "0s": true}
+	zeroByPath := map[string]bool{}
+	for _, d := range envFields(cfg) {
+		isZero := !d.Required && zeroRendering[d.Default]
+		zeroByPath[d.YAMLPath] = isZero
+		if isZero {
+			assert.Truef(t, slices.Contains(intentionallyZero, d.YAMLPath),
+				"%s (%s) is zero after ApplyDefaults and not declared intentional — seed its default in the "+
+					"relevant ApplyDefaults, or add it to intentionallyZero with a rationale", d.YAMLPath, d.EnvName)
+		}
+	}
+
+	for _, p := range intentionallyZero {
+		isZero, ok := zeroByPath[p]
+		if assert.Truef(t, ok, "stale intentionallyZero entry %q — field renamed or removed", p) {
+			assert.Truef(t, isZero, "intentionallyZero entry %q now has a default — remove it from the list", p)
+		}
+	}
+}
+
 // AssertEnvNamesGolden compares the env var name of every env-backed field with the golden file. The
 // names otherwise live only in struct tags, so a typo or rename there would silently stop an
 // operator's env var from applying, and a test that reads the name back from the tag would read the
@@ -37,8 +68,8 @@ func AssertEnvNamesGolden(t testing.TB, goldenPath string, cfg any) {
 }
 
 // AssertEnvNamesMatchCleanenv checks that the names AssertEnvNamesGolden pins are the ones cleanenv
-// reads. Describe works them out on its own, so the two can disagree: it skips a nested struct
-// without a yaml tag, for example, and takes an `env:"A,B"` alias list for one name.
+// reads. globalcfg.Describe works them out on its own, so the two can disagree: it skips a nested
+// struct without a yaml tag, for example, and takes an `env:"A,B"` alias list for one name.
 func AssertEnvNamesMatchCleanenv(t testing.TB, cfg any) {
 	t.Helper()
 
