@@ -30,6 +30,26 @@ func TestAssertEnvNamesGolden(t *testing.T) {
 	require.Contains(t, failures[0], "A_TYPO")
 }
 
+// Regenerating must fail as well, or it would write a golden that is missing a field.
+func TestGoldens_repeatedYAMLPath(t *testing.T) {
+	type section struct {
+		A string `env:"A"`
+		B string `env:"B"`
+	}
+	type cfg struct {
+		Section section `yaml:"section"`
+	}
+	golden := filepath.Join(t.TempDir(), "golden.json")
+
+	t.Setenv("UPDATE_GOLDEN", "1")
+	for _, check := range []func(testing.TB, string, any){AssertDefaultsGolden, AssertEnvNamesGolden} {
+		failures := failuresOf(t, func(t testing.TB) { check(t, golden, &cfg{}) })
+		require.Len(t, failures, 1)
+		require.Contains(t, failures[0], `B has the same YAML path as another env-backed field: "section"`)
+		require.NoFileExists(t, golden)
+	}
+}
+
 func TestAssertEnvNamesMatchCleanenv(t *testing.T) {
 	type section struct {
 		A string `yaml:"A" env:"A"`

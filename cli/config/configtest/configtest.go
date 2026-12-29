@@ -73,6 +73,10 @@ func assertGolden(t testing.TB, goldenPath string, cfg any, column func(globalcf
 
 	snapshot := map[string]string{}
 	for _, d := range envFields(cfg) {
+		// A repeated key would silently drop the earlier field from the golden.
+		_, taken := snapshot[d.YAMLPath]
+		require.Falsef(t, taken, "%s has the same YAML path as another env-backed field: %q (missing yaml tag?)",
+			d.EnvName, d.YAMLPath)
 		snapshot[d.YAMLPath] = column(d)
 	}
 	data, err := json.MarshalIndent(snapshot, "", "  ")

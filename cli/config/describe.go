@@ -10,7 +10,7 @@ import (
 
 // FieldDoc describes a single configurable field for CLI help / documentation output.
 type FieldDoc struct {
-	YAMLPath    string // dotted YAML path, e.g. "p2p.MaxPeers"; empty for the root
+	YAMLPath    string // dotted YAML path, e.g. "p2p.MaxPeers"; a field without a yaml tag has its parent's (empty at the root)
 	EnvName     string // full env var name incl. any inherited env-prefix; empty for nested-struct containers
 	Default     string // the field's current value, formatted for display
 	Description string // env-description tag
