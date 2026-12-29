@@ -12,6 +12,7 @@ import (
 
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
@@ -308,6 +309,27 @@ func TestGetGloasBeaconBlock_FailingNodes(t *testing.T) {
 		require.Equal(t, http.MethodPost, req.Method)
 	}
 	require.Equal(t, want, recordedCLRequests(t, "GetGloasBeaconBlock", recordedBefore))
+}
+
+// GetGloasBeaconBlock checks the parent of the block it uses, and counts the check for the beacon node that
+// produced it.
+func TestGetGloasBeaconBlock_CountsParentCheckPerBeaconNode(t *testing.T) {
+	block := testGloasBlock()
+	block.ParentRoot = phase0.Root{0xAA}
+	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = 5 // a builder's bid comes without its payload
+	failing := newFakeNode(t, produceRoute, mocks.NewResponse(nil, mocks.WithStatusCode(http.StatusMethodNotAllowed)))
+	serving := newFakeNode(t, produceRoute, produceResponse(t, block, false))
+	client := newFakeNodeClient(t, failing, serving)
+	client.headCache.Set(6, block.ParentRoot, ttlcache.NoTTL)
+
+	failingAddr, servingAddr := client.clients[0].Address(), client.clients[1].Address()
+	failingBefore, servingBefore := proposalParentCounts(t, failingAddr), proposalParentCounts(t, servingAddr)
+
+	_, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	require.NoError(t, err)
+
+	require.Empty(t, countedSince(failingBefore, proposalParentCounts(t, failingAddr)))
+	require.Equal(t, map[string]int64{"verify": 1, "match": 1}, countedSince(servingBefore, proposalParentCounts(t, servingAddr)))
 }
 
 // A beacon node that is slow to produce doesn't hold back the block another beacon node already has, even

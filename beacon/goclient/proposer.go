@@ -112,7 +112,11 @@ func (gc *GoClient) GetBeaconBlock(
 	}
 
 	// Verify proposal parent root against cached HeadEvent (observability only).
-	gc.verifyProposalParent(ctx, logger, slot, beaconBlock, clientAddr)
+	if parentRoot, err := beaconBlock.ParentRoot(); err != nil {
+		logger.Warn("failed to get proposal parent root", fields.Slot(slot), zap.Error(err))
+	} else {
+		gc.verifyProposalParent(ctx, logger, slot, parentRoot, clientAddr)
+	}
 
 	// Check and log if fee recipient is missing (for both single and multi-client paths)
 	feeRecipient, err := beaconBlock.FeeRecipient()
@@ -333,7 +337,7 @@ func (gc *GoClient) verifyProposalParent(
 	ctx context.Context,
 	logger *zap.Logger,
 	slot phase0.Slot,
-	proposal *api.VersionedProposal,
+	parentRoot phase0.Root,
 	clientAddr string,
 ) {
 	if slot == 0 {
@@ -342,12 +346,6 @@ func (gc *GoClient) verifyProposalParent(
 
 	clientAttr := metric.WithAttributes(semconv.ServerAddress(clientAddr))
 	proposalParentVerifyCounter.Add(ctx, 1, clientAttr)
-
-	parentRoot, err := proposal.ParentRoot()
-	if err != nil {
-		logger.Warn("failed to get proposal parent root", fields.Slot(slot), zap.Error(err))
-		return
-	}
 
 	// Parent is from slot-1
 	parentSlot := slot - 1

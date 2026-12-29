@@ -46,14 +46,27 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 	copy(opts.RandaoReveal[:], randao)
 	copy(opts.Graffiti[:], graffiti)
 
+	type clientBlock struct {
+		*gloas.ProducedBlock
+		clientAddr string // the beacon node the block comes from
+	}
 	// The requests share opts, which EPBSProposal only reads.
-	return fastestClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (*gloas.ProducedBlock, error) {
+	fastest, err := fastestClientResult(ctx, gc, "GetGloasBeaconBlock", http.MethodPost, func(ctx context.Context, client Client) (clientBlock, error) {
 		resp, err := client.EPBSProposal(ctx, opts)
 		if err != nil {
-			return nil, err
+			return clientBlock{}, err
 		}
-		return producedBlock(resp)
+		block, err := producedBlock(resp)
+		return clientBlock{ProducedBlock: block, clientAddr: client.Address()}, err
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify proposal parent root against cached HeadEvent (observability only).
+	gc.verifyProposalParent(ctx, gc.log, slot, fastest.Block.ParentRoot, fastest.clientAddr)
+
+	return fastest.ProducedBlock, nil
 }
 
 // SubmitGloasBeaconBlock publishes a signed Gloas (ePBS) block to all configured beacon nodes concurrently,
