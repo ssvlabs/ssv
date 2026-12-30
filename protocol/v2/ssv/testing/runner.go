@@ -85,8 +85,10 @@ var ConstructBaseRunner = func(
 	operator := spectestingutils.TestingCommitteeMember(keySet)
 	opSigner := spectestingutils.NewOperatorSigner(keySet, 1)
 
+	// The value check is built before the runner whose running slot it reads.
+	var built runner.Runner
 	valCheck := valueChecker(role, km, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
-		spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey))
+		spectestingutils.TestingValidatorIndex, phase0.BLSPubKey(share.SharePubKey), func() phase0.Slot { return runningSlotOf(built) })
 
 	config := protocoltesting.TestingConfig(logger, keySet)
 	config.ProposerF = func(state *specqbft.State, round specqbft.Round) spectypes.OperatorID {
@@ -114,7 +116,8 @@ var ConstructBaseRunner = func(
 		Signer:         km,
 		OperatorSigner: opSigner,
 	}
-	return newRunner(role, baseOpts, contr, valCheck, []phase0.BLSPubKey{phase0.BLSPubKey(share.SharePubKey)})
+	built, err := newRunner(role, baseOpts, contr, valCheck, []phase0.BLSPubKey{phase0.BLSPubKey(share.SharePubKey)})
+	return built, err
 }
 
 var baseRunnerWithShareMap = func(logger *zap.Logger, role spectypes.RunnerRole, shareMap map[phase0.ValidatorIndex]*spectypes.Share) runner.Runner {
@@ -136,6 +139,8 @@ var ConstructBaseRunnerWithShareMap = func(
 	var opSigner *spectypes.OperatorSigner
 	var valCheck ssv.ValueChecker
 	var contr *controller.Controller
+	// The value check is built before the runner whose running slot it reads.
+	var built runner.Runner
 
 	km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 
@@ -173,7 +178,7 @@ var ConstructBaseRunnerWithShareMap = func(
 		opSigner = spectestingutils.NewOperatorSigner(keySetInstance, committeeMember.OperatorID)
 
 		valCheck = valueChecker(role, km, shareInstance.ValidatorPubKey, shareInstance.ValidatorIndex,
-			phase0.BLSPubKey(shareInstance.SharePubKey))
+			phase0.BLSPubKey(shareInstance.SharePubKey), func() phase0.Slot { return runningSlotOf(built) })
 
 		config := protocoltesting.TestingConfig(logger, keySetInstance)
 		config.ProposerF = func(state *specqbft.State, round specqbft.Round) spectypes.OperatorID {
@@ -198,16 +203,23 @@ var ConstructBaseRunnerWithShareMap = func(
 		Signer:         km,
 		OperatorSigner: opSigner,
 	}
-	return newRunner(role, baseOpts, contr, valCheck, sharePubKeys)
+	built, err := newRunner(role, baseOpts, contr, valCheck, sharePubKeys)
+	return built, err
 }
 
 // valueChecker returns the value checker of the runners that take one. The committee runners build their own.
+//
+// runningDutySlot reports the running slot of the runner built from the check. The sync committee contribution's check
+// binds values to it, as the validator controller wires it. The proposer's and the aggregator's stay unbound: Alan's
+// "consensus decided invalid value" vector gives them a value of another slot than their duty's and expects the
+// validation error, not the slot rule's.
 func valueChecker(
 	role spectypes.RunnerRole,
 	signer ekm.BeaconSigner,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
 	sharePubKey phase0.BLSPubKey,
+	runningDutySlot func() phase0.Slot,
 ) ssv.ValueChecker {
 	beaconConfig := networkconfig.TestNetwork.Beacon
 	switch role {
@@ -216,10 +228,18 @@ func valueChecker(
 	case ssvtypes.RoleAggregator:
 		return ssv.NewAggregatorChecker(beaconConfig, validatorPK, validatorIndex, nil)
 	case ssvtypes.RoleSyncCommitteeContribution:
-		return ssv.NewSyncCommitteeContributionChecker(beaconConfig, validatorPK, validatorIndex, nil)
+		return ssv.NewSyncCommitteeContributionChecker(beaconConfig, validatorPK, validatorIndex, runningDutySlot)
 	default:
 		return nil
 	}
+}
+
+// runningSlotOf is the slot of the duty r is running, and 0 while r is not built or for a runner that reports none.
+func runningSlotOf(r runner.Runner) phase0.Slot {
+	if slotted, ok := r.(interface{ RunningDutySlot() phase0.Slot }); ok {
+		return slotted.RunningDutySlot()
+	}
+	return 0
 }
 
 // newRunner constructs the role's runner from the options both constructors build. The committee runners attest
