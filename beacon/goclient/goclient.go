@@ -486,7 +486,8 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 // errors; with no clients it fails outright.
 //
 // Unlike fastestClientResult it doesn't cancel the submits still in flight: they go on in the background, under
-// ctx, so submit must not read anything the caller changes afterwards.
+// ctx, so submit must not read anything the caller changes afterwards. They end soon even if ctx lives on, as the
+// runner's does: no retry starts after retryUntil, and the common timeout bounds each attempt.
 func (gc *GoClient) fastestClientSubmit(ctx context.Context, routeName string, grace time.Duration, retryUntil time.Time, submit func(ctx context.Context, client Client) error) error {
 	if len(gc.clients) == 0 {
 		return errMultiClient(errors.New("no clients available to submit"), routeName)
