@@ -37,6 +37,7 @@ type slashingProtector interface {
 	IsAttestationSlashable(pubKey phase0.BLSPubKey, attData *phase0.AttestationData) error
 	IsBeaconBlockSlashable(pubKey phase0.BLSPubKey, slot phase0.Slot) error
 	BumpSlashingProtection(pubKey phase0.BLSPubKey) error
+	AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error)
 }
 
 // SlashingProtector manages both the local store for highest attestation/proposal
@@ -103,6 +104,25 @@ func (sp *SlashingProtector) UpdateHighestAttestation(pubKey phase0.BLSPubKey, a
 
 func (sp *SlashingProtector) UpdateHighestProposal(pubKey phase0.BLSPubKey, slot phase0.Slot) error {
 	return sp.protection.UpdateHighestProposal(pubKey[:], slot)
+}
+
+// AttestedAfter reports whether the share has both slashing records and its highest attestation's
+// target is after epoch (see KeyManager.AttestedAfter).
+func (sp *SlashingProtector) AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error) {
+	highestAtt, found, err := sp.signerStore.RetrieveHighestAttestation(pubKey[:])
+	if err != nil {
+		return false, fmt.Errorf("could not retrieve highest attestation: %w", err)
+	}
+	if !found || highestAtt == nil || highestAtt.Target.Epoch <= epoch {
+		return false, nil
+	}
+
+	_, found, err = sp.signerStore.RetrieveHighestProposal(pubKey[:])
+	if err != nil {
+		return false, fmt.Errorf("could not retrieve highest proposal: %w", err)
+	}
+
+	return found, nil
 }
 
 // BumpSlashingProtection raises the share's slashing records to the minimal safe values for the

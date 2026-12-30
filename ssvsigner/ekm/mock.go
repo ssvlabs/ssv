@@ -149,3 +149,8 @@ func (m *MockSlashingProtector) BumpSlashingProtection(pubKey phase0.BLSPubKey) 
 	args := m.Called(pubKey)
 	return args.Error(0)
 }
+
+func (m *MockSlashingProtector) AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error) {
+	args := m.Called(pubKey, epoch)
+	return args.Bool(0), args.Error(1)
+}

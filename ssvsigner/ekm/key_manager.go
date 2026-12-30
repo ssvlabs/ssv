@@ -30,6 +30,11 @@ type KeyManager interface {
 	// such a key.
 	BumpSlashingProtection(pubKey phase0.BLSPubKey) error
 
+	// AttestedAfter reports whether the share's slashing records show an attestation for an epoch after
+	// the given one. A bump looks the same in the records, so it counts too. If either record is missing,
+	// it is false, so that the caller bumps the share, which writes the record.
+	AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error)
+
 	// AddShare registers a validator share (public and encrypted private key) with the key manager.
 	// Implementations must also bump the share's slashing records, with BumpSlashingProtection or
 	// directly under the same lock, so the validator never signs from missing or outdated records.
@@ -42,6 +47,11 @@ type KeyManager interface {
 	// unwraps to a by-value ssvsigner.ShareDecryptionError. Callers use it to classify the failure
 	// as a skippable malformed event; otherwise the failure is fatal and crash-loops registry sync.
 	AddShare(ctx context.Context, encryptedPrivKey []byte, pubKey phase0.BLSPubKey) error
+
+	// RestoreShare is AddShare without the bump, which would keep the validator from attesting for the
+	// current epoch. It is only for a share that this node has attested with since its registration (see
+	// AttestedAfter), whose records are therefore current.
+	RestoreShare(ctx context.Context, encryptedPrivKey []byte, pubKey phase0.BLSPubKey) error
 
 	// RemoveShare unregisters a validator share from the key manager. It keeps the share's slashing
 	// records, so a later re-add of the same share (the same keyshares re-registered, e.g. after a

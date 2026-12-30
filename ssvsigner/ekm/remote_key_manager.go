@@ -91,10 +91,28 @@ func NewRemoteKeyManager(
 	}, nil
 }
 
-// AddShare registers a validator share with the remote service via signerClient.AddValidators
-// and then bumps the share's local slashing records (BumpSlashingProtection). If remote or local
-// operations fail, returns an error.
+// AddShare registers a validator share with the remote service and then bumps the share's local
+// slashing records. If remote or local operations fail, returns an error.
 func (km *RemoteKeyManager) AddShare(
+	ctx context.Context,
+	encryptedPrivKey []byte,
+	pubKey phase0.BLSPubKey,
+) error {
+	// Register the share before bumping its slashing records: a malformed share fails here and leaves
+	// no records, as in LocalKeyManager, which validates first.
+	if err := km.RestoreShare(ctx, encryptedPrivKey, pubKey); err != nil {
+		return err
+	}
+
+	if err := km.BumpSlashingProtection(pubKey); err != nil {
+		return fmt.Errorf("could not bump slashing protection: %w", err)
+	}
+
+	return nil
+}
+
+// RestoreShare is AddShare without the bump (see KeyManager.RestoreShare).
+func (km *RemoteKeyManager) RestoreShare(
 	ctx context.Context,
 	encryptedPrivKey []byte,
 	pubKey phase0.BLSPubKey,
@@ -104,11 +122,8 @@ func (km *RemoteKeyManager) AddShare(
 		PubKey:           pubKey,
 	}
 
-	// Register the share remotely first, then bump slashing protection (below). A malformed share
-	// fails here and returns before the bump, leaving no orphan slashing rows — matching
-	// LocalKeyManager's validate-first order. AddValidators is idempotent, so if the event handler's
-	// transaction is later rolled back the node crashes, re-runs the block, and re-adds the same
-	// share harmlessly.
+	// AddValidators is idempotent, so if the event handler's transaction is later rolled back the
+	// node crashes, re-runs the block, and re-adds the same share harmlessly.
 	statuses, err := km.signerClient.AddValidators(ctx, shareKeys)
 	if err != nil {
 		return fmt.Errorf("add validator: %w", err)
@@ -132,10 +147,6 @@ func (km *RemoteKeyManager) AddShare(
 		default:
 			return fmt.Errorf("unexpected status %s", status)
 		}
-	}
-
-	if err := km.BumpSlashingProtection(pubKey); err != nil {
-		return fmt.Errorf("could not bump slashing protection: %w", err)
 	}
 
 	return nil
@@ -203,6 +214,10 @@ func (km *RemoteKeyManager) BumpSlashingProtection(pubKey phase0.BLSPubKey) erro
 	defer propLock.Unlock()
 
 	return km.slashingProtector.BumpSlashingProtection(pubKey)
+}
+
+func (km *RemoteKeyManager) AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error) {
+	return km.slashingProtector.AttestedAfter(pubKey, epoch)
 }
 
 // SignBeaconObject checks the domain type and, for attestations and blocks, checks and records them

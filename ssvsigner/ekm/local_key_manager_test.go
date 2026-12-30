@@ -465,6 +465,54 @@ func TestRemoveShare(t *testing.T) {
 	})
 }
 
+// TestRestoreShare checks that RestoreShare registers a share and rejects a malformed one like AddShare, but keeps
+// the slashing records, so that the validator can still attest for the current epoch.
+func TestRestoreShare(t *testing.T) {
+	ctx := t.Context()
+	km, store, pk, encShare := newGatedLocalKeyManager(t)
+
+	// The validator last attested in the previous epoch. This undoes the bump of the AddShare above.
+	currentSlot := testBeaconConfig().EstimatedCurrentSlot()
+	currentEpoch := testBeaconConfig().EstimatedEpochAtSlot(currentSlot)
+	attestation := &phase0.AttestationData{
+		Source: &phase0.Checkpoint{Epoch: currentEpoch - 2},
+		Target: &phase0.Checkpoint{Epoch: currentEpoch - 1},
+	}
+	proposal := currentSlot - 10
+	require.NoError(t, store.SaveHighestAttestation(pk[:], attestation))
+	require.NoError(t, store.SaveHighestProposal(pk[:], proposal))
+	require.NoError(t, km.RemoveShare(ctx, pk))
+
+	// The second time, the wallet already has the share.
+	for range 2 {
+		require.NoError(t, km.RestoreShare(ctx, encShare, pk))
+
+		accounts, err := km.ListAccounts()
+		require.NoError(t, err)
+		require.Len(t, accounts, 1)
+
+		gotAttestation, found, err := km.RetrieveHighestAttestation(pk)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, attestation, gotAttestation)
+		gotProposal, found, err := km.RetrieveHighestProposal(pk)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, proposal, gotProposal)
+	}
+
+	currentVote := &phase0.AttestationData{
+		Source: &phase0.Checkpoint{Epoch: currentEpoch - 1},
+		Target: &phase0.Checkpoint{Epoch: currentEpoch},
+	}
+	_, _, err := km.SignBeaconObject(ctx, currentVote, domainFor(spectypes.DomainAttester), pk, currentSlot, spectypes.DomainAttester)
+	require.NoError(t, err)
+
+	err = km.RestoreShare(ctx, []byte("not an encrypted share"), pk)
+	var decErr ssvsigner.ShareDecryptionError
+	require.ErrorAs(t, err, &decErr, "a malformed share must be a ShareDecryptionError so the event is skipped")
+}
+
 // TestShareAccountLookup checks how AddShare and RemoveShare handle the wallet's account lookup.
 // Whichever way the wallet reports a missing account (see isAccountNotFound), RemoveShare must
 // succeed and AddShare must save the share. Any other lookup failure must fail both.

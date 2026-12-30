@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"go.uber.org/zap"
 
@@ -320,7 +322,17 @@ func (eh *EventHandler) handleShareCreation(
 	}
 
 	if share.BelongsToOperator(eh.operatorDataStore.GetOperatorID()) {
-		if err := eh.keyManager.AddShare(ctx, encryptedKey, phase0.BLSPubKey(share.SharePubKey)); err != nil {
+		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
+		attested, err := eh.attestedSince(validatorEvent.Raw, sharePubKey)
+		if err != nil {
+			return nil, err
+		}
+
+		addShare := eh.keyManager.AddShare
+		if attested {
+			addShare = eh.keyManager.RestoreShare
+		}
+		if err := addShare(ctx, encryptedKey, sharePubKey); err != nil {
 			var shareDecryptionError ssvsigner.ShareDecryptionError
 			if errors.As(err, &shareDecryptionError) {
 				return nil, &MalformedEventError{Err: err}
@@ -328,17 +340,9 @@ func (eh *EventHandler) handleShareCreation(
 			return nil, fmt.Errorf("could not add share encrypted key: %w", err)
 		}
 
-		// Set the minimum participation epoch to match slashing protection. The estimated current epoch
-		// is used as the base here because we don't know if another instance of our operator has been
-		// running in the past and potentially signed something conflicting, so we err on the safe side.
-		//
-		// Note: The current epoch can differ from the epoch set in slashing protection
-		// due to the passage of time between saving slashing protection data and setting
-		// the minimum participation epoch.
-		//
-		// If txn gets rolled back, the share will remain updated, however, it's not an issue,
-		// because the node will crash and attempt to sync events again updating the participation epoch.
-		share.SetMinParticipationEpoch(eh.networkConfig.EstimatedCurrentEpoch() + contractParticipationDelay)
+		if !attested {
+			eh.delayParticipation(share)
+		}
 	}
 
 	// Save share to DB.
@@ -347,6 +351,31 @@ func (eh *EventHandler) handleShareCreation(
 	}
 
 	return share, nil
+}
+
+// attestedSince reports whether the share's slashing records show an attestation for a later epoch than the
+// event's. If so, the node was already running the validator and is only syncing the registry again. It can go on
+// from those records, as after a restart. A bump and a delay would make the validator miss the current epoch.
+//
+// An event whose block time is unknown (see executionclient.BlockTimestampFillWindow) counts as new.
+func (eh *EventHandler) attestedSince(event ethtypes.Log, sharePubKey phase0.BLSPubKey) (bool, error) {
+	blockTime := time.Unix(int64(event.BlockTimestamp), 0) // #nosec G115 -- an overflow lands before genesis
+	// Without a block time, this is 1970. EstimatedEpochAtTime panics on times before genesis.
+	if blockTime.Before(eh.networkConfig.GenesisTime) {
+		return false, nil
+	}
+
+	attested, err := eh.keyManager.AttestedAfter(sharePubKey, eh.networkConfig.EstimatedEpochAtTime(blockTime))
+	if err != nil {
+		return false, fmt.Errorf("could not check if the share attested since the event: %w", err)
+	}
+	return attested, nil
+}
+
+// delayParticipation keeps the validator from attesting in the current epoch, for which its bumped slashing
+// protection refuses to sign: another instance of our operator may have attested with the share already.
+func (eh *EventHandler) delayParticipation(share *ssvtypes.SSVShare) {
+	share.SetMinParticipationEpoch(eh.networkConfig.EstimatedCurrentEpoch() + contractParticipationDelay)
 }
 
 func (eh *EventHandler) validatorAddedEventToShare(
@@ -589,28 +618,29 @@ func (eh *EventHandler) handleClusterReactivated(txn basedb.Txn, event *contract
 	}
 	inUse := eh.validatorsUsingShareKeys(eh.operatorDataStore.GetOperatorID(), sharePubKeys, attestingElsewhere)
 
-	// bump slashing protection for operator reactivated validators
+	// bump slashing protection for operator reactivated validators, unless the node has run them since
 	for _, share := range toReactivate {
 		if other, found := inUse[string(share.SharePubKey)]; found {
 			logger.Warn("share public key is used by another attesting validator, not bumping its slashing protection",
 				fields.Validator(share.ValidatorPubKey[:]),
 				zap.String("share_pubkey", hex.EncodeToString(share.SharePubKey)),
 				zap.String("other_validator_pubkey", hex.EncodeToString(other.ValidatorPubKey[:])))
-		} else if err := eh.keyManager.BumpSlashingProtection(phase0.BLSPubKey(share.SharePubKey)); err != nil {
-			return nil, fmt.Errorf("could not bump slashing protection: %w", err)
+			eh.delayParticipation(share)
+			continue
 		}
 
-		// Set the minimum participation epoch to match slashing protection. The estimated current epoch
-		// is used as the base here because we don't know if another instance of our operator has been
-		// running in the past and potentially signed something conflicting, so we err on the safe side.
-		//
-		// Note: The current epoch can differ from the epoch set in slashing protection
-		// due to the passage of time between saving slashing protection data and setting
-		// the minimum participation epoch.
-		//
-		// If txn gets rolled back, the share will remain updated, however, it's not an issue,
-		// because the node will crash and attempt to sync events again updating the participation epoch.
-		share.SetMinParticipationEpoch(eh.networkConfig.EstimatedCurrentEpoch() + contractParticipationDelay)
+		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
+		attested, err := eh.attestedSince(event.Raw, sharePubKey)
+		if err != nil {
+			return nil, err
+		}
+		if attested {
+			continue
+		}
+		if err := eh.keyManager.BumpSlashingProtection(sharePubKey); err != nil {
+			return nil, fmt.Errorf("could not bump slashing protection: %w", err)
+		}
+		eh.delayParticipation(share)
 	}
 
 	if len(enabledPubKeys) > 0 {

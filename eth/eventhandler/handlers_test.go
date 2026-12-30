@@ -816,9 +816,21 @@ func setupValidatorAddedTestWithNetwork(t *testing.T, ctx context.Context, netCf
 
 	eh, _, err := setupEventHandler(t, ctx, zaptest.NewLogger(t), netCfg, ops[0], true)
 	require.NoError(t, err)
+	saveOperators(t, eh, ops)
 
 	operatorIDs := make([]uint64, len(ops))
 	for i, op := range ops {
+		operatorIDs[i] = op.id
+	}
+
+	return eh, ops, operatorIDs
+}
+
+// saveOperators registers ops in the event handler's storage.
+func saveOperators(t *testing.T, eh *EventHandler, ops []*testOperator) {
+	t.Helper()
+
+	for _, op := range ops {
 		pubKey, err := op.privateKey.Public().Base64()
 		require.NoError(t, err)
 		_, err = eh.nodeStorage.SaveOperatorData(nil, &registrystorage.OperatorData{
@@ -827,10 +839,7 @@ func setupValidatorAddedTestWithNetwork(t *testing.T, ctx context.Context, netCf
 			OwnerAddress: testAddr,
 		})
 		require.NoError(t, err)
-		operatorIDs[i] = op.id
 	}
-
-	return eh, ops, operatorIDs
 }
 
 // validatorAddedEvent returns the ValidatorAdded event of owner's registration of vd on ops at nonce.

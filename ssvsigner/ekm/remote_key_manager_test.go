@@ -84,6 +84,41 @@ func (s *RemoteKeyManagerTestSuite) TestRemoteKeyManagerWithMockedOperatorKey() 
 	mockSlashingProtector.AssertExpectations(s.T())
 }
 
+// TestRestoreShare checks that RestoreShare registers the share with the remote signer and returns its errors like
+// AddShare, but keeps the slashing records: the slashing protector mock expects no call.
+func (s *RemoteKeyManagerTestSuite) TestRestoreShare() {
+	mockSlashingProtector := &MockSlashingProtector{}
+
+	rm := &RemoteKeyManager{
+		logger:            s.logger,
+		beaconConfig:      testNetCfg,
+		genesisRoot:       testNetCfg.GenesisValidatorsRoot,
+		signerClient:      s.client,
+		getOperatorId:     func() spectypes.OperatorID { return 1 },
+		operatorPubKey:    &MockOperatorPublicKey{},
+		slashingProtector: mockSlashingProtector,
+		signLocks:         map[signKey]*sync.RWMutex{},
+	}
+
+	pubKey := phase0.BLSPubKey{1, 2, 3}
+	encShare := []byte("encrypted_share_data")
+	shareKeys := ssvsigner.ShareKeys{PubKey: pubKey, EncryptedPrivKey: encShare}
+
+	// The signer usually still has the key when the node syncs the registry again.
+	for _, status := range []web3signer.Status{web3signer.StatusDuplicated, web3signer.StatusImported} {
+		s.client.On("AddValidators", mock.Anything, shareKeys).Return([]web3signer.Status{status}, nil).Once()
+		s.NoError(rm.RestoreShare(s.T().Context(), encShare, pubKey))
+	}
+
+	s.client.On("AddValidators", mock.Anything, shareKeys).
+		Return(nil, ssvsigner.ShareDecryptionError{Err: errors.New("malformed share")}).Once()
+	var decErr ssvsigner.ShareDecryptionError
+	s.ErrorAs(rm.RestoreShare(s.T().Context(), encShare, pubKey), &decErr)
+
+	s.client.AssertExpectations(s.T())
+	mockSlashingProtector.AssertExpectations(s.T())
+}
+
 func (s *RemoteKeyManagerTestSuite) TestRemoveShareWithMockedOperatorKey() {
 	mockSlashingProtector := &MockSlashingProtector{}
 

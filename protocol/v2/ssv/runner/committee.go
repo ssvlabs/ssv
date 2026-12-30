@@ -413,13 +413,14 @@ func (r *CommitteeRunner) ProcessConsensus(ctx context.Context, logger *zap.Logg
 		return ErrNoValidDutiesToExecute
 	}
 
-	// Avoid sending an empty message if all attester duties were blocked due to Doppelganger protection
-	// and no sync committee duties exist.
+	// Avoid sending an empty message if all attester duties were blocked by Doppelganger or slashing
+	// protection and no sync committee duties exist.
 	//
-	// We do not mark the state as finished here because post-consensus messages must still be processed,
-	// allowing validators to be marked as safe once sufficient consensus is reached.
+	// We do not mark the state as finished here because post-consensus messages must still be processed: once the
+	// other operators' messages reach a quorum, Doppelganger protection marks the validators as safe, and this
+	// operator submits the attestations.
 	if totalAttestations == blockedAttestations && totalSyncCommittee == 0 {
-		const eventMsg = "Skipping message broadcast: all attester duties blocked by Doppelganger protection, no sync committee duties."
+		const eventMsg = "Skipping message broadcast: all attester duties blocked by Doppelganger or slashing protection, no sync committee duties."
 		span.AddEvent(eventMsg)
 		logger.Debug(eventMsg,
 			zap.Uint32("attester_duties", totalAttestations),
@@ -487,6 +488,19 @@ func (r *CommitteeRunner) signAttesterDuty(
 	}
 
 	attestationData := constructAttestationData(beaconVote, validatorDuty, version, gloasAttestationIndex)
+
+	share, ok := r.GetShares()[validatorDuty.ValidatorIndex]
+	if !ok {
+		return false, nil, fmt.Errorf("unknown validator index %d", validatorDuty.ValidatorIndex)
+	}
+	// Signing checks this too, but its error would cost the whole committee the message.
+	if err := r.signer.IsAttestationSlashable(phase0.BLSPubKey(share.SharePubKey), attestationData); err != nil {
+		const eventMsg = "signing not permitted due to slashing protection"
+		span.AddEvent(eventMsg)
+		logger.Warn(eventMsg, fields.ValidatorIndex(validatorDuty.ValidatorIndex), zap.Error(err))
+
+		return true, nil, nil
+	}
 
 	span.AddEvent("signing beacon object")
 	partialMsg, err := signBeaconObject(
@@ -1142,6 +1156,8 @@ func (r *CommitteeRunner) executeDuty(ctx context.Context, logger *zap.Logger, d
 	logger.Debug(attestationDataFetchedEvent, fields.Took(time.Since(start)))
 	span.AddEvent(attestationDataFetchedEvent)
 
+	attesters := r.nonSlashableAttesters(attData)
+
 	// On Gloas slots the consensus value is a GloasBeaconVote carrying the BN-supplied attestation
 	// index (SIP #94 §2); before Gloas it is a PreGloasBeaconVote. Both implement spectypes.Encoder, so
 	// the QBFT plumbing is identical — only the value type and its checker differ.
@@ -1160,7 +1176,7 @@ func (r *CommitteeRunner) executeDuty(ctx context.Context, logger *zap.Logger, d
 		if root, ok := r.GetBeaconNode().HeadRootAtSlot(slot); ok {
 			sameSlotBlockRoot = &root
 		}
-		r.ValCheck = ssv.NewGloasVoteChecker(r.signer, slot, r.attestingValidators, gloasVote, sameSlotBlockRoot)
+		r.ValCheck = ssv.NewGloasVoteChecker(r.signer, slot, attesters, gloasVote, sameSlotBlockRoot)
 		logger.Debug("built gloas attestation vote",
 			fields.Slot(slot),
 			zap.Uint64("payload_status_index", uint64(attData.Index)))
@@ -1171,7 +1187,7 @@ func (r *CommitteeRunner) executeDuty(ctx context.Context, logger *zap.Logger, d
 			Target:    attData.Target,
 		}
 		input = vote
-		r.ValCheck = ssv.NewVoteChecker(r.signer, slot, r.attestingValidators, vote)
+		r.ValCheck = ssv.NewVoteChecker(r.signer, slot, attesters, vote)
 	}
 
 	r.measurements.StartConsensus()
@@ -1180,6 +1196,20 @@ func (r *CommitteeRunner) executeDuty(ctx context.Context, logger *zap.Logger, d
 	}
 
 	return nil
+}
+
+// nonSlashableAttesters returns the attestingValidators that slashing protection lets vote for attData. It refuses
+// one registered in the current epoch, for example.
+//
+// The vote checkers reject a value that is slashable for any of their validators, so a refused one would cost the
+// whole committee the duty, sync committee messages included. It is left out here and in signAttesterDuty instead.
+//
+// The result holds for every value the checkers accept: slashing protection compares only the source and target
+// epochs, and those must match attData's.
+func (r *CommitteeRunner) nonSlashableAttesters(attData *phase0.AttestationData) []phase0.BLSPubKey {
+	return slices.DeleteFunc(slices.Clone(r.attestingValidators), func(sharePubKey phase0.BLSPubKey) bool {
+		return r.signer.IsAttestationSlashable(sharePubKey, attData) != nil
+	})
 }
 
 func (r *CommitteeRunner) GetSigner() ekm.BeaconSigner {

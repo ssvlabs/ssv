@@ -237,6 +237,63 @@ func TestBumpSlashingProtection_ExcludesSigning(t *testing.T) {
 	}
 }
 
+// TestAttestedAfter checks how both key managers read a share's records: it attested after the epoch only if its
+// record's target is a later one, and never if either record is missing.
+func TestAttestedAfter(t *testing.T) {
+	const epoch = phase0.Epoch(100)
+	tests := []struct {
+		name string
+		// target is the attestation record's target epoch, 0 for no record.
+		target phase0.Epoch
+		// noProposal leaves the share without a proposal record.
+		noProposal bool
+		want       bool
+	}{
+		{name: "no attestation record"},
+		{name: "attested before the epoch", target: epoch - 1},
+		{name: "attested for the epoch", target: epoch},
+		{name: "attested after the epoch", target: epoch + 1, want: true},
+		{name: "attested after the epoch, no proposal record", target: epoch + 1, noProposal: true},
+	}
+
+	local, localStore, _, _ := newGatedLocalKeyManager(t)
+	remote, remoteStore, _, _ := newGatedRemoteKeyManager(t)
+	for _, km := range []struct {
+		name string
+		KeyManager
+		store Storage
+	}{
+		{name: "local", KeyManager: local, store: localStore},
+		{name: "remote", KeyManager: remote, store: remoteStore},
+	} {
+		for i, tc := range tests {
+			t.Run(km.name+"/"+tc.name, func(t *testing.T) {
+				pk := phase0.BLSPubKey{0xff, byte(i)}
+				if tc.target != 0 {
+					require.NoError(t, km.store.SaveHighestAttestation(pk[:], &phase0.AttestationData{
+						Source: &phase0.Checkpoint{Epoch: tc.target - 1},
+						Target: &phase0.Checkpoint{Epoch: tc.target},
+					}))
+				}
+				if !tc.noProposal {
+					require.NoError(t, km.store.SaveHighestProposal(pk[:], 1))
+				}
+
+				attested, err := km.AttestedAfter(pk, epoch)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, attested)
+			})
+		}
+	}
+
+	t.Run("unreadable record", func(t *testing.T) {
+		store, readErr := newFailingStorageForTest(t)
+		sp := NewSlashingProtector(testLogger(t), testBeaconConfig(), store, slashingprotection.NewNormalProtection(store))
+		_, err := sp.AttestedAfter(phase0.BLSPubKey{1}, epoch)
+		require.ErrorIs(t, err, readErr)
+	})
+}
+
 // requireBumpExcludesSigning runs bump, which must bump km's records for pk, and parks it right
 // after it reads a stale record. It signs in that window and releases the bump. Then the record
 // must hold what was signed, and a second, different object for the same target epoch or slot

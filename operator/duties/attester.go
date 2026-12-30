@@ -476,20 +476,14 @@ func (h *AttesterHandler) toSpecDuty(duty *eth2apiv1.AttesterDuty, role spectype
 
 func (h *AttesterHandler) shouldExecute(duty *eth2apiv1.AttesterDuty) bool {
 	currentSlot := h.netCfg.EstimatedCurrentSlot()
-	currentEpoch := h.netCfg.EstimatedEpochAtSlot(currentSlot)
 
-	v, exists := h.validatorProvider.Validator(duty.PubKey[:])
+	share, exists := h.validatorProvider.Validator(duty.PubKey[:])
 	if !exists {
 		h.logger.Warn("validator not found", fields.Validator(duty.PubKey[:]))
 		return false
 	}
 
-	if v.MinParticipationEpoch() > currentEpoch {
-		h.logger.Debug("validator not yet participating",
-			fields.Validator(duty.PubKey[:]),
-			zap.Uint64("min_participation_epoch", uint64(v.MinParticipationEpoch())),
-			zap.Uint64("current_epoch", uint64(currentEpoch)),
-		)
+	if !h.canParticipate(share, currentSlot) {
 		return false
 	}
 
