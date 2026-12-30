@@ -657,6 +657,43 @@ func TestHandleValidatorRemovedKeepsSlashingProtection(t *testing.T) {
 	}
 }
 
+// TestHandleClusterEventsReplaceShares checks that liquidating and reactivating a cluster replaces its stored shares
+// instead of changing them, since duty handlers may be reading them at that moment.
+func TestHandleClusterEventsReplaceShares(t *testing.T) {
+	ctx := t.Context()
+	eh, ops, operatorIDs := setupValidatorAddedTest(t, ctx)
+	validatorData, err := createNewValidator(ops)
+	require.NoError(t, err)
+
+	txn := eh.nodeStorage.Begin()
+	defer txn.Discard()
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, validatorData, ops, testAddr, 0))
+	require.NoError(t, err)
+
+	storedShare := func() *ssvtypes.SSVShare {
+		share, found := eh.nodeStorage.Shares().Get(txn, validatorData.masterPubKey.Serialize())
+		require.True(t, found)
+		return share
+	}
+
+	registered := storedShare()
+	_, err = eh.handleClusterLiquidated(txn, &contract.ContractClusterLiquidated{Owner: testAddr, OperatorIds: operatorIDs})
+	require.NoError(t, err)
+	liquidated := storedShare()
+	require.True(t, liquidated.Liquidated)
+	require.False(t, registered.Liquidated)
+
+	toReactivate, err := eh.handleClusterReactivated(txn, &contract.ContractClusterReactivated{Owner: testAddr, OperatorIds: operatorIDs})
+	require.NoError(t, err)
+	reactivated := storedShare()
+	require.False(t, reactivated.Liquidated)
+	require.True(t, liquidated.Liquidated)
+
+	// The validator must be started with the stored share, the one that metadata updates change.
+	require.Len(t, toReactivate, 1)
+	require.Same(t, reactivated, toReactivate[0])
+}
+
 // TestHandleClusterReactivatedShareKeyInUse stores two validators whose shares for this operator use the same
 // key, as earlier versions could, and reactivates the second one's cluster. The reactivation must leave the key's
 // slashing protection as it was while the first validator attests outside that cluster, so that it doesn't skip

@@ -2,7 +2,9 @@ package types
 
 import (
 	"encoding/hex"
+	"reflect"
 	"testing"
+	"time"
 
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -23,6 +25,38 @@ func TestSSVShare_BelongsToOperator(t *testing.T) {
 
 	require.True(t, metadata.BelongsToOperator(1))
 	require.False(t, metadata.BelongsToOperator(2))
+}
+
+func TestSSVShare_Copy(t *testing.T) {
+	share := &SSVShare{
+		Share: spectypes.Share{
+			ValidatorIndex: 1,
+			Committee:      []*spectypes.ShareMember{{Signer: 1}, {Signer: 2}, {Signer: 3}, {Signer: 4}},
+		},
+		Status:                    eth2apiv1.ValidatorStateActiveOngoing,
+		ActivationEpoch:           2,
+		ExitEpoch:                 3,
+		OwnerAddress:              [20]byte{4},
+		Liquidated:                true,
+		BeaconMetadataLastUpdated: time.Now(),
+	}
+	share.SetMinParticipationEpoch(5)
+	// The share caches these on first use.
+	share.CommitteeID()
+	share.BooleCommitteeSubnet()
+	share.AlanCommitteeSubnet()
+
+	// Without this, Copy could miss a field that is added later.
+	fields := reflect.ValueOf(share).Elem()
+	for i := range fields.NumField() {
+		require.False(t, fields.Field(i).IsZero(), "field %s is not set", fields.Type().Field(i).Name)
+	}
+
+	copied := share.Copy()
+	require.Equal(t, share, copied)
+
+	copied.Liquidated = false
+	require.True(t, share.Liquidated)
 }
 
 func TestSSVShare_ComputeClusterIDHash(t *testing.T) {

@@ -489,6 +489,10 @@ func (m *mockShares) Save(_ basedb.ReadWriter, _ ...*types.SSVShare) error {
 	return nil
 }
 
+func (m *mockShares) SetLiquidated(_ basedb.ReadWriter, _ bool, _ ...storage.SharesFilter) ([]*types.SSVShare, error) {
+	return nil, nil
+}
+
 func (m *mockShares) Delete(_ basedb.ReadWriter, _ []byte) error {
 	return nil
 }

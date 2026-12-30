@@ -747,24 +747,18 @@ func (eh *EventHandler) processClusterEvent(
 	toLiquidate bool,
 ) ([]*ssvtypes.SSVShare, []string, error) {
 	clusterID := ssvtypes.ComputeClusterIDHash(owner, operatorIDs)
-	shares := eh.nodeStorage.Shares().List(txn, registrystorage.ByClusterIDHash(clusterID))
-	toUpdate := make([]*ssvtypes.SSVShare, 0, len(shares))
+	shares, err := eh.nodeStorage.Shares().SetLiquidated(txn, toLiquidate, registrystorage.ByClusterIDHash(clusterID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not save validator shares: %w", err)
+	}
+
 	var operatorShares []*ssvtypes.SSVShare
 	var operatorValidatorPubKeys []string
 
 	for _, share := range shares {
-		share.Liquidated = toLiquidate
-		toUpdate = append(toUpdate, share)
-
 		if isOperatorShare := share.BelongsToOperator(eh.operatorDataStore.GetOperatorID()); isOperatorShare {
 			operatorShares = append(operatorShares, share)
 			operatorValidatorPubKeys = append(operatorValidatorPubKeys, hex.EncodeToString(share.ValidatorPubKey[:]))
-		}
-	}
-
-	if len(toUpdate) > 0 {
-		if err := eh.nodeStorage.Shares().Save(txn, toUpdate...); err != nil {
-			return nil, nil, fmt.Errorf("could not save validator shares: %w", err)
 		}
 	}
 

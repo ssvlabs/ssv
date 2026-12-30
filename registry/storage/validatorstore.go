@@ -217,7 +217,7 @@ func (c *validatorStore) OperatorValidators(id spectypes.OperatorID) []*types.SS
 	defer c.mu.RUnlock()
 
 	if data, ok := c.byOperatorID[id]; ok {
-		return data.shares
+		return slices.Clone(data.shares) // updates and removals change data.shares in place
 	}
 	return nil
 }

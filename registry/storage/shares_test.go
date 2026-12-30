@@ -214,6 +214,82 @@ func TestSharesStorage(t *testing.T) {
 	})
 }
 
+func TestSharesStorage_SetLiquidated(t *testing.T) {
+	testWithStorageReopen(t, func(t *testing.T, storage *testStorage, reopen func(t *testing.T)) {
+		share := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+		otherCluster := fakeParticipatingShare(2, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+		otherCluster.OwnerAddress = common.Address{1}
+		require.NoError(t, storage.Shares.Save(nil, share, otherCluster))
+
+		inCluster := ByClusterIDHash(ssvtypes.ComputeClusterIDHash(share.OwnerAddress, share.OperatorIDs()))
+		updated, err := storage.Shares.SetLiquidated(nil, true, inCluster)
+		require.NoError(t, err)
+
+		require.False(t, share.Liquidated, "a share that others may be reading must not change")
+		want := share.Copy()
+		want.Liquidated = true
+		require.Equal(t, []*ssvtypes.SSVShare{want}, updated)
+
+		// The updated share must have replaced the old one everywhere.
+		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		require.Same(t, updated[0], stored)
+		stored, found = storage.ValidatorStore.ValidatorByIndex(share.ValidatorIndex)
+		require.True(t, found)
+		require.Same(t, updated[0], stored)
+		committee, found := storage.ValidatorStore.Committee(share.CommitteeID())
+		require.True(t, found)
+		require.ElementsMatch(t, []*ssvtypes.SSVShare{updated[0], otherCluster}, committee.Shares)
+		require.ElementsMatch(t, []*ssvtypes.SSVShare{updated[0], otherCluster}, storage.ValidatorStore.OperatorValidators(1))
+
+		reopen(t)
+
+		stored, found = storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		require.True(t, stored.Liquidated)
+		stored, found = storage.Shares.Get(nil, otherCluster.ValidatorPubKey[:])
+		require.True(t, found)
+		require.False(t, stored.Liquidated)
+
+		updated, err = storage.Shares.SetLiquidated(nil, false, ByClusterIDHash([]byte("no such cluster")))
+		require.NoError(t, err)
+		require.Empty(t, updated)
+	})
+}
+
+// A cluster event and a metadata update of the same share, handled at the same time, must both take effect.
+func TestSharesStorage_SetLiquidatedDuringMetadataUpdate(t *testing.T) {
+	storage, err := newTestStorage(log.TestLogger(t))
+	require.NoError(t, err)
+	defer storage.Close()
+
+	share := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+	require.NoError(t, storage.Shares.Save(nil, share))
+
+	for i := range 100 {
+		liquidated := i%2 == 0
+		metadata := share.BeaconMetadata()
+		metadata.ActivationEpoch = phase0.Epoch(i) // #nosec G115 -- test value
+
+		var wg sync.WaitGroup
+		var liquidateErr, updateErr error
+		wg.Go(func() {
+			_, liquidateErr = storage.Shares.SetLiquidated(nil, liquidated)
+		})
+		wg.Go(func() {
+			_, updateErr = storage.Shares.UpdateValidatorsMetadata(beaconprotocol.ValidatorMetadataMap{share.ValidatorPubKey: metadata})
+		})
+		wg.Wait()
+		require.NoError(t, liquidateErr)
+		require.NoError(t, updateErr)
+
+		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		require.Equal(t, liquidated, stored.Liquidated)
+		require.Equal(t, metadata.ActivationEpoch, stored.ActivationEpoch)
+	}
+}
+
 func TestValidatorPubkeysToIndicesMapping(t *testing.T) {
 	logger := log.TestLogger(t)
 	storage, err := newTestStorage(logger)
