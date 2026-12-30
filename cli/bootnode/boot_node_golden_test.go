@@ -1,14 +1,10 @@
 package bootnode
 
 import (
-	"encoding/json"
-	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
-	globalcfg "github.com/ssvlabs/ssv/cli/config"
+	"github.com/ssvlabs/ssv/cli/config/configtest"
 )
 
 // Test_config_defaults_golden is the bootnode half of the defaults backward-compatibility guard.
@@ -18,38 +14,27 @@ import (
 //
 // Regenerate intentionally with:
 //
-//	UPDATE_GOLDEN=1 go test ./cli/bootnode -run Test_config_defaults_golden
+//	UPDATE_GOLDEN=1 go test ./cli/bootnode -run _golden
 func Test_config_defaults_golden(t *testing.T) {
 	var c config
 	c.ApplyDefaults()
 
-	assertDefaultsGolden(t, filepath.Join("testdata", "defaults.golden.json"), &c)
+	configtest.AssertDefaultsGolden(t, filepath.Join("testdata", "defaults.golden.json"), &c)
 }
 
-// assertDefaultsGolden snapshots the env-backed scalar fields of a config (via the shared describer)
-// and compares them to the committed golden, or rewrites the golden when UPDATE_GOLDEN is set. Kept
-// self-contained so cli/operator and cli/bootnode stay independent packages.
-func assertDefaultsGolden(t *testing.T, goldenPath string, cfg any) {
-	t.Helper()
+// Test_config_envNames_golden pins the bootnode's env var names.
+//
+// Regenerate intentionally, only when an env var is deliberately added or renamed, with:
+//
+//	UPDATE_GOLDEN=1 go test ./cli/bootnode -run _golden
+func Test_config_envNames_golden(t *testing.T) {
+	configtest.AssertEnvNamesGolden(t, filepath.Join("testdata", "envnames.golden.json"), &config{})
+}
 
-	snapshot := map[string]string{}
-	for _, d := range globalcfg.Describe(cfg) {
-		if d.EnvName != "" { // skip nested-struct container rows
-			snapshot[d.YAMLPath] = d.Default
-		}
-	}
-	data, err := json.MarshalIndent(snapshot, "", "  ")
-	require.NoError(t, err)
-	data = append(data, '\n')
+func Test_config_envNames_matchCleanenv(t *testing.T) {
+	configtest.AssertEnvNamesMatchCleanenv(t, &config{})
+}
 
-	if os.Getenv("UPDATE_GOLDEN") != "" {
-		require.NoError(t, os.MkdirAll(filepath.Dir(goldenPath), 0o755))
-		require.NoError(t, os.WriteFile(goldenPath, data, 0o644))
-		t.Logf("wrote golden %s", goldenPath)
-		return
-	}
-
-	want, err := os.ReadFile(goldenPath)
-	require.NoError(t, err, "missing golden file; regenerate with UPDATE_GOLDEN=1")
-	require.JSONEq(t, string(want), string(data))
+func Test_config_fields_wellFormed(t *testing.T) {
+	configtest.AssertFieldsWellFormed(t, &config{})
 }
