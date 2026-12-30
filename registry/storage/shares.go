@@ -63,6 +63,10 @@ type Shares interface {
 	// them. It stores changed copies, because others may be reading the shares that were stored so far.
 	SetLiquidated(txn basedb.ReadWriter, liquidated bool, filters ...SharesFilter) ([]*types.SSVShare, error)
 
+	// SetMinParticipationEpoch sets the participation epoch of the share for the given public key and returns the
+	// share. It stores a changed copy too.
+	SetMinParticipationEpoch(txn basedb.ReadWriter, pubKey []byte, epoch phase0.Epoch) (*types.SSVShare, error)
+
 	// Delete deletes the share for the given public key.
 	Delete(txn basedb.ReadWriter, pubKey []byte) error
 
@@ -79,7 +83,8 @@ type sharesStorage struct {
 	shares         map[string]*types.SSVShare
 	validatorStore *validatorStore
 	// storageMtx serializes access to the database in order to avoid
-	// re-creation of a deleted share during update metadata
+	// re-creation of a deleted share during update metadata.
+	// It is locked before a share is copied to change it, so that no other change to the share gets lost.
 	storageMtx sync.Mutex
 	// memoryMtx allows more granular access to in-memory shares map
 	// to minimize time spent in 'locked' mode when updating state
@@ -418,7 +423,6 @@ func ToSSVShare(stShare *Share) (*types.SSVShare, error) {
 }
 
 func (s *sharesStorage) SetLiquidated(rw basedb.ReadWriter, liquidated bool, filters ...SharesFilter) ([]*types.SSVShare, error) {
-	// Locked before the shares are copied, so that a concurrent UpdateValidatorsMetadata can't get lost.
 	s.storageMtx.Lock()
 	defer s.storageMtx.Unlock()
 
@@ -432,6 +436,23 @@ func (s *sharesStorage) SetLiquidated(rw basedb.ReadWriter, liquidated bool, fil
 		return nil, err
 	}
 	return shares, nil
+}
+
+func (s *sharesStorage) SetMinParticipationEpoch(rw basedb.ReadWriter, pubKey []byte, epoch phase0.Epoch) (*types.SSVShare, error) {
+	s.storageMtx.Lock()
+	defer s.storageMtx.Unlock()
+
+	share, found := s.Get(nil, pubKey)
+	if !found {
+		return nil, errShareNotFound
+	}
+	share = share.Copy()
+	share.SetMinParticipationEpoch(epoch)
+
+	if err := s.save(rw, share); err != nil {
+		return nil, err
+	}
+	return share, nil
 }
 
 var errShareNotFound = errors.New("share not found")
@@ -478,12 +499,10 @@ func (s *sharesStorage) UpdateValidatorsMetadata(data beacon.ValidatorMetadataMa
 	s.storageMtx.Lock()
 	defer s.storageMtx.Unlock()
 
-	err := func() error {
-		// using a read-lock here even if we are writing to the share pointer
-		// because it's the only place writes are happening
-		// TODO: re-implemented in a safer maner in future iteration
-		s.memoryMtx.RLock()
-		defer s.memoryMtx.RUnlock()
+	func() {
+		// The write lock is for BeaconMetadataLastUpdated. Everything else changes in copies.
+		s.memoryMtx.Lock()
+		defer s.memoryMtx.Unlock()
 
 		for pk, metadata := range data {
 			if metadata == nil {
@@ -501,6 +520,7 @@ func (s *sharesStorage) UpdateValidatorsMetadata(data beacon.ValidatorMetadataMa
 			}
 
 			// Update the share with the new metadata
+			share = share.Copy()
 			share.SetBeaconMetadata(metadata)
 			changedShares = append(changedShares, share)
 
@@ -509,21 +529,10 @@ func (s *sharesStorage) UpdateValidatorsMetadata(data beacon.ValidatorMetadataMa
 			}
 			changedMetadata[pk] = metadata
 		}
-
-		if len(changedShares) == 0 {
-			return nil
-		}
-
-		return s.validatorStore.handleSharesUpdated(changedShares...)
 	}()
-	if err != nil {
-		return nil, err
-	}
 
-	if len(changedShares) > 0 {
-		if err := s.saveToDB(nil, changedShares...); err != nil {
-			return nil, err
-		}
+	if err := s.save(nil, changedShares...); err != nil {
+		return nil, err
 	}
 
 	return changedMetadata, nil

@@ -132,7 +132,7 @@ func TestSharesStorage(t *testing.T) {
 	})
 
 	t.Run("UpdateValidatorMetadata_updatesMetadata_whenMetadataChanged", func(t *testing.T) {
-		for _, share := range persistedActiveValidatorShares {
+		for i, share := range persistedActiveValidatorShares {
 			updatedIndex := phase0.ValidatorIndex(rand.Uint64())
 			updatedActivationEpoch, updatedExitEpoch := phase0.Epoch(5), phase0.Epoch(6)
 			updatedStatus := v1.ValidatorStateActiveOngoing
@@ -155,6 +155,7 @@ func TestSharesStorage(t *testing.T) {
 			require.Equal(t, updatedExitEpoch, fetchedShare.ExitEpoch)
 			require.Equal(t, updatedStatus, fetchedShare.Status)
 			require.WithinDuration(t, time.Now(), fetchedShare.BeaconMetadataLastUpdated, time.Second)
+			persistedActiveValidatorShares[i] = fetchedShare
 		}
 	})
 
@@ -230,21 +231,11 @@ func TestSharesStorage_SetLiquidated(t *testing.T) {
 		want.Liquidated = true
 		require.Equal(t, []*ssvtypes.SSVShare{want}, updated)
 
-		// The updated share must have replaced the old one everywhere.
-		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
-		require.True(t, found)
-		require.Same(t, updated[0], stored)
-		stored, found = storage.ValidatorStore.ValidatorByIndex(share.ValidatorIndex)
-		require.True(t, found)
-		require.Same(t, updated[0], stored)
-		committee, found := storage.ValidatorStore.Committee(share.CommitteeID())
-		require.True(t, found)
-		require.ElementsMatch(t, []*ssvtypes.SSVShare{updated[0], otherCluster}, committee.Shares)
-		require.ElementsMatch(t, []*ssvtypes.SSVShare{updated[0], otherCluster}, storage.ValidatorStore.OperatorValidators(1))
+		requireStoredShares(t, storage, updated[0], otherCluster)
 
 		reopen(t)
 
-		stored, found = storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
 		require.True(t, found)
 		require.True(t, stored.Liquidated)
 		stored, found = storage.Shares.Get(nil, otherCluster.ValidatorPubKey[:])
@@ -257,8 +248,94 @@ func TestSharesStorage_SetLiquidated(t *testing.T) {
 	})
 }
 
+func TestSharesStorage_SetMinParticipationEpoch(t *testing.T) {
+	storage, err := newTestStorage(log.TestLogger(t))
+	require.NoError(t, err)
+	defer storage.Close()
+
+	share := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+	other := fakeParticipatingShare(2, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+	require.NoError(t, storage.Shares.Save(nil, share, other))
+
+	updated, err := storage.Shares.SetMinParticipationEpoch(nil, share.ValidatorPubKey[:], 7)
+	require.NoError(t, err)
+
+	require.Zero(t, share.MinParticipationEpoch(), "a share that others may be reading must not change")
+	want := share.Copy()
+	want.SetMinParticipationEpoch(7)
+	require.Equal(t, want, updated)
+	requireStoredShares(t, storage, updated, other)
+
+	require.NoError(t, storage.Shares.Delete(nil, share.ValidatorPubKey[:]))
+	_, err = storage.Shares.SetMinParticipationEpoch(nil, share.ValidatorPubKey[:], 7)
+	require.ErrorIs(t, err, errShareNotFound)
+}
+
+func TestSharesStorage_UpdateValidatorsMetadataReplacesShare(t *testing.T) {
+	testWithStorageReopen(t, func(t *testing.T, storage *testStorage, reopen func(t *testing.T)) {
+		share := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+		share.SetMinParticipationEpoch(7)
+		require.NoError(t, storage.Shares.Save(nil, share))
+		before := share.Copy()
+
+		metadata := beaconprotocol.ValidatorMetadataMap{share.ValidatorPubKey: {
+			Status:          v1.ValidatorStateActiveExiting,
+			Index:           1,
+			ActivationEpoch: 4,
+			ExitEpoch:       5,
+		}}
+		changed, err := storage.Shares.UpdateValidatorsMetadata(metadata)
+		require.NoError(t, err)
+		require.Equal(t, metadata, changed)
+
+		require.Equal(t, before, share, "a share that others may be reading must not change")
+		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		want := share.Copy()
+		want.SetBeaconMetadata(metadata[share.ValidatorPubKey])
+		want.BeaconMetadataLastUpdated = stored.BeaconMetadataLastUpdated
+		require.Equal(t, want, stored)
+		requireStoredShares(t, storage, stored)
+
+		reopen(t)
+
+		stored, found = storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		require.Equal(t, metadata[share.ValidatorPubKey], stored.BeaconMetadata())
+	})
+}
+
+// The metadata syncer reads BeaconMetadataLastUpdated in Range, also while a sync that found nothing new sets it.
+// Only the race detector can tell if that goes wrong.
+func TestSharesStorage_UnchangedMetadataDuringRange(t *testing.T) {
+	storage, err := newTestStorage(log.TestLogger(t))
+	require.NoError(t, err)
+	defer storage.Close()
+
+	share := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{1, 2, 3, 4})
+	require.NoError(t, storage.Shares.Save(nil, share))
+	metadata := beaconprotocol.ValidatorMetadataMap{share.ValidatorPubKey: share.BeaconMetadata()}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			storage.Shares.Range(nil, func(share *ssvtypes.SSVShare) bool {
+				return share.BeaconMetadataLastUpdated.IsZero()
+			})
+		}
+	})
+	for range 100 {
+		changed, err := storage.Shares.UpdateValidatorsMetadata(metadata)
+		require.NoError(t, err)
+		require.Empty(t, changed)
+	}
+	wg.Wait()
+	requireStoredShares(t, storage, share)
+	require.WithinDuration(t, time.Now(), share.BeaconMetadataLastUpdated, time.Minute)
+}
+
 // A cluster event and a metadata update of the same share, handled at the same time, must both take effect.
-func TestSharesStorage_SetLiquidatedDuringMetadataUpdate(t *testing.T) {
+func TestSharesStorage_ClusterEventDuringMetadataUpdate(t *testing.T) {
 	storage, err := newTestStorage(log.TestLogger(t))
 	require.NoError(t, err)
 	defer storage.Close()
@@ -268,24 +345,28 @@ func TestSharesStorage_SetLiquidatedDuringMetadataUpdate(t *testing.T) {
 
 	for i := range 100 {
 		liquidated := i%2 == 0
+		epoch := phase0.Epoch(1000 + i) // #nosec G115 -- test value
 		metadata := share.BeaconMetadata()
 		metadata.ActivationEpoch = phase0.Epoch(i) // #nosec G115 -- test value
 
 		var wg sync.WaitGroup
-		var liquidateErr, updateErr error
+		var liquidateErr, epochErr, updateErr error
 		wg.Go(func() {
 			_, liquidateErr = storage.Shares.SetLiquidated(nil, liquidated)
+			_, epochErr = storage.Shares.SetMinParticipationEpoch(nil, share.ValidatorPubKey[:], epoch)
 		})
 		wg.Go(func() {
 			_, updateErr = storage.Shares.UpdateValidatorsMetadata(beaconprotocol.ValidatorMetadataMap{share.ValidatorPubKey: metadata})
 		})
 		wg.Wait()
 		require.NoError(t, liquidateErr)
+		require.NoError(t, epochErr)
 		require.NoError(t, updateErr)
 
 		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
 		require.True(t, found)
 		require.Equal(t, liquidated, stored.Liquidated)
+		require.Equal(t, epoch, stored.MinParticipationEpoch())
 		require.Equal(t, metadata.ActivationEpoch, stored.ActivationEpoch)
 	}
 }
@@ -625,6 +706,25 @@ func testWithStorageReopen(t *testing.T, f func(t *testing.T, storage *testStora
 	}
 }
 
+// requireStoredShares checks that these shares, all of one committee, are the ones that every lookup returns.
+func requireStoredShares(t *testing.T, storage *testStorage, shares ...*ssvtypes.SSVShare) {
+	for _, share := range shares {
+		stored, found := storage.Shares.Get(nil, share.ValidatorPubKey[:])
+		require.True(t, found)
+		require.Same(t, share, stored)
+		stored, found = storage.ValidatorStore.ValidatorByIndex(share.ValidatorIndex)
+		require.True(t, found)
+		require.Same(t, share, stored)
+	}
+	committee, found := storage.ValidatorStore.Committee(shares[0].CommitteeID())
+	require.True(t, found)
+	require.ElementsMatch(t, shares, committee.Shares)
+	for _, operatorID := range committee.Operators {
+		require.ElementsMatch(t, shares, storage.ValidatorStore.OperatorValidators(operatorID))
+	}
+}
+
+// requireEqualShare only compares the embedded spectypes.Share, because SSVShare inherits its MarshalJSON.
 func requireEqualShare(t *testing.T, expected, actual *ssvtypes.SSVShare, msgAndArgs ...any) {
 	b1, err := json.Marshal(expected)
 	require.NoError(t, err)

@@ -49,7 +49,7 @@ type Validator struct {
 	Network       protocolp2p.Network
 
 	Operator       *spectypes.CommitteeMember
-	Share          *ssvtypes.SSVShare
+	Share          *ssvtypes.SSVShare // as of the validator's setup, the validator store has the current one
 	Signer         ekm.BeaconSigner
 	OperatorSigner ssvtypes.OperatorSigner
 

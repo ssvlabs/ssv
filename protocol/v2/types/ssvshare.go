@@ -26,6 +26,8 @@ const (
 
 // SSVShare is a spectypes.Share with extra data that fully describes SSV validator share.
 //
+// Never change a stored share, because others may be reading it. The storage's methods store a changed copy instead.
+//
 // WARNING: Do NOT use FeeRecipientAddress from spectypes.Share - it's deprecated.
 // Fee recipients are stored separately because SSVShare is accessed concurrently by multiple
 // goroutines (network handlers, duty runners, API handlers, etc). Updating FeeRecipientAddress
@@ -43,13 +45,14 @@ type SSVShare struct {
 	ExitEpoch phase0.Epoch
 	// OwnerAddress is validator (this share belongs to) owner address.
 	OwnerAddress common.Address
-	// Liquidated is validator (this share belongs to) liquidation status (true or false). On a stored share, only
-	// change it with the storage's SetLiquidated, because others may be reading the share.
+	// Liquidated is validator (this share belongs to) liquidation status (true or false).
 	Liquidated bool
 
 	// BeaconMetadataLastUpdated is used to keep track of share last update time. Note, we don't
 	// store this field in DB - it just serves as a helper-indicator for when we might want
 	// to update SSVShare metadata we fetch from Beacon node so it doesn't get super stale.
+	// The storage changes this field of a stored share in place, while holding its lock. So only read it in a
+	// callback of Range or List.
 	BeaconMetadataLastUpdated time.Time
 
 	// committeeID is a cached value for committee ID so we don't recompute it every time.
@@ -60,12 +63,11 @@ type SSVShare struct {
 	alanCommitteeSubnet atomic.Pointer[uint64]
 
 	// minParticipationEpoch is the first epoch in which the validator can attest and aggregate, set when a
-	// registration or reactivation bumps its slashing protection. It is atomic because a reactivation sets it
-	// while duty handlers read it.
+	// registration or reactivation bumps its slashing protection.
 	//
 	// It isn't stored, so a restart resets it to zero. Slashing protection then still refuses the validator, and
 	// the committee runner leaves it out.
-	minParticipationEpoch atomic.Uint64
+	minParticipationEpoch phase0.Epoch
 }
 
 // BelongsToOperator checks whether the share belongs to operator.
@@ -191,11 +193,11 @@ func (s *SSVShare) isSyncCommitteeEligible(beaconCfg *networkconfig.Beacon, epoc
 }
 
 func (s *SSVShare) SetMinParticipationEpoch(epoch phase0.Epoch) {
-	s.minParticipationEpoch.Store(uint64(epoch))
+	s.minParticipationEpoch = epoch
 }
 
 func (s *SSVShare) MinParticipationEpoch() phase0.Epoch {
-	return phase0.Epoch(s.minParticipationEpoch.Load())
+	return s.minParticipationEpoch
 }
 
 // CommitteeID safely retrieves or computes the CommitteeID.

@@ -689,9 +689,81 @@ func TestHandleClusterEventsReplaceShares(t *testing.T) {
 	require.False(t, reactivated.Liquidated)
 	require.True(t, liquidated.Liquidated)
 
-	// The validator must be started with the stored share, the one that metadata updates change.
+	// The validator must be started with the stored share.
 	require.Len(t, toReactivate, 1)
 	require.Same(t, reactivated, toReactivate[0])
+}
+
+// TestHandleClusterReactivatedDuringMetadataUpdate checks that a metadata update in the middle of a reactivation
+// doesn't undo it, nor the delay that goes with it. The delay also applies if the validator's share key isn't bumped
+// because another validator uses it.
+func TestHandleClusterReactivatedDuringMetadataUpdate(t *testing.T) {
+	for _, keyInUse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("share key in use=%t", keyInUse), func(t *testing.T) {
+			ctx := t.Context()
+			eh, ops, operatorIDs := setupValidatorAddedTest(t, ctx)
+			logCore, logs := observer.New(zap.WarnLevel)
+			eh.logger = zap.New(logCore)
+
+			other, reactivated := newValidatorsSharingShareKey(t, ops, 0, 0)
+			reactivatedPubKey := spectypes.ValidatorPK(reactivated.masterPubKey.Serialize())
+			owner := ethcommon.Address{1}
+
+			txn := eh.nodeStorage.Begin()
+			defer txn.Discard()
+			if keyInUse {
+				_, err := handleValidatorAddedInBlock(ctx, eh, txn, validatorAddedEvent(t, other, ops, testAddr, 0))
+				require.NoError(t, err)
+				_, err = eh.nodeStorage.Shares().UpdateValidatorsMetadata(beacon.ValidatorMetadataMap{
+					spectypes.ValidatorPK(other.masterPubKey.Serialize()): beaconMetadata(eth2apiv1.ValidatorStateActiveOngoing, 1, 0),
+				})
+				require.NoError(t, err)
+			}
+			storeShare(t, eh, txn, reactivated, ops, owner)
+			_, err := eh.handleClusterLiquidated(txn, &contract.ContractClusterLiquidated{Owner: owner, OperatorIds: operatorIDs})
+			require.NoError(t, err)
+
+			advanceEpochs(eh, 2)
+			metadata := beaconMetadata(eth2apiv1.ValidatorStateActiveOngoing, 2, 0)
+			shares := eh.nodeStorage.Shares()
+			eh.nodeStorage = &hookedStorage{Storage: eh.nodeStorage, afterSetLiquidated: func() {
+				_, err := shares.UpdateValidatorsMetadata(beacon.ValidatorMetadataMap{reactivatedPubKey: metadata})
+				require.NoError(t, err)
+			}}
+			from := eh.networkConfig.EstimatedCurrentEpoch()
+			_, err = eh.handleClusterReactivated(txn, &contract.ContractClusterReactivated{Owner: owner, OperatorIds: operatorIDs})
+			require.NoError(t, err)
+			to := eh.networkConfig.EstimatedCurrentEpoch()
+			require.Equal(t, keyInUse, logs.FilterMessageSnippet("not bumping its slashing protection").Len() == 1)
+
+			share, found := shares.Get(txn, reactivatedPubKey[:])
+			require.True(t, found)
+			require.False(t, share.Liquidated)
+			require.Equal(t, metadata, share.BeaconMetadata())
+			require.GreaterOrEqual(t, share.MinParticipationEpoch(), from+contractParticipationDelay)
+			require.LessOrEqual(t, share.MinParticipationEpoch(), to+contractParticipationDelay)
+		})
+	}
+}
+
+// hookedStorage is a node storage that calls afterSetLiquidated whenever its shares' liquidation status was set.
+type hookedStorage struct {
+	operatorstorage.Storage
+	afterSetLiquidated func()
+}
+
+func (s *hookedStorage) Shares() registrystorage.Shares {
+	return &hookedShares{Shares: s.Storage.Shares(), afterSetLiquidated: s.afterSetLiquidated}
+}
+
+type hookedShares struct {
+	registrystorage.Shares
+	afterSetLiquidated func()
+}
+
+func (s *hookedShares) SetLiquidated(txn basedb.ReadWriter, liquidated bool, filters ...registrystorage.SharesFilter) ([]*ssvtypes.SSVShare, error) {
+	defer s.afterSetLiquidated()
+	return s.Shares.SetLiquidated(txn, liquidated, filters...)
 }
 
 // TestHandleClusterReactivatedShareKeyInUse stores two validators whose shares for this operator use the same
