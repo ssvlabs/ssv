@@ -13,6 +13,7 @@ import (
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/herumi/bls-eth-go-binary/bls"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
@@ -25,6 +26,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 
 	"github.com/ssvlabs/ssv/eth/contract"
+	"github.com/ssvlabs/ssv/eth/executionclient"
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
@@ -58,6 +60,28 @@ func TestHandleValidatorAddedOperatorLookupFailureIsNotMalformed(t *testing.T) {
 	var malformed *MalformedEventError
 	require.NotErrorAs(t, err, &malformed)
 	require.Zero(t, logs.FilterMessageSnippet("malformed event").Len(), "nothing may be logged as malformed")
+}
+
+// TestProcessBlockEventsOperatorOfSameBlock checks that a registration may use an operator added earlier in its
+// block, which so far only the block's own transaction has.
+func TestProcessBlockEventsOperatorOfSameBlock(t *testing.T) {
+	ctx := context.Background()
+	eh, ops, _ := setupValidatorAddedTest(t, ctx)
+	added, err := createOperators(1, uint64(len(ops)))
+	require.NoError(t, err)
+	committee := slices.Concat(ops[:3], added)
+
+	vd, err := createNewValidator(committee)
+	require.NoError(t, err)
+	event := validatorAddedEvent(t, vd, committee, testAddr, 0)
+
+	_, err = eh.processBlockEvents(ctx, executionclient.BlockLogs{
+		BlockNumber: 1,
+		Logs:        []ethtypes.Log{operatorAddedLog(t, added[0], testAddr), validatorAddedLog(t, event)},
+	})
+	require.NoError(t, err)
+	_, saved := eh.nodeStorage.Shares().Get(nil, event.PublicKey)
+	require.True(t, saved, "share must be saved")
 }
 
 // failingOperatorLookup is node storage whose operator lookups fail with err.
