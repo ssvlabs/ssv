@@ -323,13 +323,13 @@ func (eh *EventHandler) handleShareCreation(
 
 	if share.BelongsToOperator(eh.operatorDataStore.GetOperatorID()) {
 		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
-		attested, err := eh.attestedSince(validatorEvent.Raw, sharePubKey)
+		ran, err := eh.ranSince(txn, validatorEvent.Raw, sharePubKey)
 		if err != nil {
 			return nil, err
 		}
 
 		addShare := eh.keyManager.AddShare
-		if attested {
+		if ran {
 			addShare = eh.keyManager.RestoreShare
 		}
 		if err := addShare(ctx, encryptedKey, sharePubKey); err != nil {
@@ -340,7 +340,7 @@ func (eh *EventHandler) handleShareCreation(
 			return nil, fmt.Errorf("could not add share encrypted key: %w", err)
 		}
 
-		if !attested {
+		if !ran {
 			eh.delayParticipation(share)
 		}
 	}
@@ -353,12 +353,26 @@ func (eh *EventHandler) handleShareCreation(
 	return share, nil
 }
 
-// attestedSince reports whether the share's slashing records show an attestation for a later epoch than the
-// event's. If so, the node was already running the validator and is only syncing the registry again. It can go on
-// from those records, as after a restart. A bump and a delay would make the validator miss the current epoch.
+// ranSince reports whether the node has run the validator since the event, and is only syncing the registry again. It
+// can then go on from the share's slashing records, as after a restart. A bump and a delay would make the validator
+// miss the current epoch.
+//
+// That takes two things:
+//   - The node had processed the event's block when it dropped the registry. The records alone don't show this, as
+//     a bump looks like an attestation in them.
+//   - The records are for a later epoch than the event's. The block alone isn't enough either, as the node may
+//     have skipped the event back then and accept it now.
 //
 // An event whose block time is unknown (see executionclient.BlockTimestampFillWindow) counts as new.
-func (eh *EventHandler) attestedSince(event ethtypes.Log, sharePubKey phase0.BLSPubKey) (bool, error) {
+func (eh *EventHandler) ranSince(txn basedb.Txn, event ethtypes.Log, sharePubKey phase0.BLSPubKey) (bool, error) {
+	droppedAt, found, err := eh.nodeStorage.RegistryDroppedAtBlock(txn)
+	if err != nil {
+		return false, fmt.Errorf("could not get the block the registry was dropped at: %w", err)
+	}
+	if !found || event.BlockNumber > droppedAt {
+		return false, nil
+	}
+
 	blockTime := time.Unix(int64(event.BlockTimestamp), 0) // #nosec G115 -- an overflow lands before genesis
 	// Without a block time, this is 1970. EstimatedEpochAtTime panics on times before genesis.
 	if blockTime.Before(eh.networkConfig.GenesisTime) {
@@ -630,11 +644,11 @@ func (eh *EventHandler) handleClusterReactivated(txn basedb.Txn, event *contract
 		}
 
 		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
-		attested, err := eh.attestedSince(event.Raw, sharePubKey)
+		ran, err := eh.ranSince(txn, event.Raw, sharePubKey)
 		if err != nil {
 			return nil, err
 		}
-		if attested {
+		if ran {
 			continue
 		}
 		if err := eh.keyManager.BumpSlashingProtection(sharePubKey); err != nil {

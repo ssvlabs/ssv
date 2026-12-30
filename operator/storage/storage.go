@@ -41,6 +41,8 @@ type Storage interface {
 	GetRegistryForkSchedule(r basedb.Reader) (*RegistryForkSchedule, bool, error)
 	SaveRegistryForkSchedule(rw basedb.ReadWriter, schedule *RegistryForkSchedule) error
 	RegistryDropPending() (bool, error)
+	RegistryDroppedAtBlock(r basedb.Reader) (uint64, bool, error)
+	ClearRegistryDroppedAtBlock() error
 
 	GetConfig(rw basedb.ReadWriter) (*ConfigLock, bool, error)
 	SaveConfig(rw basedb.ReadWriter, config *ConfigLock) error
@@ -205,6 +207,11 @@ func (s *storage) DropRegistryData() error {
 	if err != nil {
 		return fmt.Errorf("mark registry drop pending: %w", err)
 	}
+	// The next sync needs to know which events the node had processed before.
+	err = s.saveRegistryDroppedAtBlock()
+	if err != nil {
+		return fmt.Errorf("save the block the registry is dropped at: %w", err)
+	}
 	err = s.dropLastProcessedBlock()
 	if err != nil {
 		return fmt.Errorf("drop last processed block: %w", err)
@@ -239,6 +246,46 @@ func (s *storage) RegistryDropPending() (bool, error) {
 		return false, fmt.Errorf("db: %w", err)
 	}
 	return found, nil
+}
+
+// RegistryDroppedAtBlock returns the last block the node had processed when it dropped the registry, or the
+// highest one if it did so more than once. The sync after the drop repeats the events up to that block. It
+// isn't found if the registry was never dropped, or was dropped by a version that didn't keep the block.
+func (s *storage) RegistryDroppedAtBlock(r basedb.Reader) (uint64, bool, error) {
+	obj, found, err := s.db.UsingReader(r).Get(OperatorStoragePrefix, registryDroppedAtBlockKey)
+	if err != nil {
+		return 0, false, fmt.Errorf("db: %w", err)
+	}
+	if !found {
+		return 0, false, nil
+	}
+	return new(big.Int).SetBytes(obj.Value).Uint64(), true, nil
+}
+
+// saveRegistryDroppedAtBlock keeps the last processed block for RegistryDroppedAtBlock. An earlier drop's higher
+// block stays: the registry is dropped again before its sync caught up.
+func (s *storage) saveRegistryDroppedAtBlock() error {
+	last, found, err := s.GetLastProcessedBlock(nil)
+	if err != nil {
+		return fmt.Errorf("get last processed block: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	droppedAt, found, err := s.RegistryDroppedAtBlock(nil)
+	if err != nil {
+		return fmt.Errorf("get the block of an earlier drop: %w", err)
+	}
+	if found && droppedAt >= last.Uint64() {
+		return nil
+	}
+	return s.db.Set(OperatorStoragePrefix, registryDroppedAtBlockKey, last.Bytes())
+}
+
+// ClearRegistryDroppedAtBlock forgets the block of RegistryDroppedAtBlock, for a registry that is synced from
+// another contract next: that one's events are all new to the node.
+func (s *storage) ClearRegistryDroppedAtBlock() error {
+	return s.db.Delete(OperatorStoragePrefix, registryDroppedAtBlockKey)
 }
 
 // TODO: review what's not needed anymore and delete

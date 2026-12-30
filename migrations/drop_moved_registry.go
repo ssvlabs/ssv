@@ -34,6 +34,9 @@ func dropMovedRegistry(logger *zap.Logger, opt Options, completed CompletedFunc,
 		if err := nodeStorage.DropRegistryData(); err != nil {
 			return fmt.Errorf("failed to drop registry data: %w", err)
 		}
+		if err := nodeStorage.ClearRegistryDroppedAtBlock(); err != nil {
+			return fmt.Errorf("failed to clear the previous contract's last processed block: %w", err)
+		}
 	}
 
 	return completed(opt.Db)

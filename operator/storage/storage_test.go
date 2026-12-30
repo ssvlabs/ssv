@@ -458,3 +458,51 @@ func TestRegistryForkSchedule(t *testing.T) {
 	require.True(t, scheduled.SameSchedule(&RegistryForkSchedule{GlamsterdamEpoch: scheduled.GlamsterdamEpoch}))
 	require.True(t, unscheduled.SameSchedule(&RegistryForkSchedule{LastProcessedBlock: 1}))
 }
+
+func TestRegistryDroppedAtBlock(t *testing.T) {
+	logger := log.TestLogger(t)
+	db, err := kv.NewInMemory(logger, basedb.Options{})
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+
+	storage, err := NewNodeStorage(network.Beacon, logger, db)
+	require.NoError(t, err)
+
+	requireNone := func() {
+		t.Helper()
+		_, found, err := storage.RegistryDroppedAtBlock(nil)
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	dropAt := func(lastProcessed int64) {
+		t.Helper()
+		require.NoError(t, storage.SaveLastProcessedBlock(nil, big.NewInt(lastProcessed)))
+		require.NoError(t, storage.DropRegistryData())
+	}
+	requireBlock := func(want uint64) {
+		t.Helper()
+		block, found, err := storage.RegistryDroppedAtBlock(nil)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, want, block)
+	}
+
+	requireNone()
+	require.NoError(t, storage.DropRegistryData())
+	requireNone() // no block was processed
+
+	dropAt(300)
+	requireBlock(300)
+	require.NoError(t, storage.DropRegistryData()) // as after a drop that didn't finish
+	requireBlock(300)
+	dropAt(200) // before the sync caught up
+	requireBlock(300)
+	dropAt(400)
+	requireBlock(400)
+
+	require.NoError(t, storage.ClearRegistryDroppedAtBlock())
+	requireNone()
+	require.NoError(t, storage.ClearRegistryDroppedAtBlock(), "nothing to clear")
+}

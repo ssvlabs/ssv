@@ -49,8 +49,8 @@ type KeyManager interface {
 	AddShare(ctx context.Context, encryptedPrivKey []byte, pubKey phase0.BLSPubKey) error
 
 	// RestoreShare is AddShare without the bump, which would keep the validator from attesting for the
-	// current epoch. It is only for a share that this node has attested with since its registration (see
-	// AttestedAfter), whose records are therefore current.
+	// current epoch. It is only for a share that this node has run since its registration, so that its
+	// records are current. AttestedAfter alone doesn't show that, as a bump counts there too.
 	RestoreShare(ctx context.Context, encryptedPrivKey []byte, pubKey phase0.BLSPubKey) error
 
 	// RemoveShare unregisters a validator share from the key manager. It keeps the share's slashing

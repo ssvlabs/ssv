@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	registryForkScheduleKey = []byte("registry-fork-schedule")
-	registryDropPendingKey  = []byte("registry-drop-pending")
+	registryForkScheduleKey   = []byte("registry-fork-schedule")
+	registryDropPendingKey    = []byte("registry-drop-pending")
+	registryDroppedAtBlockKey = []byte("registry-dropped-at-block")
 )
 
 // RegistryForkSchedule records the SSV fork schedule the registry was synced under. The verdict on a
