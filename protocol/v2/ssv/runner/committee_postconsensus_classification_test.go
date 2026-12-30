@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/altair"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
@@ -393,7 +394,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(8), submitted)
 		require.Equal(t, uint64(9), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 	})
 
@@ -421,9 +422,9 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		require.Equal(t, uint64(2), submitted)
 		require.Equal(t, uint64(5), expected)
 		require.Equal(t, []missingValidator{
-			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 3},
-			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4},
-			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 5},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 3, OwnValidator: true},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4, OwnValidator: true},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 5, OwnValidator: true},
 		}, missing)
 		require.False(t, truncated)
 	})
@@ -513,7 +514,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(1), submitted)
 		require.Equal(t, uint64(2), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 	})
 
@@ -565,7 +566,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(2), submitted)
 		require.Equal(t, uint64(3), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 	})
 
@@ -592,7 +593,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(1), submitted)
 		require.Equal(t, uint64(2), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 
 		// Second pass: DutyGuard invalidates both duties, returning ErrNoValidDutiesToExecute.
@@ -639,7 +640,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(1), submitted)
 		require.Equal(t, uint64(2), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 	})
 
@@ -667,8 +668,8 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		require.Equal(t, uint64(4), expected)
 		require.False(t, truncated)
 		require.Equal(t, []missingValidator{
-			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2},
-			{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 4},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2, OwnValidator: true},
+			{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 4, OwnValidator: true},
 		}, missing)
 	})
 
@@ -731,7 +732,7 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(16), submitted)
 		require.Equal(t, uint64(17), expected)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9}}, missing)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9, OwnValidator: true}}, missing)
 		require.False(t, truncated)
 
 		outcome := classifyDeadlineOutcome(concluded, env.runner.dutyFailureNoted, env.runner.dutyProgress, dutyOutcomeStuck)
@@ -739,7 +740,163 @@ func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
 		require.Equal(t, uint64(16), outcome.submitted)
 		require.Equal(t, uint64(17), outcome.expected)
 		require.Equal(t, uint64(1), outcome.expected-outcome.submitted)
-		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9}}, outcome.missingValidators)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9, OwnValidator: true}}, outcome.missingValidators)
 		require.False(t, outcome.missingValidatorsTruncated)
 	})
+
+	t.Run("missing validators distinguish owned and non-owned validators", func(t *testing.T) {
+		r := &CommitteeRunner{
+			BaseRunner: &BaseRunner{
+				Share: map[phase0.ValidatorIndex]*spectypes.Share{
+					1: {ValidatorIndex: 1},
+					2: {ValidatorIndex: 2},
+				},
+			},
+			submittedDuties: map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{}{
+				spectypes.BNRoleAttester: {1: {}},
+			},
+		}
+		attestationMap := map[phase0.ValidatorIndex][32]byte{
+			1: {0x01}, // submitted, owned
+			2: {0x02}, // missing, owned
+			3: {0x03}, // missing, non-owned
+		}
+		syncCommitteeMap := map[phase0.ValidatorIndex][32]byte{
+			4: {0x04}, // missing, non-owned
+		}
+
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, syncCommitteeMap)
+		require.Equal(t, uint64(1), submitted)
+		require.Equal(t, uint64(4), expected)
+		require.False(t, truncated)
+		require.Equal(t, []missingValidator{
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2, OwnValidator: true},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 3, OwnValidator: false},
+			{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 4, OwnValidator: false},
+		}, missing)
+	})
+}
+
+type blockingSyncSubmitBeacon struct {
+	*protocoltesting.BeaconNodeWrapped
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingSyncSubmitBeacon) SubmitSyncMessages(ctx context.Context, msgs []*altair.SyncCommitteeMessage) error {
+	close(b.started)
+	select {
+	case <-b.unblock:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.BeaconNodeWrapped.SubmitSyncMessages(ctx, msgs)
+}
+
+func TestCommitteeRunner_Issue3303_ProgressPublishedWhileSyncSubmitBlocked(t *testing.T) {
+	base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
+	beaconStub := &blockingSyncSubmitBeacon{
+		BeaconNodeWrapped: base,
+		started:           make(chan struct{}),
+		unblock:           make(chan struct{}),
+	}
+
+	vals := []int{1, 2, 3, 4}
+	env := newCommitteeRunnerEnvWithBeacon(t, vals, beaconStub)
+	duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, []int{3, 4}, spec.DataVersionElectra)
+
+	concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+	require.NoError(t, err)
+
+	for id := spectypes.OperatorID(1); id <= 2; id++ {
+		msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+		require.NoError(t, env.runner.ProcessPostConsensus(t.Context(), env.logger, msg))
+	}
+
+	processDone := make(chan error, 1)
+	go func() {
+		msg3 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3)
+		processDone <- env.runner.ProcessPostConsensus(t.Context(), env.logger, msg3)
+	}()
+
+	select {
+	case <-beaconStub.started:
+	case <-t.Context().Done():
+		t.Fatalf("sync submission did not start: %v", t.Context().Err())
+	}
+
+	// Attestations have succeeded and been recorded while SubmitSyncMessages is still blocked.
+	require.Empty(t, concluded, "duty must not conclude while sync submission is in progress")
+	submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+	require.Equal(t, uint64(2), submitted)
+	require.Equal(t, uint64(4), expected)
+	require.Equal(t, []missingValidator{
+		{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 3, OwnValidator: true},
+		{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 4, OwnValidator: true},
+	}, missing)
+	require.False(t, truncated)
+
+	close(beaconStub.unblock)
+	select {
+	case err := <-processDone:
+		require.NoError(t, err)
+	case <-t.Context().Done():
+		t.Fatalf("ProcessPostConsensus did not finish: %v", t.Context().Err())
+	}
+
+	require.True(t, env.runner.State.Succeeded)
+	requireConcluded(t, concluded, dutyOutcomeSucceeded)
+}
+
+func TestCommitteeRunner_Issue3303_LateSyncSubmitAfterPartialDeadlineStaysPartial(t *testing.T) {
+	base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
+	beaconStub := &blockingSyncSubmitBeacon{
+		BeaconNodeWrapped: base,
+		started:           make(chan struct{}),
+		unblock:           make(chan struct{}),
+	}
+
+	vals := []int{1, 2, 3, 4}
+	env := newCommitteeRunnerEnvWithBeacon(t, vals, beaconStub)
+	duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, []int{3, 4}, spec.DataVersionElectra)
+
+	concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+	require.NoError(t, err)
+
+	for id := spectypes.OperatorID(1); id <= 2; id++ {
+		msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+		require.NoError(t, env.runner.ProcessPostConsensus(t.Context(), env.logger, msg))
+	}
+
+	processDone := make(chan error, 1)
+	go func() {
+		msg3 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3)
+		processDone <- env.runner.ProcessPostConsensus(t.Context(), env.logger, msg3)
+	}()
+
+	select {
+	case <-beaconStub.started:
+	case <-t.Context().Done():
+		t.Fatalf("sync submission did not start: %v", t.Context().Err())
+	}
+
+	// Deadline fires while SubmitSyncMessages is still blocked, classifying the duty as partial.
+	outcome := classifyDeadlineOutcome(concluded, env.runner.dutyFailureNoted, env.runner.dutyProgress, dutyOutcomeStuck)
+	require.Equal(t, dutyOutcomePartial, outcome.outcome)
+	require.Equal(t, uint64(2), outcome.submitted)
+	require.Equal(t, uint64(4), outcome.expected)
+	require.False(t, env.runner.State.Succeeded)
+
+	// Unblock SubmitSyncMessages after partial deadline classification; ProcessPostConsensus finishes
+	// without error, but the duty must remain partial and State.Succeeded must stay false.
+	close(beaconStub.unblock)
+	select {
+	case err := <-processDone:
+		require.NoError(t, err)
+	case <-t.Context().Done():
+		t.Fatalf("ProcessPostConsensus did not finish: %v", t.Context().Err())
+	}
+
+	require.False(t, env.runner.State.Succeeded, "duty concluded as partial must not later become succeeded")
+	require.Empty(t, concluded, "late markDutySucceeded must not emit a succeeded conclusion")
 }

@@ -379,6 +379,7 @@ const (
 type missingValidator struct {
 	Role           string                `json:"role"`
 	ValidatorIndex phase0.ValidatorIndex `json:"validator_index"`
+	OwnValidator   bool                  `json:"own_validator"`
 }
 
 // dutyProgress holds a per-duty snapshot of submitted/expected counts and optional missing-duty
@@ -390,6 +391,7 @@ type dutyProgress struct {
 	expected                   uint64
 	missingValidators          []missingValidator
 	missingValidatorsTruncated bool
+	partialConcluded           bool
 }
 
 func (p *dutyProgress) store(submitted, expected uint64, missing []missingValidator, truncated bool) {
@@ -409,6 +411,44 @@ func (p *dutyProgress) snapshot() (submitted, expected uint64, missing []missing
 	truncated = p.missingValidatorsTruncated
 	p.mu.Unlock()
 	return submitted, expected, missing, truncated
+}
+
+// concludeAtDeadline atomically checks for a concurrent conclusion or noted failure before
+// committing to dutyOutcomePartial, preventing a late markDutySucceeded from overwriting it.
+func (p *dutyProgress) concludeAtDeadline(concluded <-chan dutyConclusion, noted <-chan error) (dutyConclusion, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case c := <-concluded:
+		return c, true
+	default:
+		select {
+		case reason := <-noted:
+			return dutyConclusion{outcome: dutyOutcomeFailed, reason: reason}, true
+		default:
+			if p.submitted > 0 && p.submitted < p.expected {
+				p.partialConcluded = true
+				return dutyConclusion{
+					outcome:                    dutyOutcomePartial,
+					submitted:                  p.submitted,
+					expected:                   p.expected,
+					missingValidators:          slices.Clone(p.missingValidators),
+					missingValidatorsTruncated: p.missingValidatorsTruncated,
+				}, true
+			}
+			return dutyConclusion{}, false
+		}
+	}
+}
+
+func (p *dutyProgress) tryMarkSucceeded(onSuccess func()) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.partialConcluded {
+		return false
+	}
+	onSuccess()
+	return true
 }
 
 // dutyConclusion is handed by a marker (markDutySucceeded / markDutyNotRequired / markDutyFailed /
@@ -508,15 +548,8 @@ func classifyDeadlineOutcome(
 			return dutyConclusion{outcome: dutyOutcomeFailed, reason: reason}
 		default:
 			if progress != nil {
-				submitted, expected, missing, truncated := progress.snapshot()
-				if submitted > 0 && submitted < expected {
-					return dutyConclusion{
-						outcome:                    dutyOutcomePartial,
-						submitted:                  submitted,
-						expected:                   expected,
-						missingValidators:          missing,
-						missingValidatorsTruncated: truncated,
-					}
+				if c, ok := progress.concludeAtDeadline(concluded, noted); ok {
+					return c
 				}
 			}
 			return dutyConclusion{outcome: deadlineOutcome}
@@ -897,8 +930,17 @@ func (b *BaseRunner) hasDutySucceeded() bool {
 }
 
 // markDutySucceeded records that the duty completed its full cycle (pre-consensus, consensus and
-// post-consensus) successfully, submitting to the beacon node.
+// post-consensus) successfully, submitting to the beacon node. If the duty was already concluded as
+// partial at its deadline, it does not overwrite State.Succeeded or emit a late succeeded outcome.
 func (b *BaseRunner) markDutySucceeded() {
+	if b.dutyProgress != nil {
+		b.dutyProgress.tryMarkSucceeded(func() {
+			// NOTE: b.State cannot be nil at this point, by construction.
+			b.State.Succeeded = true
+			b.concludeDuty(dutyOutcomeSucceeded, nil)
+		})
+		return
+	}
 	// NOTE: b.State cannot be nil at this point, by construction.
 	b.State.Succeeded = true
 	b.concludeDuty(dutyOutcomeSucceeded, nil)

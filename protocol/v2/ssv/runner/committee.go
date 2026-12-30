@@ -803,6 +803,8 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		for validator := range attestationsToSubmit {
 			r.RecordSubmission(spectypes.BNRoleAttester, validator)
 		}
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+		r.noteDutyProgress(submitted, expected, missing, truncated)
 	}
 
 	// Submit multiple sync committee.
@@ -866,6 +868,8 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		for validator := range syncCommitteeMessagesToSubmit {
 			r.RecordSubmission(spectypes.BNRoleSyncCommittee, validator)
 		}
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+		r.noteDutyProgress(submitted, expected, missing, truncated)
 	}
 
 	// Snapshot progress for partial-outcome classification before checking errs.err(), so both
@@ -936,6 +940,10 @@ func (r *CommitteeRunner) HasSubmittedAllValidatorDuties(attestationMap map[phas
 	return submitted >= expected
 }
 
+func (r *CommitteeRunner) isOwnValidator(valIdx phase0.ValidatorIndex) bool {
+	return r.BaseRunner != nil && r.Share[valIdx] != nil
+}
+
 func (r *CommitteeRunner) submissionProgress(attestationMap, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) (submitted, expected uint64, missing []missingValidator, truncated bool) {
 	expected = uint64(len(attestationMap) + len(syncCommitteeMap))
 	for valIdx := range attestationMap {
@@ -945,6 +953,7 @@ func (r *CommitteeRunner) submissionProgress(attestationMap, syncCommitteeMap ma
 			missing = append(missing, missingValidator{
 				Role:           spectypes.BNRoleAttester.String(),
 				ValidatorIndex: valIdx,
+				OwnValidator:   r.isOwnValidator(valIdx),
 			})
 		}
 	}
@@ -955,6 +964,7 @@ func (r *CommitteeRunner) submissionProgress(attestationMap, syncCommitteeMap ma
 			missing = append(missing, missingValidator{
 				Role:           spectypes.BNRoleSyncCommittee.String(),
 				ValidatorIndex: valIdx,
+				OwnValidator:   r.isOwnValidator(valIdx),
 			})
 		}
 	}
