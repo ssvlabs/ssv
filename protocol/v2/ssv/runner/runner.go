@@ -165,10 +165,6 @@ type BaseRunner struct {
 	// dutyProgress tracks per-duty submission counts safely across the message-processing goroutine
 	// and watchDutyOutcome. Each duty gets its own instance, captured by its watcher.
 	dutyProgress *dutyProgress `json:"-"`
-	// dutyOutcomeTimerF overrides the real slot timer in tests for deterministic deadline triggering.
-	dutyOutcomeTimerF func(time.Time) <-chan time.Time `json:"-"`
-	// dutyOutcomeDone is closed when the current duty's watchDutyOutcome goroutine exits.
-	dutyOutcomeDone chan struct{} `json:"-"`
 
 	// highestDecidedSlot holds the highest decided duty slot and gets updated after each decided is reached
 	highestDecidedSlot phase0.Slot
@@ -379,94 +375,71 @@ const (
 	dutyOutcomeNotPublished dutyOutcome = "not_published" // couldn't submit a decided pre-Gloas block another operator's beacon node produced (expected)
 )
 
-type dutyID struct {
-	role           spectypes.BeaconRole
-	validatorIndex phase0.ValidatorIndex
+// missingValidator identifies an unsubmitted validator duty in a partial-completion warning.
+type missingValidator struct {
+	Role           string                `json:"role"`
+	ValidatorIndex phase0.ValidatorIndex `json:"validator_index"`
 }
 
-// dutyProgress tracks per-duty expected and submitted duty identities safely across the
-// single-threaded message loop and the duty's outcome watcher goroutine.
+// dutyProgress holds a per-duty snapshot of submitted/expected counts and optional missing-duty
+// diagnostics, written from the message-processing goroutine via noteDutyProgress and read by
+// watchDutyOutcome at the deadline.
 type dutyProgress struct {
-	mu        sync.Mutex
-	expected  map[dutyID]struct{}
-	submitted map[dutyID]struct{}
+	mu                         sync.Mutex
+	submitted                  uint64
+	expected                   uint64
+	missingValidators          []missingValidator
+	missingValidatorsTruncated bool
 }
 
-func newDutyProgress() *dutyProgress {
-	return &dutyProgress{
-		expected:  make(map[dutyID]struct{}),
-		submitted: make(map[dutyID]struct{}),
-	}
-}
-
-func (p *dutyProgress) setExpected(attestationMap, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) {
-	expected := make(map[dutyID]struct{}, len(attestationMap)+len(syncCommitteeMap))
-	for valIdx := range attestationMap {
-		expected[dutyID{role: spectypes.BNRoleAttester, validatorIndex: valIdx}] = struct{}{}
-	}
-	for valIdx := range syncCommitteeMap {
-		expected[dutyID{role: spectypes.BNRoleSyncCommittee, validatorIndex: valIdx}] = struct{}{}
-	}
+func (p *dutyProgress) store(submitted, expected uint64, missing []missingValidator, truncated bool) {
 	p.mu.Lock()
+	p.submitted = submitted
 	p.expected = expected
+	p.missingValidators = slices.Clone(missing)
+	p.missingValidatorsTruncated = truncated
 	p.mu.Unlock()
 }
 
-func (p *dutyProgress) recordSubmission(role spectypes.BeaconRole, valIdx phase0.ValidatorIndex) {
+func (p *dutyProgress) snapshot() (submitted, expected uint64, missing []missingValidator, truncated bool) {
 	p.mu.Lock()
-	if p.submitted == nil {
-		p.submitted = make(map[dutyID]struct{})
-	}
-	p.submitted[dutyID{role: role, validatorIndex: valIdx}] = struct{}{}
+	submitted = p.submitted
+	expected = p.expected
+	missing = slices.Clone(p.missingValidators)
+	truncated = p.missingValidatorsTruncated
 	p.mu.Unlock()
-}
-
-func (p *dutyProgress) counts() (submitted, expected uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	expected = uint64(len(p.expected))
-	for id := range p.expected {
-		if _, ok := p.submitted[id]; ok {
-			submitted++
-		}
-	}
-	return submitted, expected
+	return submitted, expected, missing, truncated
 }
 
 // dutyConclusion is handed by a marker (markDutySucceeded / markDutyNotRequired / markDutyFailed /
 // markDutyNotPublished) to the duty's watcher (watchDutyOutcome), which reports it.
 type dutyConclusion struct {
-	outcome   dutyOutcome
-	reason    error // populated for dutyOutcomeFailed and dutyOutcomeNotPublished
-	submitted uint64
-	expected  uint64
+	outcome                    dutyOutcome
+	reason                     error // populated for dutyOutcomeFailed and dutyOutcomeNotPublished
+	submitted                  uint64
+	expected                   uint64
+	missingValidators          []missingValidator
+	missingValidatorsTruncated bool
 }
 
 // watchDutyOutcome reports a duty's terminal outcome exactly once: it records the
 // ssv.runner.duty.outcome metric and warns for the outcomes worth an operator's attention (failed,
-// stuck, no_quorum). It knows nothing about how duties complete — the outcome is delivered by a marker
-// over dutyConcluded, or at the deadline by a failure noted over dutyFailureNoted, not by reading runner
-// state — so it's safe alongside the single-threaded message loop. It MUST be started before executeDuty
-// so a duty that concludes synchronously is still reported. Each duty gets its own channels: starting the
-// next duty overwrites the fields, and the previous duty's watcher (if still pending) reports its own duty
-// and is reaped by its own timer.
+// stuck, no_quorum, partial). The outcome is delivered by a marker over dutyConcluded, or at the
+// deadline by a failure noted over dutyFailureNoted or a per-duty progress snapshot in dutyProgress,
+// rather than by reading runner state — so it's safe alongside the single-threaded message loop.
+// It MUST be started before executeDuty so a duty that concludes synchronously is still reported.
+// Each duty gets its own channels and progress snapshot: starting the next duty overwrites the
+// fields, and the previous duty's watcher (if still pending) reads its own captured instances and
+// is reaped by its own timer.
 func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 	concluded := make(chan dutyConclusion, 1)
 	b.dutyConcluded = concluded
 	noted := make(chan error, 1)
 	b.dutyFailureNoted = noted
-	progress := newDutyProgress()
+	progress := &dutyProgress{}
 	b.dutyProgress = progress
-	done := make(chan struct{})
-	b.dutyOutcomeDone = done
 
 	deadline := b.dutyOutcomeDeadline()
-	var deadlineCh <-chan time.Time
-	if b.dutyOutcomeTimerF != nil {
-		deadlineCh = b.dutyOutcomeTimerF(deadline)
-	} else {
-		deadlineCh = time.After(time.Until(deadline))
-	}
 
 	// A PTC attestation (SIP #94 §3) has no consensus phase, and every other way it can end already
 	// marks the duty — abstain → not_required, beacon-node/sign/broadcast failure → failed. So
@@ -488,10 +461,14 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 		case dutyOutcomeNoQuorum:
 			logger.Warn("⚠️ duty did not reach signature quorum in time (operators did not converge)")
 		case dutyOutcomePartial:
+			missing := c.expected - c.submitted
+			recordPartialDutyMissing(ctx, b.GetRole(), missing)
 			logger.Warn("⚠️ committee duty partially completed before slot end",
 				zap.Uint64("submitted_duties", c.submitted),
 				zap.Uint64("expected_duties", c.expected),
-				zap.Uint64("missing_duties", c.expected-c.submitted),
+				zap.Uint64("missing_duties", missing),
+				zap.Any("missing_validators", c.missingValidators),
+				zap.Bool("missing_validators_truncated", c.missingValidatorsTruncated),
 			)
 		case dutyOutcomeSucceeded, dutyOutcomeNotRequired:
 			logger.Debug("duty concluded", zap.String("outcome", string(c.outcome)))
@@ -501,39 +478,50 @@ func (b *BaseRunner) watchDutyOutcome(ctx context.Context, logger *zap.Logger) {
 	}
 
 	go func() {
-		defer close(done)
 		select {
 		case c := <-concluded:
 			report(c)
 		case <-ctx.Done():
 			return // node/validator shutting down
-		case <-deadlineCh:
-			// Prefer a conclusion that landed right at the deadline over reporting a false miss, and a noted
-			// failure's reason over the generic miss.
-			select {
-			case c := <-concluded:
-				report(c)
-			default:
-				select {
-				case reason := <-noted:
-					report(dutyConclusion{outcome: dutyOutcomeFailed, reason: reason})
-				default:
-					if b.RunnerRoleType == spectypes.RoleCommittee {
-						submitted, expected := progress.counts()
-						if submitted > 0 && submitted < expected {
-							report(dutyConclusion{
-								outcome:   dutyOutcomePartial,
-								submitted: submitted,
-								expected:  expected,
-							})
-							return
-						}
-					}
-					report(dutyConclusion{outcome: deadlineOutcome})
-				}
-			}
+		case <-time.After(time.Until(deadline)):
+			report(classifyDeadlineOutcome(concluded, noted, progress, deadlineOutcome))
 		}
 	}()
+}
+
+// classifyDeadlineOutcome determines the terminal outcome when the duty's deadline expires.
+// Precedence: an already-concluded outcome wins; otherwise a noted terminal failure wins;
+// otherwise a progress snapshot with some (but not all) expected submissions is reported as partial;
+// otherwise the role's default deadline outcome (stuck or no_quorum) is returned.
+func classifyDeadlineOutcome(
+	concluded <-chan dutyConclusion,
+	noted <-chan error,
+	progress *dutyProgress,
+	deadlineOutcome dutyOutcome,
+) dutyConclusion {
+	select {
+	case c := <-concluded:
+		return c
+	default:
+		select {
+		case reason := <-noted:
+			return dutyConclusion{outcome: dutyOutcomeFailed, reason: reason}
+		default:
+			if progress != nil {
+				submitted, expected, missing, truncated := progress.snapshot()
+				if submitted > 0 && submitted < expected {
+					return dutyConclusion{
+						outcome:                    dutyOutcomePartial,
+						submitted:                  submitted,
+						expected:                   expected,
+						missingValidators:          missing,
+						missingValidatorsTruncated: truncated,
+					}
+				}
+			}
+			return dutyConclusion{outcome: deadlineOutcome}
+		}
+	}
 }
 
 // maxGossipClockDisparity is the consensus p2p spec's MAXIMUM_GOSSIP_CLOCK_DISPARITY: how far past a slot's
@@ -963,6 +951,15 @@ func (b *BaseRunner) noteDutyFailure(reason error) {
 	select {
 	case b.dutyFailureNoted <- reason: // never ready on a nil channel, so a no-op before the watcher starts
 	default:
+	}
+}
+
+// noteDutyProgress records a per-duty progress snapshot (submitted out of expected duties, plus
+// optional missing validator diagnostics) for watchDutyOutcome to classify as partial if the duty
+// reaches its deadline unconcluded and with no noted failure. Safe as a no-op before the watcher starts.
+func (b *BaseRunner) noteDutyProgress(submitted, expected uint64, missing []missingValidator, truncated bool) {
+	if b.dutyProgress != nil {
+		b.dutyProgress.store(submitted, expected, missing, truncated)
 	}
 }
 

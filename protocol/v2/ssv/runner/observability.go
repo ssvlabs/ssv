@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -125,6 +126,19 @@ var (
 			metric.WithUnit("{duty}"),
 			metric.WithDescription("total number of concluded duties, by outcome")))
 
+	partialMissingDutiesCounter = metrics.New(
+		meter.Int64Counter(
+			observability.InstrumentName(observabilityNamespace, "duty.partial.missing_duties"),
+			metric.WithUnit("{duty}"),
+			metric.WithDescription("total number of missing validator duties across partially completed duties")))
+
+	partialMissingDutiesHistogram = metrics.New(
+		meter.Int64Histogram(
+			observability.InstrumentName(observabilityNamespace, "duty.partial.missing_duties.distribution"),
+			metric.WithUnit("{duty}"),
+			metric.WithDescription("distribution of missing validator duties per partially completed duty"),
+			metric.WithExplicitBucketBoundaries(1, 2, 3, 5, 10, 20, 50, 100, 250, 500)))
+
 	proposalBuildSourceCounter = metrics.New(
 		meter.Int64Counter(
 			observability.InstrumentName(observabilityNamespace, "proposal.build_source"),
@@ -182,6 +196,15 @@ func recordDutyOutcome(ctx context.Context, role spectypes.RunnerRole, outcome d
 			observability.RunnerRoleAttribute(role),
 			observability.DutyOutcomeAttribute(string(outcome)),
 		))
+}
+
+func recordPartialDutyMissing(ctx context.Context, role spectypes.RunnerRole, missing uint64) {
+	if missing > math.MaxInt64 {
+		return
+	}
+	attrs := metric.WithAttributes(observability.RunnerRoleAttribute(role))
+	partialMissingDutiesCounter.Add(ctx, int64(missing), attrs)
+	partialMissingDutiesHistogram.Record(ctx, int64(missing), attrs)
 }
 
 // proposalBuildSource is a submitted Gloas proposal's build source: whether the decided bid commits to

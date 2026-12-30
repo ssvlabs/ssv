@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,9 +12,6 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
@@ -367,54 +363,14 @@ func excludeValidatorsFromPostConsensusMsg(msg *spectypes.PartialSignatureMessag
 	}
 }
 
-func waitWatcherDone(t *testing.T, ctx context.Context, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatalf("watcher did not exit: %v", ctx.Err())
-	}
-}
-
-func newObservedCommitteeEnv(t *testing.T, validatorIndices []int, guard CommitteeDutyGuard) (*committeeRunnerEnv, *observer.ObservedLogs, func()) {
-	t.Helper()
-	env := newCommitteeRunnerEnv(t, validatorIndices, guard, &doppelgangerStub{})
-	core, logs := observer.New(zapcore.WarnLevel)
-	env.logger = zap.New(core)
-
-	deadlineCh := make(chan time.Time)
-	env.runner.dutyOutcomeTimerF = func(time.Time) <-chan time.Time {
-		return deadlineCh
-	}
-	var closeOnce sync.Once
-	triggerDeadline := func() {
-		closeOnce.Do(func() {
-			close(deadlineCh)
-		})
-		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
-	}
-
-	return env, logs, triggerDeadline
-}
-
-func startAndDecideObservedCommitteeDuty(t *testing.T, ctx context.Context, env *committeeRunnerEnv, duty *spectypes.CommitteeDuty) {
-	t.Helper()
-	require.NoError(t, env.runner.StartNewDuty(ctx, env.logger, duty, env.sampleKey.Threshold))
-	for _, msg := range ssvtestingutils.CommitteeInputForDuty(duty, duty.Slot, env.keySetMap, false) {
-		require.NoError(t, env.runner.ProcessConsensus(ctx, env.logger, msg))
-	}
-}
-
-func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
-	const partialSnippet = "committee duty partially completed before slot end"
-	const stuckSnippet = "did not complete before slot end"
-
-	t.Run("eight of nine validators submitted reports partial", func(t *testing.T) {
+func TestCommitteeRunner_Issue3303_DutyProgress(t *testing.T) {
+	t.Run("eight of nine validators submitted tracks partial progress", func(t *testing.T) {
 		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		for id := spectypes.OperatorID(1); id <= 2; id++ {
 			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
@@ -428,29 +384,26 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
 
 		require.False(t, env.runner.State.Succeeded)
+		require.Empty(t, concluded, "partial progress must not conclude early")
 		for _, v := range vals[:8] {
 			require.True(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, phase0.ValidatorIndex(v)))
 		}
 		require.False(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 9))
 
-		triggerDeadline()
-
-		require.Equal(t, 1, logs.FilterMessageSnippet(partialSnippet).Len(), "expected partial completion warning at deadline")
-		require.Zero(t, logs.FilterMessageSnippet(stuckSnippet).Len(), "partial committee must not report stuck")
-		require.False(t, env.runner.State.Succeeded, "partial duty must not set State.Succeeded")
-
-		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
-		require.Equal(t, uint64(8), entry["submitted_duties"])
-		require.Equal(t, uint64(9), entry["expected_duties"])
-		require.Equal(t, uint64(1), entry["missing_duties"])
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(8), submitted)
+		require.Equal(t, uint64(9), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}, missing)
+		require.False(t, truncated)
 	})
 
-	t.Run("some submitted and multiple missing reports partial", func(t *testing.T) {
+	t.Run("some submitted and multiple missing tracks partial progress", func(t *testing.T) {
 		vals := []int{1, 2, 3, 4, 5}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		for id := spectypes.OperatorID(1); id <= 2; id++ {
 			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
@@ -462,21 +415,26 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		)
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
 
-		triggerDeadline()
-
-		require.Equal(t, 1, logs.FilterMessageSnippet(partialSnippet).Len())
-		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
-		require.Equal(t, uint64(2), entry["submitted_duties"])
-		require.Equal(t, uint64(5), entry["expected_duties"])
-		require.Equal(t, uint64(3), entry["missing_duties"])
+		require.False(t, env.runner.State.Succeeded)
+		require.Empty(t, concluded)
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(2), submitted)
+		require.Equal(t, uint64(5), expected)
+		require.Equal(t, []missingValidator{
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 3},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4},
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 5},
+		}, missing)
+		require.False(t, truncated)
 	})
 
 	t.Run("all expected validator duties submitted concludes succeeded", func(t *testing.T) {
 		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		for id := spectypes.OperatorID(1); id <= 3; id++ {
 			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
@@ -484,30 +442,21 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		}
 
 		require.True(t, env.runner.State.Succeeded)
-		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
-		triggerDeadline()
-		require.Zero(t, logs.Len(), "succeeded duty must not warn partial or stuck")
+		requireConcluded(t, concluded, dutyOutcomeSucceeded)
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(9), submitted)
+		require.Equal(t, uint64(9), expected)
+		require.Empty(t, missing)
+		require.False(t, truncated)
 	})
 
-	t.Run("zero submissions at deadline reports stuck", func(t *testing.T) {
-		vals := []int{1, 2, 3}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
-		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
-
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
-
-		triggerDeadline()
-
-		require.Equal(t, 1, logs.FilterMessageSnippet(stuckSnippet).Len(), "zero submissions must remain stuck")
-		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len())
-	})
-
-	t.Run("final submission immediately before deadline concludes succeeded not partial", func(t *testing.T) {
+	t.Run("final submission completes duty as succeeded", func(t *testing.T) {
 		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		for id := spectypes.OperatorID(1); id <= 2; id++ {
 			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
@@ -519,50 +468,29 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		)
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
 		require.False(t, env.runner.State.Succeeded)
+		require.Empty(t, concluded)
 
-		// Operator 4 completes validator 9 before the deadline.
+		// Operator 4 completes validator 9.
 		msg4 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 4)
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4))
 		require.True(t, env.runner.State.Succeeded)
+		requireConcluded(t, concluded, dutyOutcomeSucceeded)
 
-		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
-		triggerDeadline()
-		require.Zero(t, logs.Len(), "completed recovery before deadline must conclude succeeded, not partial")
-	})
-
-	t.Run("context cancellation after partial progress produces no outcome", func(t *testing.T) {
-		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, &committeeDutyGuardStub{})
-		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		startAndDecideObservedCommitteeDuty(t, ctx, env, duty)
-
-		for id := spectypes.OperatorID(1); id <= 2; id++ {
-			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
-			require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg))
-		}
-		msg3 := excludeValidatorsFromPostConsensusMsg(
-			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
-			9,
-		)
-		require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg3))
-
-		cancel()
-		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
-		defer cancelWait()
-		waitWatcherDone(t, waitCtx, env.runner.dutyOutcomeDone)
-		triggerDeadline()
-		require.Zero(t, logs.Len(), "canceled duty must not log partial or stuck")
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(9), submitted)
+		require.Equal(t, uint64(9), expected)
+		require.Empty(t, missing)
+		require.False(t, truncated)
 	})
 
 	t.Run("respects DutyGuard filtering and deduplicates RecordSubmission", func(t *testing.T) {
 		vals := []int{1, 2, 3}
 		guard := &committeeDutyGuardStub{}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, guard)
+		env := newCommitteeRunnerEnv(t, vals, guard, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		_, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		// Invalidate validator 3 after consensus so expected duties drop from 3 to 2.
 		guard.validErrs = map[string]error{
@@ -582,22 +510,21 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		// Duplicate RecordSubmission for validator 1 must not increment submitted count again.
 		env.runner.RecordSubmission(spectypes.BNRoleAttester, 1)
 
-		triggerDeadline()
-
-		require.Equal(t, 1, logs.FilterMessageSnippet(partialSnippet).Len())
-		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
-		require.Equal(t, uint64(1), entry["submitted_duties"])
-		require.Equal(t, uint64(2), entry["expected_duties"])
-		require.Equal(t, uint64(1), entry["missing_duties"])
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(1), submitted)
+		require.Equal(t, uint64(2), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.False(t, truncated)
 	})
 
 	t.Run("invalidating previously submitted duty keeps counts consistent across ProcessPostConsensus", func(t *testing.T) {
 		vals := []int{1, 2, 3, 4}
 		guard := &committeeDutyGuardStub{}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, guard)
+		env := newCommitteeRunnerEnv(t, vals, guard, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		// First ProcessPostConsensus quorum submits validators 1 and 2 (3 and 4 remain pending).
 		for id := spectypes.OperatorID(1); id <= 2; id++ {
@@ -632,25 +559,24 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		require.True(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 3))
 		require.False(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 4))
 		require.False(t, env.runner.State.Succeeded)
+		require.Empty(t, concluded)
 
 		// Expected set is {2, 3, 4} (len 3); submitted within expected is {2, 3} (len 2).
-		triggerDeadline()
-
-		require.Equal(t, 1, logs.FilterMessageSnippet(partialSnippet).Len(), "expected partial completion warning, not stuck")
-		require.Zero(t, logs.FilterMessageSnippet(stuckSnippet).Len())
-		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
-		require.Equal(t, uint64(2), entry["submitted_duties"])
-		require.Equal(t, uint64(3), entry["expected_duties"])
-		require.Equal(t, uint64(1), entry["missing_duties"])
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(2), submitted)
+		require.Equal(t, uint64(3), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 4}}, missing)
+		require.False(t, truncated)
 	})
 
 	t.Run("invalidating all duties on second pass clears expected set", func(t *testing.T) {
 		vals := []int{1, 2}
 		guard := &committeeDutyGuardStub{}
-		env, logs, triggerDeadline := newObservedCommitteeEnv(t, vals, guard)
+		env := newCommitteeRunnerEnv(t, vals, guard, &doppelgangerStub{})
 		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
 
-		startAndDecideObservedCommitteeDuty(t, t.Context(), env, duty)
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
 
 		// First pass: validator 1 submits, validator 2 stays pending; expected = {1, 2}.
 		for id := spectypes.OperatorID(1); id <= 2; id++ {
@@ -663,24 +589,157 @@ func TestCommitteeRunner_Issue3303_PartialOutcomeAtDeadline(t *testing.T) {
 		)
 		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
 
-		submitted, expected := env.runner.dutyProgress.counts()
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
 		require.Equal(t, uint64(1), submitted)
 		require.Equal(t, uint64(2), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.False(t, truncated)
 
 		// Second pass: DutyGuard invalidates both duties, returning ErrNoValidDutiesToExecute.
 		invalidateDutiesInGuard(guard, duty)
 		msg4 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 4)
-		err := env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4)
+		err = env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4)
 		require.ErrorIs(t, err, ErrNoValidDutiesToExecute)
+		requireConcluded(t, concluded, dutyOutcomeNotRequired)
 
-		// Expected set must be cleared to 0 and stale submitted identity 1 must not be counted.
-		submitted, expected = env.runner.dutyProgress.counts()
-		require.Zero(t, submitted)
-		require.Zero(t, expected)
+		// Expected set must not include stale invalidated duties; noteDutyProgress is not called on ErrNoValidDutiesToExecute,
+		// while the duty itself concludes not_required.
+		require.True(t, env.runner.State.Succeeded)
+	})
 
-		waitWatcherDone(t, t.Context(), env.runner.dutyOutcomeDone)
-		triggerDeadline()
-		require.Zero(t, logs.FilterMessageSnippet(partialSnippet).Len(), "not_required duty must not warn partial")
-		require.Zero(t, logs.FilterMessageSnippet(stuckSnippet).Len(), "not_required duty must not warn stuck")
+	t.Run("recoverable reconstruction error still updates progress snapshot", func(t *testing.T) {
+		vals := []int{1, 2}
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
+		duty := ssvtestingutils.TestingCommitteeDuty(vals, nil, spec.DataVersionElectra)
+
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
+
+		// Signers 1 and 2 send valid partial sigs for both validators.
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+
+		// Signer 3 sends a valid partial sig for validator 1 and a corrupt partial sig for validator 2.
+		// Validator 1 submits; validator 2 hits a recoverable reconstruct failure.
+		msg3 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3)
+		for _, m := range msg3.Messages {
+			if m.ValidatorIndex == 2 {
+				m.PartialSignature = bytes.Repeat([]byte{0xEE}, len(m.PartialSignature))
+			}
+		}
+		err = env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3)
+		require.Error(t, err)
+		require.True(t, isRecoverableReconstructError(err))
+		require.Empty(t, concluded, "recoverable reconstruct failure must not conclude the duty")
+		require.False(t, env.runner.State.Succeeded)
+
+		// Snapshot must still be updated to (1, 2) even though errs.err() returned a recoverable error.
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(1), submitted)
+		require.Equal(t, uint64(2), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}, missing)
+		require.False(t, truncated)
+	})
+
+	t.Run("missing validators include both attester and sync committee sorted deterministically", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4}
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
+		duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, []int{3, 4}, spec.DataVersionElectra)
+
+		_, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		// Submit attester 1 and sync committee 3; leave attester 2 and sync committee 4 missing.
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			2, 4,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(2), submitted)
+		require.Equal(t, uint64(4), expected)
+		require.False(t, truncated)
+		require.Equal(t, []missingValidator{
+			{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2},
+			{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 4},
+		}, missing)
+	})
+
+	t.Run("missing validators list is deterministically sorted and capped at 20", func(t *testing.T) {
+		attestationMap := make(map[phase0.ValidatorIndex][32]byte, 25)
+		for i := 1; i <= 25; i++ {
+			attestationMap[phase0.ValidatorIndex(i)] = [32]byte{byte(i)}
+		}
+		syncCommitteeMap := map[phase0.ValidatorIndex][32]byte{
+			100: {0xAA},
+		}
+
+		r := &CommitteeRunner{
+			submittedDuties: map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{}{
+				spectypes.BNRoleAttester: {
+					1: {},
+					2: {},
+				},
+			},
+		}
+
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, syncCommitteeMap)
+		require.Equal(t, uint64(2), submitted)
+		require.Equal(t, uint64(26), expected)
+		require.True(t, truncated)
+		require.Len(t, missing, maxLoggedMissingValidators)
+		for i := range missing {
+			require.Equal(t, spectypes.BNRoleAttester.String(), missing[i].Role)
+			require.Equal(t, phase0.ValidatorIndex(i+3), missing[i].ValidatorIndex)
+		}
+	})
+
+	t.Run("attester and sync committee partial submission classifies partial with 16 of 17", func(t *testing.T) {
+		vals := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		env := newCommitteeRunnerEnv(t, vals, &committeeDutyGuardStub{}, &doppelgangerStub{})
+		duty := ssvtestingutils.TestingCommitteeDuty(vals[:8], vals, spec.DataVersionElectra)
+
+		concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+		require.NoError(t, err)
+
+		for id := spectypes.OperatorID(1); id <= 2; id++ {
+			msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+			require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+		}
+		// Operator 3 omits validator 9: 8 attester and 8 sync-committee duties submit, leaving sync-committee 9 pending.
+		msg3 := excludeValidatorsFromPostConsensusMsg(
+			ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3),
+			9,
+		)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3))
+
+		require.False(t, env.runner.State.Succeeded)
+		require.Empty(t, concluded, "partial progress must not conclude early")
+		for _, v := range vals[:8] {
+			require.True(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, phase0.ValidatorIndex(v)))
+			require.True(t, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, phase0.ValidatorIndex(v)))
+		}
+		require.False(t, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 9))
+
+		submitted, expected, missing, truncated := env.runner.dutyProgress.snapshot()
+		require.Equal(t, uint64(16), submitted)
+		require.Equal(t, uint64(17), expected)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9}}, missing)
+		require.False(t, truncated)
+
+		outcome := classifyDeadlineOutcome(concluded, env.runner.dutyFailureNoted, env.runner.dutyProgress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomePartial, outcome.outcome)
+		require.Equal(t, uint64(16), outcome.submitted)
+		require.Equal(t, uint64(17), outcome.expected)
+		require.Equal(t, uint64(1), outcome.expected-outcome.submitted)
+		require.Equal(t, []missingValidator{{Role: spectypes.BNRoleSyncCommittee.String(), ValidatorIndex: 9}}, outcome.missingValidators)
+		require.False(t, outcome.missingValidatorsTruncated)
 	})
 }

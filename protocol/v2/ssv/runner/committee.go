@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -560,9 +562,6 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 	if err != nil {
 		return fmt.Errorf("could not get expected post consensus roots and beacon objects: %w", err)
 	}
-	if r.dutyProgress != nil {
-		r.dutyProgress.setExpected(attestationMap, committeeMap)
-	}
 	if len(beaconObjects) == 0 {
 		// Benign terminal: the committee reached consensus but this operator has no beacon objects to
 		// submit (divergent validator sets across the committee's operators — every duty was skipped
@@ -869,6 +868,11 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		}
 	}
 
+	// Snapshot progress for partial-outcome classification before checking errs.err(), so both
+	// partial-success and recoverable-reconstruct-error paths record current counts and missing duties.
+	submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+	r.noteDutyProgress(submitted, expected, missing, truncated)
+
 	// A terminal error on any root wins over a recoverable one, and the defer records it as failed. A
 	// recoverable reconstruct failure keeps its recoverableReconstructError tag so the defer leaves the
 	// duty open: FallBackAndVerifyEachSignature can drop the root below quorum, so a later partial-sig
@@ -924,26 +928,49 @@ func (r *CommitteeRunner) concludeDutyFlow(ctx context.Context, logger *zap.Logg
 	logger.Info(event, logFields...)
 }
 
+const maxLoggedMissingValidators = 20
+
 // HasSubmittedAllValidatorDuties -- Returns true if the runner has done submissions for all validators for the given slot
 func (r *CommitteeRunner) HasSubmittedAllValidatorDuties(attestationMap map[phase0.ValidatorIndex][32]byte, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) bool {
-	// Expected total
-	expectedTotalSubmissions := len(attestationMap) + len(syncCommitteeMap)
+	submitted, expected, _, _ := r.submissionProgress(attestationMap, syncCommitteeMap)
+	return submitted >= expected
+}
 
-	totalSubmissions := 0
-
-	// Add submitted attestation duties
+func (r *CommitteeRunner) submissionProgress(attestationMap, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) (submitted, expected uint64, missing []missingValidator, truncated bool) {
+	expected = uint64(len(attestationMap) + len(syncCommitteeMap))
 	for valIdx := range attestationMap {
 		if r.HasSubmitted(spectypes.BNRoleAttester, valIdx) {
-			totalSubmissions++
+			submitted++
+		} else {
+			missing = append(missing, missingValidator{
+				Role:           spectypes.BNRoleAttester.String(),
+				ValidatorIndex: valIdx,
+			})
 		}
 	}
-	// Add submitted sync committee duties
 	for valIdx := range syncCommitteeMap {
 		if r.HasSubmitted(spectypes.BNRoleSyncCommittee, valIdx) {
-			totalSubmissions++
+			submitted++
+		} else {
+			missing = append(missing, missingValidator{
+				Role:           spectypes.BNRoleSyncCommittee.String(),
+				ValidatorIndex: valIdx,
+			})
 		}
 	}
-	return totalSubmissions >= expectedTotalSubmissions
+	if len(missing) > 0 {
+		slices.SortFunc(missing, func(a, b missingValidator) int {
+			if c := cmp.Compare(a.Role, b.Role); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ValidatorIndex, b.ValidatorIndex)
+		})
+		if len(missing) > maxLoggedMissingValidators {
+			missing = missing[:maxLoggedMissingValidators]
+			truncated = true
+		}
+	}
+	return submitted, expected, missing, truncated
 }
 
 // RecordSubmission -- Records a submission for the (role, validator index, slot) tuple
@@ -951,13 +978,7 @@ func (r *CommitteeRunner) RecordSubmission(role spectypes.BeaconRole, valIdx pha
 	if _, ok := r.submittedDuties[role]; !ok {
 		r.submittedDuties[role] = make(map[phase0.ValidatorIndex]struct{})
 	}
-	if _, ok := r.submittedDuties[role][valIdx]; ok {
-		return
-	}
 	r.submittedDuties[role][valIdx] = struct{}{}
-	if r.dutyProgress != nil {
-		r.dutyProgress.recordSubmission(role, valIdx)
-	}
 }
 
 // HasSubmitted -- Returns true if there is a record of submission for the (role, validator index, slot) tuple

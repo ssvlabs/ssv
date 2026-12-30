@@ -1,14 +1,21 @@
 package runner
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.uber.org/zap"
+
+	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability"
 )
 
 func TestEpochMetricRecorder(t *testing.T) {
@@ -73,5 +80,90 @@ func TestEpochMetricRecorder(t *testing.T) {
 				}
 			}
 		}
+	})
+}
+
+func TestPartialDutyMissingMetrics(t *testing.T) {
+	prev := otel.GetMeterProvider()
+	reader := metric.NewManualReader()
+	provider := metric.NewMeterProvider(metric.WithReader(reader))
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prev)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	collectMetric := func(t *testing.T, name string) (metricdata.Metrics, bool) {
+		t.Helper()
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &rm))
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == name {
+					return m, true
+				}
+			}
+		}
+		return metricdata.Metrics{}, false
+	}
+
+	t.Run("full completion does not record partial missing metrics", func(t *testing.T) {
+		b := &BaseRunner{
+			RunnerRoleType: types.RoleCommittee,
+			NetworkConfig: &networkconfig.Network{
+				Beacon: &networkconfig.Beacon{
+					GenesisTime:  time.Now(),
+					SlotDuration: 50 * time.Millisecond,
+				},
+			},
+		}
+		b.watchDutyOutcome(context.Background(), zap.NewNop())
+		b.noteDutyProgress(9, 9, nil, false)
+		b.dutyConcluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
+
+		require.Eventually(t, func() bool {
+			m, ok := collectMetric(t, "ssv.runner.duty.outcome")
+			if !ok {
+				return false
+			}
+			sum := m.Data.(metricdata.Sum[int64])
+			return len(sum.DataPoints) > 0
+		}, time.Second, 5*time.Millisecond)
+
+		_, ok := collectMetric(t, "ssv.runner.duty.partial.missing_duties")
+		require.False(t, ok, "full completion must not record partial missing counter")
+		_, ok = collectMetric(t, "ssv.runner.duty.partial.missing_duties.distribution")
+		require.False(t, ok, "full completion must not record partial missing histogram")
+	})
+
+	t.Run("partial completion records exact counter and distinct histogram buckets", func(t *testing.T) {
+		recordPartialDutyMissing(t.Context(), types.RoleCommittee, 1)  // 1 missing out of 100
+		recordPartialDutyMissing(t.Context(), types.RoleCommittee, 90) // 90 missing out of 100
+
+		counterMetric, ok := collectMetric(t, "ssv.runner.duty.partial.missing_duties")
+		require.True(t, ok)
+		counterSum := counterMetric.Data.(metricdata.Sum[int64])
+		require.Len(t, counterSum.DataPoints, 1)
+		require.Equal(t, int64(91), counterSum.DataPoints[0].Value)
+		roleAttr, hasRole := counterSum.DataPoints[0].Attributes.Value("ssv.runner.role")
+		require.True(t, hasRole)
+		require.Equal(t, observability.RunnerRoleAttribute(types.RoleCommittee).Value.AsString(), roleAttr.AsString())
+
+		histMetric, ok := collectMetric(t, "ssv.runner.duty.partial.missing_duties.distribution")
+		require.True(t, ok)
+		histData := histMetric.Data.(metricdata.Histogram[int64])
+		require.Len(t, histData.DataPoints, 1)
+		dp := histData.DataPoints[0]
+		require.Equal(t, uint64(2), dp.Count)
+		require.Equal(t, int64(91), dp.Sum)
+
+		// Verify 1 and 90 landed in distinct histogram buckets.
+		nonZeroBuckets := 0
+		for _, c := range dp.BucketCounts {
+			if c > 0 {
+				nonZeroBuckets++
+			}
+		}
+		require.Equal(t, 2, nonZeroBuckets, "1 missing and 90 missing should fall into different histogram buckets")
 	})
 }

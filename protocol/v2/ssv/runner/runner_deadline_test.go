@@ -176,24 +176,14 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		require.Zero(t, logs.Len(), "a duty aborted by cancellation must not be reported")
 	})
 
-	attesterMap := func(count int) map[phase0.ValidatorIndex][32]byte {
-		m := make(map[phase0.ValidatorIndex][32]byte, count)
-		for i := 1; i <= count; i++ {
-			m[phase0.ValidatorIndex(i)] = [32]byte{byte(i)}
-		}
-		return m
-	}
-
 	t.Run("committee: partial submissions at deadline report partial with counts", func(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
 		b := newRunner()
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
-		for i := 1; i <= 8; i++ {
-			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
-		}
+		missing := []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}
+		b.noteDutyProgress(8, 9, missing, false)
 
 		require.Eventually(t, func() bool {
 			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
@@ -204,6 +194,8 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		require.Equal(t, uint64(8), entry["submitted_duties"])
 		require.Equal(t, uint64(9), entry["expected_duties"])
 		require.Equal(t, uint64(1), entry["missing_duties"])
+		require.Equal(t, missing, entry["missing_validators"])
+		require.Equal(t, false, entry["missing_validators_truncated"])
 	})
 
 	t.Run("committee: zero submissions at deadline still report stuck", func(t *testing.T) {
@@ -212,7 +204,7 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
+		b.noteDutyProgress(0, 9, nil, false)
 
 		require.Eventually(t, func() bool {
 			return logs.FilterMessageSnippet(deadlineSnippet).Len() == 1
@@ -226,10 +218,7 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
-		for i := 1; i <= 8; i++ {
-			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
-		}
+		b.noteDutyProgress(8, 9, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}, false)
 		b.noteDutyFailure(errors.New("partial signature signing failed"))
 
 		require.Eventually(t, func() bool {
@@ -246,7 +235,7 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		b.RunnerRoleType = spectypes.RoleCommittee
 
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
+		b.noteDutyProgress(0, 9, nil, false)
 		b.noteDutyFailure(errors.New("consensus failed"))
 
 		require.Eventually(t, func() bool {
@@ -257,54 +246,6 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		require.Zero(t, logs.FilterMessageSnippet(deadlineSnippet).Len())
 	})
 
-	t.Run("committee: concluding succeeded before deadline prevents partial", func(t *testing.T) {
-		core, logs := observer.New(zapcore.WarnLevel)
-		b := newRunner()
-		b.RunnerRoleType = spectypes.RoleCommittee
-
-		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
-		for i := 1; i <= 9; i++ {
-			b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, phase0.ValidatorIndex(i))
-		}
-		b.dutyConcluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
-
-		select {
-		case <-b.dutyOutcomeDone:
-		case <-t.Context().Done():
-			t.Fatalf("watcher did not exit: %v", t.Context().Err())
-		}
-		require.Zero(t, logs.Len(), "a concluded duty must not warn partial or stuck")
-	})
-
-	t.Run("committee: invalidating a previously submitted duty excludes it from submitted count", func(t *testing.T) {
-		core, logs := observer.New(zapcore.WarnLevel)
-		b := newRunner()
-		b.RunnerRoleType = spectypes.RoleCommittee
-
-		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(4), nil)
-		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 1)
-		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 2)
-
-		// Invalidate validator 1 (already submitted), then submit validator 3; validator 4 remains pending.
-		expected := attesterMap(4)
-		delete(expected, 1)
-		b.dutyProgress.setExpected(expected, nil)
-		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 3)
-
-		// Repeated submission of validator 2 must not inflate the count.
-		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 2)
-
-		require.Eventually(t, func() bool {
-			return logs.FilterMessageSnippet(partialSnippet).Len() == 1
-		}, time.Second, 5*time.Millisecond, "expected partial completion warning")
-		entry := logs.FilterMessageSnippet(partialSnippet).All()[0].ContextMap()
-		require.Equal(t, uint64(2), entry["submitted_duties"])
-		require.Equal(t, uint64(3), entry["expected_duties"])
-		require.Equal(t, uint64(1), entry["missing_duties"])
-	})
-
 	t.Run("previous duty watcher does not read progress from subsequent duty", func(t *testing.T) {
 		core, logs := observer.New(zapcore.WarnLevel)
 		b := newRunner()
@@ -312,14 +253,14 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 
 		// Duty 1 starts with 0 submissions and is never concluded.
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(9), nil)
+		b.noteDutyProgress(0, 9, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 99}}, false)
 
 		// Duty 2 starts immediately and records partial progress (1 of 2).
 		b.watchDutyOutcome(context.Background(), zap.New(core))
-		b.dutyProgress.setExpected(attesterMap(2), nil)
-		b.dutyProgress.recordSubmission(spectypes.BNRoleAttester, 1)
+		duty2Missing := []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}
+		b.noteDutyProgress(1, 2, duty2Missing, false)
 
-		// Duty 1's watcher must report stuck (0 submitted), and Duty 2's watcher must report partial (1 of 2).
+		// Duty 1's watcher must report stuck (0 submitted), and Duty 2's watcher must report partial (1 of 2) with its own missing list.
 		require.Eventually(t, func() bool {
 			return logs.FilterMessageSnippet(deadlineSnippet).Len() == 1 &&
 				logs.FilterMessageSnippet(partialSnippet).Len() == 1
@@ -328,6 +269,122 @@ func TestBaseRunner_watchDutyOutcome(t *testing.T) {
 		require.Equal(t, uint64(1), entry["submitted_duties"])
 		require.Equal(t, uint64(2), entry["expected_duties"])
 		require.Equal(t, uint64(1), entry["missing_duties"])
+		require.Equal(t, duty2Missing, entry["missing_validators"])
+		require.Equal(t, false, entry["missing_validators_truncated"])
+	})
+}
+
+// TestBaseRunner_noteDutyProgress verifies that noteDutyProgress is a no-op before a watcher starts
+// and overwrites the snapshot cleanly.
+func TestBaseRunner_noteDutyProgress(t *testing.T) {
+	(&BaseRunner{}).noteDutyProgress(1, 2, nil, false) // nil dutyProgress: must not panic
+
+	b := &BaseRunner{dutyProgress: &dutyProgress{}}
+	missing := []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 2}}
+	b.noteDutyProgress(1, 3, missing, true)
+	submitted, expected, gotMissing, truncated := b.dutyProgress.snapshot()
+	require.Equal(t, uint64(1), submitted)
+	require.Equal(t, uint64(3), expected)
+	require.Equal(t, missing, gotMissing)
+	require.True(t, truncated)
+
+	b.noteDutyProgress(2, 2, nil, false)
+	submitted, expected, gotMissing, truncated = b.dutyProgress.snapshot()
+	require.Equal(t, uint64(2), submitted)
+	require.Equal(t, uint64(2), expected)
+	require.Empty(t, gotMissing)
+	require.False(t, truncated)
+}
+
+// TestClassifyDeadlineOutcome verifies deadline outcome precedence and classification
+// deterministically without real-time slot timers.
+func TestClassifyDeadlineOutcome(t *testing.T) {
+	t.Run("concluded outcome wins over noted failure and partial progress", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+		progress := &dutyProgress{}
+		progress.store(8, 9, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}, false)
+		noted <- errors.New("partial sig failed")
+		concluded <- dutyConclusion{outcome: dutyOutcomeSucceeded}
+
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomeSucceeded, got.outcome)
+	})
+
+	t.Run("noted failure takes precedence over partial progress", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+		progress := &dutyProgress{}
+		progress.store(8, 9, []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}, false)
+		boom := errors.New("signing failed")
+		noted <- boom
+
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomeFailed, got.outcome)
+		require.ErrorIs(t, got.reason, boom)
+	})
+
+	t.Run("noted failure takes precedence over zero submissions", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+		progress := &dutyProgress{}
+		progress.store(0, 9, nil, false)
+		boom := errors.New("consensus failed")
+		noted <- boom
+
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomeFailed, got.outcome)
+		require.ErrorIs(t, got.reason, boom)
+	})
+
+	t.Run("partial progress returns partial with counts and diagnostics", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+
+		progress := &dutyProgress{}
+		missing := []missingValidator{{Role: spectypes.BNRoleAttester.String(), ValidatorIndex: 9}}
+		progress.store(8, 9, missing, false)
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomePartial, got.outcome)
+		require.Equal(t, uint64(8), got.submitted)
+		require.Equal(t, uint64(9), got.expected)
+		require.Equal(t, missing, got.missingValidators)
+		require.False(t, got.missingValidatorsTruncated)
+
+		progress.store(2, 5, missing, true)
+		got = classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomePartial, got.outcome)
+		require.Equal(t, uint64(2), got.submitted)
+		require.Equal(t, uint64(5), got.expected)
+		require.True(t, got.missingValidatorsTruncated)
+	})
+
+	t.Run("zero submissions returns default deadline outcome", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+		progress := &dutyProgress{}
+		progress.store(0, 9, nil, false)
+
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomeStuck, got.outcome)
+	})
+
+	t.Run("all submitted without conclusion falls back to deadline outcome", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+		progress := &dutyProgress{}
+		progress.store(9, 9, nil, false)
+
+		got := classifyDeadlineOutcome(concluded, noted, progress, dutyOutcomeStuck)
+		require.Equal(t, dutyOutcomeStuck, got.outcome)
+	})
+
+	t.Run("PTC preserves no_quorum and nil progress preserves stuck", func(t *testing.T) {
+		concluded := make(chan dutyConclusion, 1)
+		noted := make(chan error, 1)
+
+		require.Equal(t, dutyOutcomeNoQuorum, classifyDeadlineOutcome(concluded, noted, &dutyProgress{}, dutyOutcomeNoQuorum).outcome)
+		require.Equal(t, dutyOutcomeStuck, classifyDeadlineOutcome(concluded, noted, nil, dutyOutcomeStuck).outcome)
 	})
 }
 
