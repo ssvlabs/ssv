@@ -145,12 +145,7 @@ func setupPoPCommittee(t *testing.T, ctx context.Context, net *networkconfig.Net
 
 	eh, _, err := setupEventHandler(t, ctx, zaptest.NewLogger(t), net, ops[0], true)
 	require.NoError(t, err)
-	for _, op := range ops {
-		pubKey, err := op.privateKey.Public().Base64()
-		require.NoError(t, err)
-		_, err = eh.nodeStorage.SaveOperatorData(nil, &registrystorage.OperatorData{ID: op.id, PublicKey: pubKey, OwnerAddress: testAddr})
-		require.NoError(t, err)
-	}
+	saveOperators(t, eh, ops)
 	return eh, ops
 }
 
