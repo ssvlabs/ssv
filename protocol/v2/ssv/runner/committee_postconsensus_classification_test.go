@@ -18,14 +18,17 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 )
 
-// faultySubmitBeacon wraps the testing beacon node, failing the submits that have an error set here.
+// faultySubmitBeacon wraps the testing beacon node, counting the submits and failing those that have an error set here.
 type faultySubmitBeacon struct {
 	*protocoltesting.BeaconNodeWrapped
-	attestationsErr error
-	syncMessagesErr error
+	attestationsErr     error
+	syncMessagesErr     error
+	attestationsSubmits int
+	syncMessagesSubmits int
 }
 
 func (b *faultySubmitBeacon) SubmitAttestations(ctx context.Context, attestations []*spec.VersionedAttestation) error {
+	b.attestationsSubmits++
 	if b.attestationsErr != nil {
 		return b.attestationsErr
 	}
@@ -33,6 +36,7 @@ func (b *faultySubmitBeacon) SubmitAttestations(ctx context.Context, attestation
 }
 
 func (b *faultySubmitBeacon) SubmitSyncMessages(ctx context.Context, msgs []*altair.SyncCommitteeMessage) error {
+	b.syncMessagesSubmits++
 	if b.syncMessagesErr != nil {
 		return b.syncMessagesErr
 	}
@@ -75,7 +79,7 @@ func TestCommitteeRunnerProcessPostConsensus_MarksFailedOnSubmitError(t *testing
 
 // TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart is the regression test for #3210: when the
 // attestations or the sync-committee messages fail to submit, the other part is still submitted, and the duty
-// concludes failed with the error of each failed part.
+// concludes failed with the error of each failed part. Each part is submitted only once, even if it failed.
 func TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart(t *testing.T) {
 	attestationsErr := errors.New("beacon rejected attestations")
 	syncMessagesErr := errors.New("beacon rejected sync committee messages")
@@ -83,33 +87,36 @@ func TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart(t *test
 	for name, tc := range map[string]struct {
 		attestationsErr, syncMessagesErr error
 		wantBroadcasts                   int
+		wantOutcome                      dutyOutcome
 	}{
-		"attestations fail":            {attestationsErr: attestationsErr, wantBroadcasts: 2},
-		"sync committee messages fail": {syncMessagesErr: syncMessagesErr, wantBroadcasts: 1},
-		"both fail":                    {attestationsErr: attestationsErr, syncMessagesErr: syncMessagesErr},
+		"attestations fail":            {attestationsErr: attestationsErr, wantBroadcasts: 2, wantOutcome: dutyOutcomeFailed},
+		"sync committee messages fail": {syncMessagesErr: syncMessagesErr, wantBroadcasts: 1, wantOutcome: dutyOutcomeFailed},
+		"both fail":                    {attestationsErr: attestationsErr, syncMessagesErr: syncMessagesErr, wantOutcome: dutyOutcomeFailed},
+		"neither fails":                {wantBroadcasts: 3, wantOutcome: dutyOutcomeSucceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
-			base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
-			env := newCommitteeRunnerEnvWithBeacon(t, []int{1, 2}, &faultySubmitBeacon{
-				BeaconNodeWrapped: base,
+			beaconNode := &faultySubmitBeacon{
+				BeaconNodeWrapped: protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped),
 				attestationsErr:   tc.attestationsErr,
 				syncMessagesErr:   tc.syncMessagesErr,
-			})
+			}
+			env := newCommitteeRunnerEnvWithBeacon(t, []int{1, 2}, beaconNode)
 			// Validator 1 has both duties, validator 2 only the sync-committee one.
 			duty := ssvtestingutils.TestingCommitteeDuty([]int{1}, []int{1, 2}, spec.DataVersionElectra)
 
 			concluded, err := env.startAndDecideCommitteeDuty(t, duty)
 			require.NoError(t, err)
 
+			// Signer 3 brings the roots to quorum. Signer 4 comes after the submits.
 			var postConsensusErr error
-			for id := spectypes.OperatorID(1); id <= 3; id++ {
+			for id := spectypes.OperatorID(1); id <= 4; id++ {
 				msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
-				if err := env.runner.ProcessPostConsensus(context.Background(), env.logger, msg); err != nil {
-					postConsensusErr = err
-				}
+				postConsensusErr = errors.Join(postConsensusErr, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
 			}
 
-			require.Len(t, base.GetBroadcastedRoots(), tc.wantBroadcasts)
+			require.Equal(t, 1, beaconNode.attestationsSubmits)
+			require.Equal(t, 1, beaconNode.syncMessagesSubmits)
+			require.Len(t, beaconNode.GetBroadcastedRoots(), tc.wantBroadcasts)
 			require.Equal(t, tc.attestationsErr == nil, env.runner.HasSubmitted(spectypes.BNRoleAttester, 1))
 			require.Equal(t, tc.syncMessagesErr == nil, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 1))
 			require.Equal(t, tc.syncMessagesErr == nil, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 2))
@@ -118,18 +125,41 @@ func TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart(t *test
 			select {
 			case conclusion = <-concluded:
 			default:
-				t.Fatal("expected a failed duty conclusion, got none")
+				t.Fatal("expected a duty conclusion, got none")
 			}
-			require.Equal(t, dutyOutcomeFailed, conclusion.outcome, "a terminal submit failure must be classified failed")
+			require.Equal(t, tc.wantOutcome, conclusion.outcome, "a terminal submit failure must be classified failed")
 			for _, wantErr := range []error{tc.attestationsErr, tc.syncMessagesErr} {
 				if wantErr != nil {
 					require.ErrorIs(t, postConsensusErr, wantErr)
 					require.ErrorIs(t, conclusion.reason, wantErr)
 				}
 			}
-			require.False(t, env.runner.State.Succeeded, "a failed duty must not be marked succeeded")
+			require.Equal(t, tc.wantOutcome == dutyOutcomeSucceeded, env.runner.State.Succeeded, "a failed duty must not be marked succeeded")
 		})
 	}
+}
+
+// A terminal failure for one validator must not hold back what the others submit.
+func TestCommitteeRunnerProcessPostConsensus_TerminalFailureKeepsOtherValidators(t *testing.T) {
+	env := newCommitteeRunnerEnv(t, []int{1, 2}, &committeeDutyGuardStub{}, &doppelgangerStub{})
+	duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, []int{2}, spec.DataVersionElectra)
+
+	concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+	require.NoError(t, err)
+	env.runner.Share[1] = withUnrelatedValidatorKey(env.runner.Share[1])
+
+	var postConsensusErr error
+	for id := spectypes.OperatorID(1); id <= 3; id++ {
+		msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+		postConsensusErr = errors.Join(postConsensusErr, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+	}
+
+	require.ErrorContains(t, postConsensusErr, "invalid signatures")
+	requireConcluded(t, concluded, dutyOutcomeFailed)
+	require.False(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 1))
+	require.True(t, env.runner.HasSubmitted(spectypes.BNRoleAttester, 2))
+	require.True(t, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 2))
+	require.Len(t, env.beacon.GetBroadcastedRoots(), 2)
 }
 
 // pairedSubmitBeacon wraps the testing beacon node, holding each of the two submits until the other one has
