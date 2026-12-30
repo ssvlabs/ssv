@@ -64,7 +64,7 @@ type clusterBeacon struct {
 	envelopeErr error
 }
 
-func (b *clusterBeacon) GetGloasBeaconBlock(_ context.Context, _ phase0.Slot, _, _ []byte, _ *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (b *clusterBeacon) GetGloasBeaconBlock(_ context.Context, _ phase0.Slot, _, _ []byte, _ *gloas.ProduceBuilderConfig, _ *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
 	return &gloas.ProducedBlock{Block: b.block, Envelope: b.envelope}, nil
 }
 

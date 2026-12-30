@@ -62,6 +62,8 @@ type proposerTestBeacon struct {
 	selfBuildEnvelope   *gloas.ProducedEnvelope
 	selfBuildErr        error
 	gloasProduceConfigs []*gloas.ProduceBuilderConfig // each Gloas produce's builder config, in call order
+	// gloasProduceFeeRecipients is the fee recipient each Gloas produce names, in call order; nil = none
+	gloasProduceFeeRecipients []*bellatrix.ExecutionAddress
 }
 
 func newProposerTestBeacon(proposal *api.VersionedProposal) *proposerTestBeacon {
@@ -85,12 +87,13 @@ func (b *proposerTestBeacon) SubmitBeaconBlock(_ context.Context, block *api.Ver
 	return b.submitErr
 }
 
-func (b *proposerTestBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (b *proposerTestBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig, feeRecipient *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
 	b.getCalls++
 	b.lastGetSlot = slot
 	b.lastGetGraffiti = append([]byte(nil), graffiti...)
 	b.lastGetRandao = append([]byte(nil), randao...)
 	b.gloasProduceConfigs = append(b.gloasProduceConfigs, builderConfig)
+	b.gloasProduceFeeRecipients = append(b.gloasProduceFeeRecipients, feeRecipient)
 	if builderConfig != nil && builderConfig.BuilderBoostFactor == 0 {
 		if b.selfBuildErr != nil {
 			return nil, b.selfBuildErr
@@ -1592,6 +1595,55 @@ func TestProposerRunnerGloasSelfBuildFeeRecipient(t *testing.T) {
 			} else {
 				require.Equal(t, tc.wantLookup, logged["error"])
 			}
+		})
+	}
+}
+
+// Both of an operator's block requests, the first one and the self-build fallback, name the owner's fee recipient as of
+// the slot's cutoff, or the current one if that can't be read, or none. The zero address is named like any other, as
+// the proposer preferences carry it too.
+func TestProposerRunnerGloasRequestedFeeRecipient(t *testing.T) {
+	t.Parallel()
+
+	version := networkconfig.DataVersionGloas
+	duty := ssvtestingutils.TestingProposerDutyV(version)
+	cfg := gloasTestConfig(duty.Slot)
+	cutoff := cfg.ProposerPreferencesFeeRecipientCutoff(cfg.EstimatedEpochAtSlot(duty.Slot))
+	zero, atCutoff, current := bellatrix.ExecutionAddress{}, bellatrix.ExecutionAddress{0xa1}, bellatrix.ExecutionAddress{0xb2}
+	for _, tc := range []struct {
+		name              string
+		atCutoff, current *bellatrix.ExecutionAddress // the owner's; nil: can't be read
+		want              *bellatrix.ExecutionAddress // the one named; nil: none
+	}{
+		{name: "both known", atCutoff: &atCutoff, current: &current, want: &atCutoff},
+		{name: "cutoff's unknown", current: &current, want: &current},
+		{name: "current unknown", atCutoff: &atCutoff, want: &atCutoff},
+		{name: "both unknown"},
+		{name: "zero address as of the cutoff", atCutoff: &zero, current: &current, want: &zero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			selfBuild, selfBuildEnvelope := gloasSelfBuildProposal(t, duty.Slot)
+			beacon := newProposerTestBeacon(nil)
+			beacon.getGloasBlock = gloasExternalBuildProposal(duty.Slot).Block
+			beacon.selfBuildBlock, beacon.selfBuildEnvelope = selfBuild.Block, selfBuildEnvelope
+			runner, keySet, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, cfg)
+			runner.cutoffFeeRecipientProvider, runner.feeRecipientProvider = errFeeRecipientProvider{}, currentFeeRecipients{}
+			if tc.atCutoff != nil {
+				runner.cutoffFeeRecipientProvider = &cutoffRecordingFeeRecipientProvider{byCutoff: map[uint64]bellatrix.ExecutionAddress{cutoff: *tc.atCutoff}}
+			}
+			if tc.current != nil {
+				runner.feeRecipientProvider = currentFeeRecipients{spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey): *tc.current}
+			}
+			// The external bid pays another address than this one, so the operator falls back to a self-build.
+			setControllerValCheck(runner, fixedFeeRecipientProvider{addr: bellatrix.ExecutionAddress{0xc3}})
+
+			require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+			processPreConsensusQuorum(t, runner, keySet, version)
+
+			require.Equal(t, []*gloas.ProduceBuilderConfig{nil, gloas.SelfBuildProduceConfig()}, beacon.gloasProduceConfigs)
+			require.Equal(t, []*bellatrix.ExecutionAddress{tc.want, tc.want}, beacon.gloasProduceFeeRecipients)
 		})
 	}
 }

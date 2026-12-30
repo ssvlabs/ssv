@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/attestantio/go-eth2-client/api"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
@@ -167,7 +168,7 @@ type producedResult struct {
 func produceAsync(ctx context.Context, client *GoClient, builderConfig *gloas.ProduceBuilderConfig) <-chan producedResult {
 	result := make(chan producedResult, 1)
 	go func() {
-		block, err := client.GetGloasBeaconBlock(ctx, 7, nil, testRandao, builderConfig)
+		block, err := client.GetGloasBeaconBlock(ctx, 7, nil, testRandao, builderConfig, nil)
 		result <- producedResult{block: block, err: err}
 	}()
 	return result
@@ -192,7 +193,7 @@ func TestGetGloasBeaconBlock(t *testing.T) {
 	contents := testGloasContents(t)
 	node := newFakeNode(t, produceRoute, produceResponse(t, contents, true))
 
-	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, []byte{0x02}, testRandao, nil)
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, []byte{0x02}, testRandao, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, phase0.Slot(7), got.Block.Slot)
 	require.Empty(t, got.BuilderURL)
@@ -215,12 +216,33 @@ func TestGetGloasBeaconBlock(t *testing.T) {
 	require.Equal(t, neutral, body)
 }
 
+// The fee recipient is sent as a query parameter, in lowercase because Lodestar compares it as a string. With
+// none, the parameter is left out: Lodestar would take an empty one for an address.
+func TestGetGloasBeaconBlock_FeeRecipient(t *testing.T) {
+	for name, tc := range map[string]struct {
+		feeRecipient *bellatrix.ExecutionAddress
+		want         []string // the parameter's values
+	}{
+		"set":   {feeRecipient: &bellatrix.ExecutionAddress{0xab, 0xcd}, want: []string{"0xabcd" + strings.Repeat("00", 18)}},
+		"unset": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := newFakeNode(t, produceRoute, produceResponse(t, testGloasContents(t), true))
+
+			_, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, tc.feeRecipient)
+			require.NoError(t, err)
+			req, _ := node.lastRequest(t)
+			require.Equal(t, tc.want, req.URL.Query()["fee_recipient"])
+		})
+	}
+}
+
 // A self-build that comes back without its payload fails its beacon node: the payload was asked for, and the
 // proposer runner can't propose the block without it.
 func TestGetGloasBeaconBlock_SelfBuildWithoutPayload(t *testing.T) {
 	node := newFakeNode(t, produceRoute, produceResponse(t, testGloasBlock(), false))
 
-	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, nil)
 	require.ErrorContains(t, err, "self-build block without its payload")
 	require.Nil(t, got)
 }
@@ -235,7 +257,7 @@ func TestGetGloasBeaconBlock_BuilderBid(t *testing.T) {
 	bid.BuilderIndex, bid.Value = 5, 10 // a builder's bid at its entry's min_bid
 	node := newFakeNode(t, produceRoute, produceResponse(t, block, false, mocks.WithHeader("Eth-Builder-Url", builderURL)))
 
-	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, cfg)
+	got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, cfg, nil)
 	require.NoError(t, err)
 	require.Equal(t, builderURL, got.BuilderURL)
 	require.Equal(t, gloas.BuilderIndex(5), got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
@@ -339,7 +361,7 @@ func TestGetGloasBeaconBlock_SlowNodeDoesNotDelayTheBlock(t *testing.T) {
 
 	recordedBefore := recordedCLRequests(t, "GetGloasBeaconBlock", nil)
 	start := time.Now()
-	got, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	got, err := client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, nil)
 	took := time.Since(start)
 	require.NoError(t, err)
 	require.Equal(t, phase0.Slot(7), got.Block.Slot)
@@ -429,7 +451,7 @@ func TestGetGloasBeaconBlock_BidChecksSkipped(t *testing.T) {
 			node := newFakeNode(t, produceRoute, produceResponse(t, block, false,
 				mocks.WithHeader("Eth-Builder-Url", builderURL), mocks.WithHeader("Eth-Execution-Payload-Value", tc.reported)))
 
-			got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig(builderURL, 10))
+			got, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, testBuilderConfig(builderURL, 10), nil)
 			require.NoError(t, err)
 			require.Equal(t, gloas.BuilderIndex(5), got.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
 			require.Equal(t, builderURL, got.BuilderURL)
@@ -454,7 +476,7 @@ func TestGetGloasBeaconBlock_RequiredHeaders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			node := newFakeNode(t, produceRoute, mocks.NewResponse(ssz, contentType, tc.header))
 
-			_, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+			_, err := newFakeNodeClient(t, node).GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, nil)
 			require.ErrorContains(t, err, tc.missing)
 		})
 	}
