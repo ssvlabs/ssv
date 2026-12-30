@@ -168,9 +168,9 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsEachRoot(t *testing.T
 	requireConcluded(t, concluded, dutyOutcomeSucceeded)
 }
 
-// The contributions one message brings to quorum are submitted in the decided value's order, whatever the order of
-// the message's partial signatures.
-func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsInValueOrder(t *testing.T) {
+// The contributions one message brings to quorum are submitted in the order of that message's partial signatures, as
+// in ssv-spec, not in the decided value's order or an earlier message's.
+func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsInMessageOrder(t *testing.T) {
 	t.Parallel()
 
 	ctx, logger := t.Context(), zap.NewNop()
@@ -178,12 +178,17 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsInValueOrder(t *testi
 	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.NoError(t, err)
-	for op := spectypes.OperatorID(1); op <= keySet.Threshold; op++ {
-		msg := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
-		slices.Reverse(msg.Messages)
-		require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
+	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
+		return spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
 	}
-	require.Equal(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
+
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(1)))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(2)))
+	// Operator 3's message completes the three quorums, with its partial signatures in reverse.
+	reversed := msg(3)
+	slices.Reverse(reversed.Messages)
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, reversed))
+	require.Equal(t, []uint64{2, 1, 0}, testBeacon.submittedSubnets)
 	requireConcluded(t, concluded, dutyOutcomeSucceeded)
 }
 

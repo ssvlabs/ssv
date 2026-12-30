@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -361,6 +362,34 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPostConsensus(ctx context.Context
 		}
 	}()
 
+	// The roots this message brought to quorum come in map order. Put them in the order of the message's partial
+	// signatures, as in ssv-spec, so that the same messages always give the same order of submissions.
+	inMessageOrder := make([][32]byte, 0, len(roots))
+	for _, msg := range signedMsg.Messages {
+		if slices.Contains(roots, msg.SigningRoot) {
+			inMessageOrder = append(inMessageOrder, msg.SigningRoot)
+		}
+	}
+	roots = inMessageOrder
+
+	// Each root's contribution is submitted on its own, so a root that fails to reconstruct or submit doesn't
+	// hold the others back; a recoverable one is submitted once a later share brings it back to quorum.
+	sigs := make(map[[32]byte]phase0.BLSSignature, len(roots))
+	var errs batchErrs
+	for _, root := range roots {
+		span.AddEvent("reconstructing beacon signature", trace.WithAttributes(observability.BeaconBlockRootAttribute(root)))
+		sig, err := r.reconstructQuorumSig(r.State.PostConsensusContainer, root, r.GetShare(), "post-consensus")
+		if err != nil {
+			errs.add(err)
+			continue
+		}
+		sigs[root] = sig
+	}
+	if errs.err() == nil {
+		r.measurements.EndPostConsensus()
+		recordPostConsensusDuration(ctx, r.measurements.PostConsensusTime(), ssvtypes.RoleSyncCommitteeContribution)
+	}
+
 	// get contributions
 	validatorConsensusData := &spectypes.ProposerConsensusData{}
 	err = validatorConsensusData.Decode(r.State.DecidedValue)
@@ -371,8 +400,8 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPostConsensus(ctx context.Context
 	if err != nil {
 		return fmt.Errorf("could not get contributions: %w", err)
 	}
-	// Build each contribution's object and signing root once. The steps below take the contributions in the decided
-	// value's order, so that the ones a message brings to quorum are submitted in it: roots has them in map order.
+	// Build each contribution's object and signing root once: the submissions below and the check that ends the
+	// duty both go by them.
 	contribAndProofs := make([]*altair.ContributionAndProof, len(contributions))
 	contribAndProofRoots := make([]phase0.Root, len(contributions))
 	for i, contribution := range contributions {
@@ -382,65 +411,53 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPostConsensus(ctx context.Context
 		}
 	}
 
-	// Each root's contribution is submitted on its own, so a root that fails to reconstruct or submit doesn't
-	// hold the others back; a recoverable one is submitted once a later share brings it back to quorum.
-	sigs := make(map[phase0.Root]phase0.BLSSignature, len(roots))
-	var errs batchErrs
-	for _, contribAndProofRoot := range contribAndProofRoots {
-		if !slices.Contains(roots, [32]byte(contribAndProofRoot)) {
-			continue // not brought to quorum by this message
-		}
-		span.AddEvent("reconstructing beacon signature", trace.WithAttributes(observability.BeaconBlockRootAttribute(contribAndProofRoot)))
-		sig, err := r.reconstructQuorumSig(r.State.PostConsensusContainer, contribAndProofRoot, r.GetShare(), "post-consensus")
-		if err != nil {
-			errs.add(err)
-			continue
-		}
-		sigs[contribAndProofRoot] = sig
-	}
-	if errs.err() == nil {
-		r.measurements.EndPostConsensus()
-		recordPostConsensusDuration(ctx, r.measurements.PostConsensusTime(), ssvtypes.RoleSyncCommitteeContribution)
-	}
-
 	const submittingSyncCommitteeEvent = "submitting sync committee contributions"
 	span.AddEvent(submittingSyncCommitteeEvent)
 	logger.Debug(submittingSyncCommitteeEvent)
 
 	successfullySubmittedContributions := int64(0)
 	start := time.Now()
-	for i, contribAndProofRoot := range contribAndProofRoots {
-		sig, ok := sigs[contribAndProofRoot]
+	for _, root := range roots {
+		sig, ok := sigs[root]
 		if !ok {
 			continue
 		}
+		for i, contribAndProofRoot := range contribAndProofRoots {
+			// match the right contrib and proof root to signed root
+			if !bytes.Equal(root[:], contribAndProofRoot[:]) {
+				span.AddEvent("incorrect root, skipping")
+				continue // not the correct root
+			}
 
-		signedContribAndProof := &altair.SignedContributionAndProof{
-			Message:   contribAndProofs[i],
-			Signature: sig,
+			signedContribAndProof := &altair.SignedContributionAndProof{
+				Message:   contribAndProofs[i],
+				Signature: sig,
+			}
+
+			const submittingContributionEvent = "submitting sync committee contribution"
+			span.AddEvent(submittingContributionEvent)
+			logger.Debug(submittingContributionEvent)
+
+			reqStart := time.Now()
+			if err := r.GetBeaconNode().SubmitSignedContributionAndProof(ctx, signedContribAndProof); err != nil {
+				recordFailedSubmission(ctx, spectypes.BNRoleSyncCommitteeContribution)
+				logger.Error("❌ could not submit to Beacon chain reconstructed contribution and proof",
+					fields.Took(time.Since(reqStart)),
+					zap.Error(err),
+				)
+				errs.terminal = fmt.Errorf("could not submit to Beacon chain reconstructed contribution and proof: %w", err)
+				break
+			}
+
+			successfullySubmittedContributions++
+			r.submittedContributions = append(r.submittedContributions, contribAndProofRoot)
+
+			const submittedContributionEvent = "successfully submitted sync committee contribution"
+			span.AddEvent(submittedContributionEvent)
+			logger.Debug(submittedContributionEvent, fields.Took(time.Since(reqStart)))
+
+			break
 		}
-
-		const submittingContributionEvent = "submitting sync committee contribution"
-		span.AddEvent(submittingContributionEvent)
-		logger.Debug(submittingContributionEvent)
-
-		reqStart := time.Now()
-		if err := r.GetBeaconNode().SubmitSignedContributionAndProof(ctx, signedContribAndProof); err != nil {
-			recordFailedSubmission(ctx, spectypes.BNRoleSyncCommitteeContribution)
-			logger.Error("❌ could not submit to Beacon chain reconstructed contribution and proof",
-				fields.Took(time.Since(reqStart)),
-				zap.Error(err),
-			)
-			errs.terminal = fmt.Errorf("could not submit to Beacon chain reconstructed contribution and proof: %w", err)
-			continue
-		}
-
-		successfullySubmittedContributions++
-		r.submittedContributions = append(r.submittedContributions, contribAndProofRoot)
-
-		const submittedContributionEvent = "successfully submitted sync committee contribution"
-		span.AddEvent(submittedContributionEvent)
-		logger.Debug(submittedContributionEvent, fields.Took(time.Since(reqStart)))
 	}
 	currentDutySlot, err := r.currentDutySlot()
 	if err != nil {
@@ -459,8 +476,8 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPostConsensus(ctx context.Context
 	)
 
 	// The duty succeeds once every contribution of the decided value is submitted. A call can end without an error
-	// before that: roots that bad shares cost their quorum return to it on different messages. A contribution that
-	// failed terminally is never submitted, so its duty stays failed.
+	// before that: roots that lost their quorum to bad shares return to it on different messages. A contribution
+	// that failed terminally is never submitted, so its duty stays failed.
 	for _, contribAndProofRoot := range contribAndProofRoots {
 		if !slices.Contains(r.submittedContributions, contribAndProofRoot) {
 			return nil
