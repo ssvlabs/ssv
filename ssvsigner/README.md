@@ -388,7 +388,8 @@ On startup, after syncing the registry, the SSV node removes from the signer the
 and that are no longer in its registry. It recognizes them by the slashing records in its database, so shares that
 something else added stay, and so do its own from before the database was deleted. Nodes that run the same operator on
 one signer must run the same version with the same network configuration: a node whose registry lacks a validator that
-it had before removes the share for the others too.
+it had before removes the share for the others too. A node that removes more than five shares at once logs a warning,
+since it can be a sign of such a mismatch.
 
 When upgrading from an `ssv-signer` version without the data protection key, upgrade every replica behind one endpoint
 before restarting nodes: the probe encrypts and decrypts in separate requests, so a node can fail to start against old

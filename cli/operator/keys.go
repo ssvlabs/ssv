@@ -82,6 +82,11 @@ func ensureNoMissingKeys(
 // as Web3Signer takes about 0.2s to delete one. The next start removes the rest.
 const leftoverKeysTimeout = 2 * time.Minute
 
+// manyLeftoverKeys is how many keys removeLeftoverKeys can remove without a warning. More can be fine, as after
+// a move to a new registry contract, but can also mean that two nodes run the same operator on one signer and sync
+// different registries: each then removes keys that the other one needs.
+const manyLeftoverKeys = 5
+
 // removeLeftoverKeys removes from the remote signer the share keys that the node added for validators which
 // are no longer in its registry (see ekm.RemoteKeyManager.RemoveLeftoverShares). The node doesn't use them,
 // so a failure is only logged, and the next start tries again.
@@ -107,9 +112,13 @@ func removeLeftoverKeys(
 	shares := nodeStorage.Shares().List(nil, registrystorage.ByOperatorID(operatorDataStore.GetOperatorID()))
 
 	removed, err := keyManager.RemoveLeftoverShares(ctx, sharePubKeys(shares))
-	if len(removed) > 0 {
-		logger.Info("removed leftover share keys from the remote signer: their validators are no longer in the registry",
-			keysField(removed))
+	const removedMsg = "removed leftover share keys from the remote signer: their validators are no longer in the registry"
+	switch {
+	case len(removed) > manyLeftoverKeys:
+		logger.Warn(removedMsg+". If another node of this operator uses the same signer, make sure that it runs "+
+			"the same version with the same network config", keysField(removed))
+	case len(removed) > 0:
+		logger.Info(removedMsg, keysField(removed))
 	}
 	if err != nil {
 		logger.Warn("could not clean up leftover share keys in the remote signer, trying again at the next start",

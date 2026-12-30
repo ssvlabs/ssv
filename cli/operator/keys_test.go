@@ -273,8 +273,12 @@ func registryShare(operatorID spectypes.OperatorID, validatorPubKey spectypes.Va
 
 func Test_removeLeftoverKeys(t *testing.T) {
 	const operatorID = spectypes.OperatorID(1)
-	active, liquidated := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}
-	leftover, foreign := phase0.BLSPubKey{3}, phase0.BLSPubKey{4}
+	active, liquidated, foreign := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}, phase0.BLSPubKey{3}
+	many := make([]phase0.BLSPubKey, manyLeftoverKeys+1)
+	for i := range many {
+		many[i] = phase0.BLSPubKey{4, byte(i)}
+	}
+	few := many[:manyLeftoverKeys]
 
 	operatorPrivKey, err := keys.GeneratePrivateKey()
 	require.NoError(t, err)
@@ -282,26 +286,39 @@ func Test_removeLeftoverKeys(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		operatorID  spectypes.OperatorID
+		leftover    []phase0.BLSPubKey
 		failDeletes bool
-		wantKeys    []phase0.BLSPubKey
+		wantKept    bool // the leftover keys
+		wantLevel   zapcore.Level
 		wantLog     string
 	}{
 		{
-			name:       "removes only the leftover key",
+			name:       "removes only the leftover keys",
 			operatorID: operatorID,
-			wantKeys:   []phase0.BLSPubKey{active, liquidated, foreign},
+			leftover:   few,
+			wantLevel:  zapcore.InfoLevel,
+			wantLog:    "removed leftover share keys from the remote signer",
+		},
+		{
+			name:       "warns when it removes many",
+			operatorID: operatorID,
+			leftover:   many,
+			wantLevel:  zapcore.WarnLevel,
 			wantLog:    "removed leftover share keys from the remote signer",
 		},
 		{
 			name:       "removes nothing while the operator isn't in the registry",
 			operatorID: 0,
-			wantKeys:   []phase0.BLSPubKey{active, liquidated, leftover, foreign},
+			leftover:   few,
+			wantKept:   true,
 		},
 		{
 			name:        "only logs a failure",
 			operatorID:  operatorID,
+			leftover:    few,
 			failDeletes: true,
-			wantKeys:    []phase0.BLSPubKey{active, liquidated, leftover, foreign},
+			wantKept:    true,
+			wantLevel:   zapcore.WarnLevel,
 			wantLog:     "could not clean up leftover share keys in the remote signer",
 		},
 	} {
@@ -320,7 +337,7 @@ func Test_removeLeftoverKeys(t *testing.T) {
 			km, err := ekm.NewRemoteKeyManager(t.Context(), zap.NewNop(), beacon, ssvsigner.NewClient(signer.URL),
 				ekmadapter.NewDatabaseAdapter(db), operatorDataStore.GetOperatorID)
 			require.NoError(t, err)
-			for _, pubKey := range []phase0.BLSPubKey{active, liquidated, leftover} {
+			for _, pubKey := range append([]phase0.BLSPubKey{active, liquidated}, tt.leftover...) {
 				require.NoError(t, km.AddShare(t.Context(), []byte{1}, pubKey))
 			}
 
@@ -334,12 +351,17 @@ func Test_removeLeftoverKeys(t *testing.T) {
 
 			removeLeftoverKeys(t.Context(), zap.New(core), nodeStorage, operatorDataStore, km)
 
-			require.ElementsMatch(t, tt.wantKeys, signer.Keys())
+			wantKeys := []phase0.BLSPubKey{active, liquidated, foreign}
+			if tt.wantKept {
+				wantKeys = append(wantKeys, tt.leftover...)
+			}
+			require.ElementsMatch(t, wantKeys, signer.Keys())
 			if tt.wantLog == "" {
 				require.Zero(t, logs.Len())
 				return
 			}
 			require.Equal(t, 1, logs.Len())
+			require.Equal(t, tt.wantLevel, logs.All()[0].Level)
 			require.Contains(t, logs.All()[0].Message, tt.wantLog)
 		})
 	}
