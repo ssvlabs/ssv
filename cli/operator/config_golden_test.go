@@ -1,14 +1,13 @@
 package operator
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	globalcfg "github.com/ssvlabs/ssv/cli/config"
+	"github.com/ssvlabs/ssv/cli/config/configtest"
 )
 
 // Test_config_defaults_golden is the project-wide backward-compatibility guard for moving config
@@ -19,12 +18,31 @@ import (
 //
 // Regenerate intentionally — only when a default change is deliberate — with:
 //
-//	UPDATE_GOLDEN=1 go test ./cli/operator -run Test_config_defaults_golden
+//	UPDATE_GOLDEN=1 go test ./cli/operator -run _golden
 func Test_config_defaults_golden(t *testing.T) {
 	var c config
 	c.ApplyDefaults()
 
-	assertDefaultsGolden(t, filepath.Join("testdata", "defaults.golden.json"), &c)
+	configtest.AssertDefaultsGolden(t, filepath.Join("testdata", "defaults.golden.json"), &c)
+}
+
+// Test_config_envNames_golden pins the operator's env var names. It does not replace literal-name load
+// tests like Test_config_load_legacyProposerRoundTimeout for the settings operators reach for
+// mid-incident.
+//
+// Regenerate intentionally, only when an env var is deliberately added or renamed, with:
+//
+//	UPDATE_GOLDEN=1 go test ./cli/operator -run _golden
+func Test_config_envNames_golden(t *testing.T) {
+	configtest.AssertEnvNamesGolden(t, filepath.Join("testdata", "envnames.golden.json"), &config{})
+}
+
+func Test_config_envNames_matchCleanenv(t *testing.T) {
+	configtest.AssertEnvNamesMatchCleanenv(t, &config{})
+}
+
+func Test_config_fields_wellFormed(t *testing.T) {
+	configtest.AssertFieldsWellFormed(t, &config{})
 }
 
 // Test_config_load_missingRequiredFieldErrors guards the other half of the defaults migration:
@@ -36,32 +54,4 @@ func Test_config_load_missingRequiredFieldErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("p2p:\n  TcpPort: 13001\n"), 0o600))
 	require.Error(t, c.load(path, ""))
-}
-
-// assertDefaultsGolden snapshots the env-backed scalar fields of a config (via the shared describer)
-// and compares them to the committed golden, or rewrites the golden when UPDATE_GOLDEN is set. Kept
-// self-contained so cli/operator and cli/bootnode stay independent packages.
-func assertDefaultsGolden(t *testing.T, goldenPath string, cfg any) {
-	t.Helper()
-
-	snapshot := map[string]string{}
-	for _, d := range globalcfg.Describe(cfg) {
-		if d.EnvName != "" { // skip nested-struct container rows
-			snapshot[d.YAMLPath] = d.Default
-		}
-	}
-	data, err := json.MarshalIndent(snapshot, "", "  ")
-	require.NoError(t, err)
-	data = append(data, '\n')
-
-	if os.Getenv("UPDATE_GOLDEN") != "" {
-		require.NoError(t, os.MkdirAll(filepath.Dir(goldenPath), 0o755))
-		require.NoError(t, os.WriteFile(goldenPath, data, 0o644))
-		t.Logf("wrote golden %s", goldenPath)
-		return
-	}
-
-	want, err := os.ReadFile(goldenPath)
-	require.NoError(t, err, "missing golden file; regenerate with UPDATE_GOLDEN=1")
-	require.JSONEq(t, string(want), string(data))
 }
