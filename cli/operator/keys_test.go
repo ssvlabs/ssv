@@ -183,6 +183,7 @@ type fakeSSVSigner struct {
 
 	mu          sync.Mutex
 	keys        []phase0.BLSPubKey
+	failLists   int // how many more requests for the keys fail
 	failDeletes bool
 }
 
@@ -210,6 +211,11 @@ func (s *fakeSSVSigner) handleValidators(w http.ResponseWriter, r *http.Request)
 
 	switch r.Method {
 	case http.MethodGet:
+		if s.failLists > 0 {
+			s.failLists--
+			http.Error(w, "web3signer is starting up", http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(s.keys)
 
 	case http.MethodPost:
@@ -250,6 +256,13 @@ func (s *fakeSSVSigner) handleValidators(w http.ResponseWriter, r *http.Request)
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	}
+}
+
+// FailLists makes the next n requests for the signer's keys fail.
+func (s *fakeSSVSigner) FailLists(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failLists = n
 }
 
 // Keys returns the share keys that the signer holds.

@@ -388,10 +388,11 @@ func Test_newNode_dropsShareAccountsWithStaleRegistry(t *testing.T) {
 	})
 }
 
-// eventlessExecutionClient is a headersExecutionClient that is healthy and has no registry events.
+// eventlessExecutionClient is a headersExecutionClient that is healthy and has no registry events. onHistoricalSync
+// runs when the historical sync asks for them.
 type eventlessExecutionClient struct {
 	headersExecutionClient
-	historySynced bool
+	onHistoricalSync func()
 }
 
 func (c *eventlessExecutionClient) Healthy(context.Context) error { return nil }
@@ -401,7 +402,7 @@ func (c *eventlessExecutionClient) Filterer() (*contract.ContractFilterer, error
 }
 
 func (c *eventlessExecutionClient) FetchHistoricalLogs(context.Context, uint64) (<-chan executionclient.BlockLogs, <-chan error, error) {
-	c.historySynced = true
+	c.onHistoricalSync()
 	return nil, nil, executionclient.ErrNothingToSync
 }
 
@@ -416,11 +417,11 @@ func (healthyBeaconClient) GetValidatorData(context.Context, []phase0.BLSPubKey)
 	return nil, nil
 }
 
-// Test_node_start_removesLeftoverKeysBeforeOngoingSync restarts a node with a remote signer on its kept
-// database with another fork schedule. The registry is dropped, and the sync adds only one of its two
-// validators back. The other one's share key must be gone from the signer once the ongoing sync starts,
-// which can add the same key again.
-func Test_node_start_removesLeftoverKeysBeforeOngoingSync(t *testing.T) {
+// Test_node_start_removesLeftoverKeysBetweenSyncs restarts a node with a remote signer on its kept database with
+// another fork schedule. The registry is dropped, and the historical sync adds only one of its two validators back.
+// The other one's share key must be gone from the signer once the ongoing sync starts, which can add the same key
+// again. That must also work while the signer is still starting up.
+func Test_node_start_removesLeftoverKeysBetweenSyncs(t *testing.T) {
 	const lastBlock = uint64(5_000)
 	accepted, refused, foreign := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}, phase0.BLSPubKey{3}
 	operatorPrivKey, err := keys.GeneratePrivateKey()
@@ -461,23 +462,28 @@ func Test_node_start_removesLeftoverKeysBeforeOngoingSync(t *testing.T) {
 		require.False(t, found, "the registry is dropped")
 		require.ElementsMatch(t, []phase0.BLSPubKey{accepted, refused, foreign}, signer.Keys(), "the drop doesn't touch the signer")
 
-		// Add back what the historical sync would: the operator and the validator that it accepts.
-		operator := &registrystorage.OperatorData{ID: 1, PublicKey: n.operatorDataStore.GetOperatorData().PublicKey}
-		_, err = n.nodeStorage.SaveOperatorData(nil, operator)
-		require.NoError(t, err)
-		n.operatorDataStore.SetOperatorData(operator)
-		require.NoError(t, n.keyManager.AddShare(ctx, []byte{1}, accepted))
-		require.NoError(t, n.nodeStorage.Shares().Save(nil, registryShare(operator.ID, spectypes.ValidatorPK{1}, accepted[:])))
+		// The historical sync adds back the operator and the validator that it accepts. The signer then fails the
+		// first request for its keys.
+		historySynced := false
+		el.onHistoricalSync = func() {
+			operator := &registrystorage.OperatorData{ID: 1, PublicKey: n.operatorDataStore.GetOperatorData().PublicKey}
+			_, err := n.nodeStorage.SaveOperatorData(nil, operator)
+			require.NoError(t, err)
+			n.operatorDataStore.SetOperatorData(operator)
+			require.NoError(t, n.keyManager.AddShare(ctx, []byte{1}, accepted))
+			require.NoError(t, n.nodeStorage.Shares().Save(nil, registryShare(operator.ID, spectypes.ValidatorPK{1}, accepted[:])))
+			signer.FailLists(1)
+			historySynced = true
+		}
 
 		p2pNetwork := n.p2pNetwork
 		defer func() { n.p2pNetwork = p2pNetwork }() // for close
 		n.p2pNetwork = &recordingP2PNetwork{}
 
 		// The first service that starts after the historical sync is the ongoing sync. None of them runs here.
-		el.historySynced = false
 		var keysAtOngoingSync []phase0.BLSPubKey
 		require.NoError(t, n.start(ctx, func(func() error) {
-			if el.historySynced && keysAtOngoingSync == nil {
+			if historySynced && keysAtOngoingSync == nil {
 				keysAtOngoingSync = signer.Keys()
 			}
 		}))
