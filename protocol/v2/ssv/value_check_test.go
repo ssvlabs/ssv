@@ -320,11 +320,45 @@ func TestAggregatorChecker_AggregateAndProofDuty(t *testing.T) {
 	}
 }
 
+// --- legacy (per-validator) sync committee contribution checker ---
+
+// contributionValue is a sync committee contribution value for the validator's duty at slot, labeled version, that
+// holds contributions.
+func contributionValue(t *testing.T, slot phase0.Slot, version spec.DataVersion, contributions spectypes.Contributions) []byte {
+	t.Helper()
+	dataSSZ, err := contributions.MarshalSSZ()
+	require.NoError(t, err)
+	cd := &spectypes.ProposerConsensusData{
+		Duty: spectypes.ValidatorDuty{
+			Type:           spectypes.BNRoleSyncCommitteeContribution,
+			PubKey:         aggregatorValidatorPK,
+			ValidatorIndex: aggregatorValidatorIndex,
+			Slot:           slot,
+		},
+		Version: version,
+		DataSSZ: dataSSZ,
+	}
+	value, err := cd.Encode()
+	require.NoError(t, err)
+	return value
+}
+
+func newContributionChecker(cfg *networkconfig.Beacon, runningDutySlot func() phase0.Slot) ValueChecker {
+	return NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex, runningDutySlot)
+}
+
+// contributionTestSlots returns aggregatorTestNetwork's config with its last pre-Gloas slot and its first Gloas slot,
+// each with the Version an honest leader stamps there: the beacon node's Altair, and Gloas (SIP #94 §2).
+func contributionTestSlots() (*networkconfig.Beacon, map[phase0.Slot]spec.DataVersion) {
+	cfg, _, fuluSlot, gloasSlot := aggregatorTestNetwork()
+	return cfg, map[phase0.Slot]spec.DataVersion{fuluSlot: spec.DataVersionAltair, gloasSlot: spec.DataVersionGloas}
+}
+
 // A duty of another role is rejected for its role, and for its epoch when that is in the far future too: the epoch is
 // checked first, as in ssv-spec's dutyValueCheck.
 func TestSyncCommitteeContributionChecker_DutyEpochBeforeRole(t *testing.T) {
 	cfg := networkconfig.TestNetwork.Beacon
-	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(aggregatorValidatorPK), aggregatorValidatorIndex)
+	checker := newContributionChecker(cfg, nil)
 	for slot, code := range map[phase0.Slot]int{
 		cfg.EstimatedCurrentSlot():                             spectypes.WrongBeaconRoleTypeErrorCode,
 		cfg.FirstSlotAtEpoch(cfg.EstimatedCurrentEpoch() + 10): spectypes.DutyEpochTooFarFutureErrorCode,
@@ -332,6 +366,65 @@ func TestSyncCommitteeContributionChecker_DutyEpochBeforeRole(t *testing.T) {
 		var specErr *spectypes.Error
 		require.ErrorAs(t, checker.CheckValue(honestAggregatorValue(t, slot, spec.DataVersionElectra)), &specErr, "slot %d", slot)
 		require.Equal(t, code, specErr.Code, "slot %d", slot)
+	}
+}
+
+// The value must be for the duty the runner is running, at any fork: another slot's value is rejected, and an unknown
+// running slot (nil, or 0 before the first duty) skips the check.
+func TestSyncCommitteeContributionChecker_RunningDutySlot(t *testing.T) {
+	cfg, slots := contributionTestSlots()
+	for slot, version := range slots {
+		value := contributionValue(t, slot, version, ssvtestingutils.TestingContributionsAt(slot))
+		check := func(running func() phase0.Slot) error {
+			return newContributionChecker(cfg, running).CheckValue(value)
+		}
+
+		require.NoError(t, check(func() phase0.Slot { return slot }), "slot %d", slot)
+		require.NoError(t, check(func() phase0.Slot { return 0 }), "slot %d", slot)
+		require.NoError(t, check(nil), "slot %d", slot)
+		for _, running := range []phase0.Slot{slot - 1, slot + 1} {
+			requireValueInvalid(t, check(func() phase0.Slot { return running }), "duty slot does not match running duty slot",
+				"slot %d, running slot %d", slot, running)
+		}
+	}
+}
+
+// At any fork, the contributions must be ones the operators can sign and submit: at least one, each of the duty's slot,
+// and none twice. Entries are compared whole, so two of one subcommittee that differ are not a repeat.
+func TestSyncCommitteeContributionChecker_Contributions(t *testing.T) {
+	cfg, slots := contributionTestSlots()
+	for slot, version := range slots {
+		// The running slot is the duty's, so each rejection below comes from the contributions.
+		checker := newContributionChecker(cfg, func() phase0.Slot { return slot })
+		check := func(contributions spectypes.Contributions) error {
+			return checker.CheckValue(contributionValue(t, slot, version, contributions))
+		}
+
+		require.NoError(t, check(ssvtestingutils.TestingContributionsAt(slot)), "slot %d", slot)
+
+		requireValueInvalid(t, check(spectypes.Contributions{}), "no contributions", "slot %d", slot)
+
+		// The last entry is of another slot: every entry is checked, not only the first.
+		for _, contributionSlot := range []phase0.Slot{slot - 1, slot + 1} {
+			otherSlot := ssvtestingutils.TestingContributionsAt(slot)
+			otherSlot[len(otherSlot)-1].Contribution.Slot = contributionSlot
+			requireValueInvalid(t, check(otherSlot), "contribution slot does not match duty slot",
+				"slot %d, contribution slot %d", slot, contributionSlot)
+		}
+
+		repeated := ssvtestingutils.TestingContributionsAt(slot)
+		repeated = append(repeated, ssvtestingutils.TestingContributionsAt(slot)[0])
+		requireValueInvalid(t, check(repeated), "contribution is repeated", "slot %d", slot)
+
+		sameSubcommittee := ssvtestingutils.TestingContributionsAt(slot)
+		sameSubcommittee[2].Contribution.SubcommitteeIndex = sameSubcommittee[1].Contribution.SubcommitteeIndex
+		require.NoError(t, check(sameSubcommittee), "slot %d", slot)
+
+		// The list is checked in one pass, as in ssv-spec: a repeat is reported before a later entry's slot.
+		repeatedBeforeOtherSlot := ssvtestingutils.TestingContributionsAt(slot)
+		repeatedBeforeOtherSlot[1] = ssvtestingutils.TestingContributionsAt(slot)[0]
+		repeatedBeforeOtherSlot[2].Contribution.Slot++
+		requireValueInvalid(t, check(repeatedBeforeOtherSlot), "contribution is repeated", "slot %d", slot)
 	}
 }
 
@@ -832,7 +925,7 @@ func TestProposerChecker_GloasVersionMismatch(t *testing.T) {
 func TestSyncCommitteeContributionChecker_AcceptsEitherVersion(t *testing.T) {
 	cfg := networkconfig.TestNetworkWithGloas(0).Beacon
 	checker := NewSyncCommitteeContributionChecker(cfg, spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
-		spectestingutils.TestingValidatorIndex)
+		spectestingutils.TestingValidatorIndex, nil)
 	for _, version := range []spec.DataVersion{spec.DataVersionAltair, networkconfig.DataVersionGloas} {
 		cd := &spectypes.ProposerConsensusData{
 			Duty: spectypes.ValidatorDuty{

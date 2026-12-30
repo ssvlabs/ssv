@@ -1912,10 +1912,10 @@ func TestSetupRunnersProposerFPostBooleFork(t *testing.T) {
 	require.Equal(t, expected, proposerF(state, specqbft.FirstRound))
 }
 
-// SetupRunners ties the proposer's and the aggregator's value checks to the runners it builds: once a runner has a
-// duty, its value check rejects a value for another slot.
+// SetupRunners ties the proposer's, the aggregator's and the sync committee contribution's value checks to the runners
+// it builds: once a runner has a duty, its value check rejects a value for another slot.
 func TestSetupRunnersValueCheckRunningDutySlot(t *testing.T) {
-	netCfg := buildProposerFTestNetworkConfig(t, phase0.Epoch(math.MaxUint64)) // pre-Boole-fork, so the aggregator runner is built too
+	netCfg := buildProposerFTestNetworkConfig(t, phase0.Epoch(math.MaxUint64)) // pre-Boole-fork, so the aggregator and contribution runners are built too
 	share := &types.SSVShare{
 		Share: spectypes.Share{
 			ValidatorIndex:  1,
@@ -1931,6 +1931,8 @@ func TestSetupRunnersValueCheckRunningDutySlot(t *testing.T) {
 	require.True(t, ok, "expected *runner.ProposerRunner")
 	aggregatorRunner, ok := runners[types.RoleAggregator].(*runner.AggregatorRunner)
 	require.True(t, ok, "expected *runner.AggregatorRunner")
+	contributionRunner, ok := runners[types.RoleSyncCommitteeContribution].(*runner.SyncCommitteeAggregatorRunner)
+	require.True(t, ok, "expected *runner.SyncCommitteeAggregatorRunner")
 
 	const runningSlot = phase0.Slot(100)
 	for _, tc := range []struct {
@@ -1941,6 +1943,7 @@ func TestSetupRunnersValueCheckRunningDutySlot(t *testing.T) {
 	}{
 		{spectypes.BNRoleProposer, proposerRunner.BaseRunner, proposerRunner.ValCheck.CheckValue, spectypes.ProposerDutySlotMismatchErrorCode},
 		{spectypes.BNRoleAggregator, aggregatorRunner.BaseRunner, aggregatorRunner.ValCheck.CheckValue, spectypes.QBFTValueInvalidErrorCode},
+		{spectypes.BNRoleSyncCommitteeContribution, contributionRunner.BaseRunner, contributionRunner.ValCheck.CheckValue, spectypes.QBFTValueInvalidErrorCode},
 	} {
 		tc.baseRunner.State = runner.NewRunnerState(3, &spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot})
 		value, err := (&spectypes.ProposerConsensusData{Duty: spectypes.ValidatorDuty{Type: tc.role, Slot: runningSlot + 1}}).Encode()

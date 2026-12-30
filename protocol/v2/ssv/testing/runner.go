@@ -216,7 +216,7 @@ func valueChecker(
 	case ssvtypes.RoleAggregator:
 		return ssv.NewAggregatorChecker(beaconConfig, validatorPK, validatorIndex, nil)
 	case ssvtypes.RoleSyncCommitteeContribution:
-		return ssv.NewSyncCommitteeContributionChecker(beaconConfig, validatorPK, validatorIndex)
+		return ssv.NewSyncCommitteeContributionChecker(beaconConfig, validatorPK, validatorIndex, nil)
 	default:
 		return nil
 	}

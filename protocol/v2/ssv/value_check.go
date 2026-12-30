@@ -402,6 +402,8 @@ func (v *aggregatorChecker) CheckValue(value []byte) error {
 	// signs it, and its attestation must be of the duty's slot, which the selection proof is for. The beacon node
 	// rejects any other, so the value fails consensus instead of losing the aggregate; an honest leader's is always the
 	// duty's. The selection proof and the aggregate's signature remain the leader's word.
+	// TODO(#3086): use AggregatorIndexMismatchErrorCode and AggregatorAggregateSlotMismatchErrorCode once the pinned
+	// ssv-spec has them (ssv-spec#633).
 	aggregatorIndex, data, err := ssvtypes.GetAggregatorIndexAndData(cd)
 	if err != nil {
 		return err
@@ -416,26 +418,65 @@ func (v *aggregatorChecker) CheckValue(value []byte) error {
 }
 
 type syncCommitteeContributionChecker struct {
-	beaconConfig   *networkconfig.Beacon
-	validatorPK    spectypes.ValidatorPK
-	validatorIndex phase0.ValidatorIndex
+	beaconConfig    *networkconfig.Beacon
+	validatorPK     spectypes.ValidatorPK
+	validatorIndex  phase0.ValidatorIndex
+	runningDutySlot func() phase0.Slot
 }
 
+// NewSyncCommitteeContributionChecker validates the legacy (per-validator) sync committee contribution runner's
+// consensus value. runningDutySlot reports the slot of the duty the runner is running, which the value's duty must be
+// for. The pin is skipped when runningDutySlot is nil (isolated value checks) or reports 0 (no duty started yet).
 func NewSyncCommitteeContributionChecker(
 	beaconConfig *networkconfig.Beacon,
 	validatorPK spectypes.ValidatorPK,
 	validatorIndex phase0.ValidatorIndex,
+	runningDutySlot func() phase0.Slot,
 ) ValueChecker {
 	return &syncCommitteeContributionChecker{
-		beaconConfig:   beaconConfig,
-		validatorPK:    validatorPK,
-		validatorIndex: validatorIndex,
+		beaconConfig:    beaconConfig,
+		validatorPK:     validatorPK,
+		validatorIndex:  validatorIndex,
+		runningDutySlot: runningDutySlot,
 	}
 }
 
 func (v *syncCommitteeContributionChecker) CheckValue(value []byte) error {
-	_, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleSyncCommitteeContribution, v.validatorPK, v.validatorIndex, nil)
-	return err
+	cd, _, err := checkValidatorConsensusData(value, v.beaconConfig, spectypes.BNRoleSyncCommitteeContribution, v.validatorPK, v.validatorIndex, v.runningDutySlot)
+	if err != nil {
+		return err
+	}
+
+	// The contributions must be ones the operators can sign and submit: at least one, each of the duty's slot, which
+	// its selection proof is for, and none twice. The network drops a contribution of another slot, and the
+	// post-consensus round rejects every operator's message for a value with none or with a repeated one, so the value
+	// fails consensus instead of losing the duty; an honest leader's value breaks none of the three. Entries are
+	// compared whole, so two of one subcommittee that differ are not a repeat. The selection proofs and the block
+	// roots remain the leader's word.
+	// TODO(#3086): use SyncCommitteeContributionsEmptyErrorCode, SyncCommitteeContributionSlotMismatchErrorCode and
+	// SyncCommitteeContributionRepeatedErrorCode once the pinned ssv-spec has them (ssv-spec#633).
+	contributions, err := ssvtypes.GetSyncCommitteeContributions(cd)
+	if err != nil {
+		return err
+	}
+	if len(contributions) == 0 {
+		return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "no contributions")
+	}
+	seen := make(map[[32]byte]struct{}, len(contributions))
+	for _, contribution := range contributions {
+		if contribution.Contribution.Slot != cd.Duty.Slot {
+			return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "contribution slot does not match duty slot")
+		}
+		root, hashErr := contribution.HashTreeRoot()
+		if hashErr != nil {
+			return fmt.Errorf("could not hash contribution: %w", hashErr)
+		}
+		if _, repeated := seen[root]; repeated {
+			return spectypes.NewError(spectypes.QBFTValueInvalidErrorCode, "contribution is repeated")
+		}
+		seen[root] = struct{}{}
+	}
+	return nil
 }
 
 // checkValidatorConsensusData decodes and validates a ProposerConsensusData value. On the Gloas
@@ -462,7 +503,9 @@ func checkValidatorConsensusData(
 
 	// QBFT decides whatever the round leader proposes, so a value for another slot would let the instance finish on
 	// it, and the operators would sign for a duty they aren't running. Checked first, as ssv-spec's ProposerValueCheckF
-	// does (SIP #94 §4); ssv-spec has an error code for it on the proposer only.
+	// does (SIP #94 §4); the pinned ssv-spec has an error code for it on the proposer only.
+	// TODO(#3086): use AggregatorDutySlotMismatchErrorCode and SyncCommitteeContributionDutySlotMismatchErrorCode once
+	// the pinned ssv-spec has them (ssv-spec#633).
 	if runningDutySlot != nil {
 		if want := runningDutySlot(); want != 0 && cd.Duty.Slot != want {
 			code := spectypes.QBFTValueInvalidErrorCode

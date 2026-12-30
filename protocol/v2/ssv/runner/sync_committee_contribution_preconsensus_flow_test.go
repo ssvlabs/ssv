@@ -45,16 +45,17 @@ func newSyncCommitteeContributionPreConsensusCaptureBeacon() *syncCommitteeContr
 
 func (b *syncCommitteeContributionPreConsensusCaptureBeacon) GetSyncCommitteeContribution(
 	_ context.Context,
-	_ phase0.Slot,
+	slot phase0.Slot,
 	selectionProofs []phase0.BLSSignature,
 	subnetIDs []uint64,
 ) (ssz.Marshaler, spec.DataVersion, error) {
 	b.getContributionCalls++
 	b.capturedSubnets = append([]uint64(nil), subnetIDs...)
 	b.capturedSelectionProofs = append([]phase0.BLSSignature(nil), selectionProofs...)
-	// Return a valid Contributions value so the runner can proceed into consensus;
+	// Return valid contributions of the asked slot so the runner can proceed into consensus;
 	// the captured args above are what the test asserts on.
-	return &spectestingutils.TestingContributionsData, spec.DataVersionAltair, nil
+	contributions := ssvtestingutils.TestingContributionsAt(slot)
+	return &contributions, spec.DataVersionAltair, nil
 }
 
 // syncCommitteeContributionValidatorSyncCommitteeIndices spans all 4 mainnet sync-committee
@@ -102,13 +103,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusSortsSubnetsForBeaconCall(t *
 		testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
 		runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 
-		duty := &spectypes.ValidatorDuty{
-			Type:                          spectypes.BNRoleSyncCommitteeContribution,
-			PubKey:                        spectestingutils.TestingValidatorPubKey,
-			Slot:                          spectestingutils.TestingDutySlot,
-			ValidatorIndex:                spectestingutils.TestingValidatorIndex,
-			ValidatorSyncCommitteeIndices: syncCommitteeContributionValidatorSyncCommitteeIndices,
-		}
+		duty := testingSyncCommitteeContributionDuty(syncCommitteeContributionValidatorSyncCommitteeIndices)
 		require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
 
 		for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
@@ -161,13 +156,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 	ctx, logger := t.Context(), zap.NewNop()
 	testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
 	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
-	duty := &spectypes.ValidatorDuty{
-		Type:                          spectypes.BNRoleSyncCommitteeContribution,
-		PubKey:                        spectestingutils.TestingValidatorPubKey,
-		Slot:                          spectestingutils.TestingDutySlot,
-		ValidatorIndex:                spectestingutils.TestingValidatorIndex,
-		ValidatorSyncCommitteeIndices: syncCommitteeContributionValidatorSyncCommitteeIndices,
-	}
+	duty := testingSyncCommitteeContributionDuty(syncCommitteeContributionValidatorSyncCommitteeIndices)
 	require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
 	concluded := observeDutyConclusion(runner.BaseRunner)
 	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
@@ -214,13 +203,8 @@ func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 			ctx, logger := t.Context(), zap.NewNop()
 			// The beacon node names Altair at any slot, as the beacon client does.
 			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, netCfg, newSyncCommitteeContributionPreConsensusCaptureBeacon())
-			duty := &spectypes.ValidatorDuty{
-				Type:                          spectypes.BNRoleSyncCommitteeContribution,
-				PubKey:                        spectestingutils.TestingValidatorPubKey,
-				Slot:                          tc.slot,
-				ValidatorIndex:                spectestingutils.TestingValidatorIndex,
-				ValidatorSyncCommitteeIndices: spectestingutils.TestingContributionProofIndexes,
-			}
+			duty := testingSyncCommitteeContributionDuty(spectestingutils.TestingContributionProofIndexes)
+			duty.Slot = tc.slot
 			require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
 			for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
 				share := keySet.Shares[operatorID]
@@ -232,7 +216,10 @@ func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 			value := &spectypes.ProposerConsensusData{}
 			require.NoError(t, value.Decode(runner.State.RunningInstance.StartValue))
 			require.Equal(t, tc.version, value.Version)
-			require.Equal(t, spectestingutils.TestingContributionsDataBytes, value.DataSSZ)
+			contributions := ssvtestingutils.TestingContributionsAt(tc.slot)
+			contributionsSSZ, err := contributions.MarshalSSZ()
+			require.NoError(t, err)
+			require.Equal(t, contributionsSSZ, value.DataSSZ)
 		})
 	}
 }
@@ -252,10 +239,13 @@ func newSyncCommitteeAggregatorRunnerForTest(
 	km := ekm.NewTestingKeyManagerAdapter(spectestingutils.NewTestingKeyManager())
 	operator := spectestingutils.TestingCommitteeMember(keySet)
 	operatorSigner := spectestingutils.NewOperatorSigner(keySet, 1)
+	// The value check reads the runner's running slot, as the validator controller wires it.
+	var runner *SyncCommitteeAggregatorRunner
 	valCheck := ssv.NewSyncCommitteeContributionChecker(
 		netCfg.Beacon,
 		spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
 		spectestingutils.TestingValidatorIndex,
+		func() phase0.Slot { return runner.RunningDutySlot() },
 	)
 
 	qbftConfig := protocoltesting.TestingConfig(logger, keySet)
@@ -284,7 +274,7 @@ func newSyncCommitteeAggregatorRunnerForTest(
 	})
 	require.NoError(t, err)
 
-	runner := runnerIface.(*SyncCommitteeAggregatorRunner)
+	runner = runnerIface.(*SyncCommitteeAggregatorRunner)
 	runner.SetQBFTRoundTimerF(func(_ context.Context, _ *zap.Logger, _ phase0.Slot) ssv.QBFTRoundTimer {
 		return roundtimer.NewTestingTimer()
 	})
