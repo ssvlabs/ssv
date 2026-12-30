@@ -160,11 +160,30 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsEachRoot(t *testing.T
 	require.ErrorContains(t, err, "invalid signatures")
 	require.True(t, isRecoverableReconstructError(err))
 	requireSpecCode(t, err, spectypes.ReconstructSignatureErrorCode)
-	require.ElementsMatch(t, []uint64{0, 1}, testBeacon.submittedSubnets, "subnet 2 doesn't hold back the others")
+	require.Equal(t, []uint64{0, 1}, testBeacon.submittedSubnets, "subnet 2 doesn't hold back the others")
 	require.Empty(t, concluded, "the failed reconstruct is recoverable, so the duty is not concluded failed")
 
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(4)))
-	require.ElementsMatch(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
+	require.Equal(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
+	requireConcluded(t, concluded, dutyOutcomeSucceeded)
+}
+
+// The contributions one message brings to quorum are submitted in the decided value's order, whatever the order of
+// the message's partial signatures.
+func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsInValueOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx, logger := t.Context(), zap.NewNop()
+	testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
+	require.NoError(t, err)
+	for op := spectypes.OperatorID(1); op <= keySet.Threshold; op++ {
+		msg := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
+		slices.Reverse(msg.Messages)
+		require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
+	}
+	require.Equal(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
 	requireConcluded(t, concluded, dutyOutcomeSucceeded)
 }
 
@@ -187,7 +206,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusIgnoresVersion(t *testing.T)
 				msg := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
 				require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg))
 			}
-			require.ElementsMatch(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
+			require.Equal(t, []uint64{0, 1, 2}, testBeacon.submittedSubnets)
 			requireConcluded(t, concluded, dutyOutcomeSucceeded)
 		})
 	}
@@ -213,7 +232,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsPastARejection(t *tes
 	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(2)))
 	err = runner.ProcessPostConsensus(ctx, logger, msg(3))
 	require.ErrorContains(t, err, "contribution rejected")
-	require.ElementsMatch(t, []uint64{0, 2}, testBeacon.submittedSubnets)
+	require.Equal(t, []uint64{0, 2}, testBeacon.submittedSubnets)
 	requireConcluded(t, concluded, dutyOutcomeFailed)
 }
 
