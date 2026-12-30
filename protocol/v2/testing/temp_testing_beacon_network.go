@@ -3,6 +3,7 @@ package testing
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/attestantio/go-eth2-client/api"
 	apiv1capella "github.com/attestantio/go-eth2-client/api/v1/capella"
@@ -30,6 +31,9 @@ type BeaconNodeWrapped struct {
 	// HeadRoots is what HeadRootAtSlot answers: the block root a head event named for the slot. Unset
 	// slots have no view.
 	HeadRoots map[phase0.Slot]phase0.Root
+
+	// submitMu guards Bn.BroadcastedRoots in the two submits that the committee runner makes in parallel.
+	submitMu sync.Mutex
 }
 
 func (bn *BeaconNodeWrapped) SetSyncCommitteeAggregatorRootHexes(roots map[string]bool) {
@@ -145,6 +149,9 @@ func (bn *BeaconNodeWrapped) SubmitVoluntaryExit(ctx context.Context, voluntaryE
 // SubmitAttestations records each attestation's root as broadcast, pre-Gloas ones as the spec's testing beacon node
 // did before it became Gloas-only.
 func (bn *BeaconNodeWrapped) SubmitAttestations(ctx context.Context, attestations []*spec.VersionedAttestation) error {
+	bn.submitMu.Lock()
+	defer bn.submitMu.Unlock()
+
 	for _, att := range attestations {
 		if att.Version >= spec.DataVersionGloas {
 			if err := bn.Bn.SubmitAttestations([]*spec.VersionedAttestation{att}); err != nil {
@@ -162,6 +169,9 @@ func (bn *BeaconNodeWrapped) SubmitAttestations(ctx context.Context, attestation
 }
 
 func (bn *BeaconNodeWrapped) SubmitSyncMessages(ctx context.Context, msgs []*altair.SyncCommitteeMessage) error {
+	bn.submitMu.Lock()
+	defer bn.submitMu.Unlock()
+
 	return bn.Bn.SubmitSyncMessages(msgs)
 }
 func (bn *BeaconNodeWrapped) SubmitSignedContributionAndProof(ctx context.Context, contribution *altair.SignedContributionAndProof) error {

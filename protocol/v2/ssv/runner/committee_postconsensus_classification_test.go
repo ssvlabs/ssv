@@ -132,6 +132,57 @@ func TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart(t *test
 	}
 }
 
+// pairedSubmitBeacon wraps the testing beacon node, holding each of the two submits until the other one has
+// reached the beacon node too.
+type pairedSubmitBeacon struct {
+	*protocoltesting.BeaconNodeWrapped
+	gotAttestations, gotSyncMessages chan struct{}
+}
+
+func (b *pairedSubmitBeacon) SubmitAttestations(ctx context.Context, attestations []*spec.VersionedAttestation) error {
+	close(b.gotAttestations)
+	select {
+	case <-b.gotSyncMessages:
+		return b.BeaconNodeWrapped.SubmitAttestations(ctx, attestations)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *pairedSubmitBeacon) SubmitSyncMessages(ctx context.Context, msgs []*altair.SyncCommitteeMessage) error {
+	close(b.gotSyncMessages)
+	select {
+	case <-b.gotAttestations:
+		return b.BeaconNodeWrapped.SubmitSyncMessages(ctx, msgs)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestCommitteeRunnerProcessPostConsensus_SubmitsInParallel asserts that neither submit waits for the other one to
+// finish. If one did, in either order, the first would hang here until the timeout.
+func TestCommitteeRunnerProcessPostConsensus_SubmitsInParallel(t *testing.T) {
+	beaconNode := &pairedSubmitBeacon{
+		BeaconNodeWrapped: protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped),
+		gotAttestations:   make(chan struct{}),
+		gotSyncMessages:   make(chan struct{}),
+	}
+	env := newCommitteeRunnerEnvWithBeacon(t, []int{1, 2}, beaconNode)
+	duty := ssvtestingutils.TestingCommitteeDuty([]int{1}, []int{2}, spec.DataVersionElectra)
+
+	concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for id := spectypes.OperatorID(1); id <= 3; id++ {
+		msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+		require.NoError(t, env.runner.ProcessPostConsensus(ctx, env.logger, msg))
+	}
+	requireConcluded(t, concluded, dutyOutcomeSucceeded)
+	require.Len(t, beaconNode.GetBroadcastedRoots(), 2)
+}
+
 // TestCommitteeRunnerProcessPostConsensus_SubmitFailureWinsOverRecoverable asserts that a failed submit concludes
 // the duty failed even when another root's reconstruct failure is recoverable, which alone would leave the duty
 // open. That root is still submitted once it is back at quorum.
