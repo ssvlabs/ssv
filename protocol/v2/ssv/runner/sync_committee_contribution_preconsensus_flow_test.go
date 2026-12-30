@@ -199,8 +199,10 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 	t.Parallel()
 
-	netCfg := networkconfig.TestNetworkWithGloas(1)
-	gloasSlot := netCfg.FirstSlotAtEpoch(1)
+	// An epoch after Fulu, so that a check for any other fork fails here.
+	const gloasEpoch = 7
+	netCfg := networkconfig.TestNetworkWithGloas(gloasEpoch)
+	gloasSlot := netCfg.FirstSlotAtEpoch(gloasEpoch)
 	for name, tc := range map[string]struct {
 		slot    phase0.Slot
 		version spec.DataVersion
