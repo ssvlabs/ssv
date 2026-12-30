@@ -68,16 +68,28 @@ func TestCommitteeRunner_LeavesOutAttestersRefusedBySlashingProtection(t *testin
 		require.True(t, env.runner.State.Succeeded)
 	})
 
-	// Gloas slots have their own vote checker.
-	t.Run("gloas duty starts", func(t *testing.T) {
-		env := newCommitteeRunnerEnv(t, []int{1, 2}, &committeeDutyGuardStub{}, &doppelgangerStub{})
-		env.runner.NetworkConfig = networkconfig.TestNetworkWithGloas(0)
-		env.refuseAttestations(1)
-		duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, nil, spec.DataVersionElectra)
+	// The vote checkers must accept the vote despite the refused validator, but still check it for the others.
+	for _, tc := range []struct {
+		name   string
+		netCfg *networkconfig.Network
+	}{
+		{name: "pre-Gloas", netCfg: networkconfig.TestNetwork},
+		{name: "Gloas", netCfg: networkconfig.TestNetworkWithGloas(0)},
+	} {
+		t.Run("only the refused attester is left out of the vote check, "+tc.name, func(t *testing.T) {
+			env := newCommitteeRunnerEnv(t, []int{1, 2}, &committeeDutyGuardStub{}, &doppelgangerStub{})
+			env.runner.NetworkConfig = tc.netCfg
+			env.refuseAttestations(1)
+			duty := ssvtestingutils.TestingCommitteeDuty([]int{1, 2}, nil, spec.DataVersionElectra)
 
-		require.NoError(t, env.runner.StartNewDuty(t.Context(), env.logger, duty, env.sampleKey.Threshold))
-		require.NotNil(t, env.runner.State.RunningInstance)
-	})
+			require.NoError(t, env.runner.StartNewDuty(t.Context(), env.logger, duty, env.sampleKey.Threshold))
+			vote := env.runner.State.RunningInstance.StartValue
+			require.NoError(t, env.runner.ValCheck.CheckValue(vote))
+
+			env.refuseAttestations(2)
+			require.ErrorIs(t, env.runner.ValCheck.CheckValue(vote), errSlashingRefusal)
+		})
+	}
 }
 
 // slashingRefusalStub is a signer whose slashing protection refuses to attest with the refused share keys.
@@ -109,11 +121,15 @@ func (s slashingRefusalStub) SignBeaconObject(
 	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
 }
 
-// refuseAttestations makes slashing protection refuse the attestations of the given validators.
+// refuseAttestations makes slashing protection refuse the attestations of the given validators, also in a duty that has
+// already started if it is called again.
 func (e *committeeRunnerEnv) refuseAttestations(validatorIndices ...phase0.ValidatorIndex) {
-	refused := make(map[phase0.BLSPubKey]bool, len(validatorIndices))
-	for _, index := range validatorIndices {
-		refused[phase0.BLSPubKey(e.runner.Share[index].SharePubKey)] = true
+	stub, ok := e.runner.signer.(slashingRefusalStub)
+	if !ok {
+		stub = slashingRefusalStub{BeaconSigner: e.runner.signer, refused: make(map[phase0.BLSPubKey]bool)}
+		e.runner.signer = stub
 	}
-	e.runner.signer = slashingRefusalStub{BeaconSigner: e.runner.signer, refused: refused}
+	for _, index := range validatorIndices {
+		stub.refused[phase0.BLSPubKey(e.runner.Share[index].SharePubKey)] = true
+	}
 }
