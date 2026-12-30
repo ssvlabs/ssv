@@ -45,6 +45,7 @@ func TestCommitteeRunner_LeavesOutAttestersRefusedBySlashingProtection(t *testin
 		refusals := logs.FilterMessage("signing not permitted due to slashing protection").All()
 		require.Len(t, refusals, 1)
 		require.EqualValues(t, 1, refusals[0].ContextMap()[fields.FieldValidatorIndex])
+		require.Equal(t, true, refusals[0].ContextMap()["own_validator"])
 		require.Equal(t, errSlashingRefusal.Error(), refusals[0].ContextMap()["error"])
 	})
 

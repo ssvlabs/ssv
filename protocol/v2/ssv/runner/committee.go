@@ -497,7 +497,10 @@ func (r *CommitteeRunner) signAttesterDuty(
 	if err := r.signer.IsAttestationSlashable(phase0.BLSPubKey(share.SharePubKey), attestationData); err != nil {
 		const eventMsg = "signing not permitted due to slashing protection"
 		span.AddEvent(eventMsg)
-		logger.Warn(eventMsg, fields.ValidatorIndex(validatorDuty.ValidatorIndex), zap.Error(err))
+		logger.Warn(eventMsg,
+			fields.ValidatorIndex(validatorDuty.ValidatorIndex),
+			zap.Bool("own_validator", true),
+			zap.Error(err))
 
 		return true, nil, nil
 	}
@@ -1198,8 +1201,8 @@ func (r *CommitteeRunner) executeDuty(ctx context.Context, logger *zap.Logger, d
 	return nil
 }
 
-// nonSlashableAttesters returns the attestingValidators that slashing protection lets vote for attData. It refuses
-// one registered in the current epoch, for example.
+// nonSlashableAttesters returns the attestingValidators that slashing protection lets vote for attData. For example,
+// it refuses a validator registered in the current epoch.
 //
 // The vote checkers reject a value that is slashable for any of their validators, so a refused one would cost the
 // whole committee the duty, sync committee messages included. It is left out here and in signAttesterDuty instead.
