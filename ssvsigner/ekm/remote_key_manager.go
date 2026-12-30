@@ -200,7 +200,8 @@ func (km *RemoteKeyManager) RemoveLeftoverShares(ctx context.Context, registered
 	}
 
 	// A key that can't be removed doesn't stop the rest: Web3Signer, for example, refuses to delete a key that
-	// it didn't get through its key manager API.
+	// it didn't get through its key manager API. One request for all keys wouldn't be faster, as Web3Signer takes
+	// the same time per key, and could run into the request timeout.
 	var removed []phase0.BLSPubKey
 	var firstErr error
 	for _, pubKey := range leftover {
