@@ -217,6 +217,93 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsPastARejection(t *tes
 	requireConcluded(t, concluded, dutyOutcomeFailed)
 }
 
+// The duty succeeds once every contribution is submitted, not on the first call that ends without an error. Of seven
+// operators five are a quorum, so bad shares can leave two roots short of it by different numbers, and the roots then
+// return to it on different messages.
+func TestSyncCommitteeAggregatorProcessPostConsensusSucceedsOnceAllSubmitted(t *testing.T) {
+	t.Parallel()
+
+	ctx, logger := t.Context(), zap.NewNop()
+	testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
+	keySet := spectestingutils.Testing7SharesSet()
+	runner := newSyncCommitteeAggregatorRunnerOfKeySet(t, networkconfig.TestNetwork, testBeacon, keySet)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
+	require.NoError(t, err)
+	// msg is op's message. Its shares for the contributions of badSubnets carry operator 1's signatures, so they fail
+	// verification.
+	msg := func(op spectypes.OperatorID, badSubnets ...int) *spectypes.PartialSignatureMessages {
+		shares := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
+		others := spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[1], 1, keySet)
+		for _, subnet := range badSubnets {
+			shares.Messages[subnet].PartialSignature = others.Messages[subnet].PartialSignature
+		}
+		return shares
+	}
+
+	for op := spectypes.OperatorID(1); op <= 3; op++ {
+		require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(op)))
+	}
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(4, 0)))
+	require.Empty(t, testBeacon.submittedSubnets)
+
+	// Operator 5's shares complete the three quorums. Subnet 2's contribution is submitted. Dropping the bad shares
+	// leaves subnet 1's root one share short of a quorum, and subnet 0's two.
+	err = runner.ProcessPostConsensus(ctx, logger, msg(5, 0, 1))
+	require.True(t, isRecoverableReconstructError(err))
+	requireSpecCode(t, err, spectypes.ReconstructSignatureErrorCode)
+	require.Equal(t, []uint64{2}, testBeacon.submittedSubnets)
+	require.Empty(t, concluded)
+
+	// Operator 6's shares bring subnet 1's root back to quorum, with no error, and leave subnet 0's still short.
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(6)))
+	require.Equal(t, []uint64{2, 1}, testBeacon.submittedSubnets)
+	require.Empty(t, concluded, "subnet 0's contribution is not submitted yet")
+
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(7)))
+	require.Equal(t, []uint64{2, 1, 0}, testBeacon.submittedSubnets)
+	requireConcluded(t, concluded, dutyOutcomeSucceeded)
+
+	// The next duty starts with nothing submitted.
+	next := testingSyncCommitteeContributionDuty(spectestingutils.TestingContributionProofIndexes)
+	next.Slot++
+	require.NoError(t, runner.StartNewDuty(ctx, logger, next, keySet.Threshold))
+	require.Empty(t, runner.submittedContributions)
+}
+
+// A contribution the beacon node rejects is never submitted, so its duty stays failed: the contributions a later
+// message submits don't make it a success.
+func TestSyncCommitteeAggregatorProcessPostConsensusStaysFailedPastARejection(t *testing.T) {
+	t.Parallel()
+
+	ctx, logger := t.Context(), zap.NewNop()
+	testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{
+		BeaconNode:      protocoltesting.NewTestingBeaconNodeWrapped(),
+		rejectedSubnets: []uint64{1},
+	}
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
+	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
+	require.NoError(t, err)
+	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
+		return spectestingutils.PostConsensusSyncCommitteeContributionMsg(keySet.Shares[op], op, keySet)
+	}
+
+	// Operator 1's share for subnet 2's contribution carries operator 2's signature, so subnet 2's root is still to
+	// return to quorum when subnet 1's contribution is rejected.
+	bad := msg(1)
+	bad.Messages[2].PartialSignature = msg(2).Messages[2].PartialSignature
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, bad))
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(2)))
+	err = runner.ProcessPostConsensus(ctx, logger, msg(3))
+	require.ErrorContains(t, err, "contribution rejected")
+	require.Equal(t, []uint64{0}, testBeacon.submittedSubnets)
+	requireConcluded(t, concluded, dutyOutcomeFailed)
+
+	// Operator 4's share brings subnet 2's root back to quorum.
+	require.NoError(t, runner.ProcessPostConsensus(ctx, logger, msg(4)))
+	require.Equal(t, []uint64{0, 2}, testBeacon.submittedSubnets)
+	require.False(t, runner.State.Succeeded, "subnet 1's contribution is not submitted")
+}
+
 // RunningDutySlot is the slot of the last started duty, finished or not, and 0 before the first duty or on a nil
 // runner.
 func TestSyncCommitteeAggregatorRunnerRunningDutySlot(t *testing.T) {
