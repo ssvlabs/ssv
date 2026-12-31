@@ -45,6 +45,8 @@ func TestIsAlreadyKnown(t *testing.T) {
 	require.True(t, isAlreadyKnown(rejection(http.StatusInternalServerError, `{"message":"BLOCK_ERROR_ALREADY_KNOWN"}`)))
 	require.True(t, isAlreadyKnown(rejection(http.StatusInternalServerError, `{"message":"EXECUTION_PAYLOAD_ENVELOPE_ERROR_ALREADY_KNOWN"}`)))
 	require.True(t, isAlreadyKnown(rejection(http.StatusBadRequest, "block already known")))
+	// Teku's answer to a repeated envelope.
+	require.True(t, isAlreadyKnown(rejection(http.StatusBadRequest, `{"code":400,"message":"Failed broadcast validation: Already received execution payload envelope with block root 0x01 from builder with index 18446744073709551615"}`)))
 	// Lighthouse with --http-duplicate-block-status set to a non-2xx.
 	require.True(t, isAlreadyKnown(rejection(http.StatusConflict, `{"code":409,"message":"duplicate block","stacktraces":[]}`)))
 }
