@@ -22,9 +22,8 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner/web3signer"
 )
 
-// GloasForkEpoch schedules Gloas, unscheduled on mainnet, in both the test beacon config and Web3Signer
-// (--Xnetwork-gloas-fork-epoch). It's far past the real clock, so only suites that move the clock beyond
-// it run on Gloas.
+// GloasForkEpoch stands in for mainnet's Gloas fork epoch in both the test beacon config and Web3Signer
+// (--Xnetwork-gloas-fork-epoch). It's years away, so only suites that move the clock past it run on Gloas.
 const GloasForkEpoch = phase0.Epoch(1_000_000)
 
 // gloasForkVersion is mainnet's GLOAS_FORK_VERSION, which Web3Signer's mainnet network carries.

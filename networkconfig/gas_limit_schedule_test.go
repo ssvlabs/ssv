@@ -76,6 +76,13 @@ func TestSSV_ScheduledGasLimit(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, uint64(1), gasLimit)
 	})
+
+	t.Run("a later entry applies even if lower", func(t *testing.T) {
+		lowered := &SSV{GasLimitSchedule: []GasLimitScheduleEntry{{Epoch: 100, GasLimit: 200_000_000}, {Epoch: 200, GasLimit: 60_000_000}}}
+		gasLimit, ok := lowered.ScheduledGasLimit(200)
+		require.True(t, ok)
+		require.Equal(t, uint64(60_000_000), gasLimit)
+	})
 }
 
 // The schedule is read from the SSV network config, including a custom network's YAML, and validated there.
@@ -128,8 +135,7 @@ GasLimitSchedule:
 	}
 }
 
-// The shipped schedules match the upstream network configs (eth-clients/hoodi, eth-clients/sepolia), are valid, and
-// mainnet has none until core devs settle its value.
+// The shipped schedules are valid and match the upstream network configs (eth-clients/{hoodi,sepolia,mainnet}).
 func TestShippedGasLimitSchedules(t *testing.T) {
 	for _, cfg := range supportedSSVConfigs {
 		schedule, err := NewGasLimitSchedule(cfg.GasLimitSchedule)
@@ -140,5 +146,5 @@ func TestShippedGasLimitSchedules(t *testing.T) {
 	require.Equal(t, hoodi, HoodiSSV.GasLimitSchedule)
 	require.Equal(t, hoodi, HoodiStageSSV.GasLimitSchedule)
 	require.Equal(t, []GasLimitScheduleEntry{{Epoch: 353024, GasLimit: 200_000_000}}, SepoliaSSV.GasLimitSchedule)
-	require.Nil(t, MainnetSSV.GasLimitSchedule)
+	require.Equal(t, []GasLimitScheduleEntry{{Epoch: 505600, GasLimit: 200_000_000}}, MainnetSSV.GasLimitSchedule)
 }

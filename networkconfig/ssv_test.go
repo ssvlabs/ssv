@@ -376,8 +376,7 @@ Forks:
 	})
 }
 
-// TestExistingNetworkConfigs validates that all predefined network configs
-// can be marshaled and unmarshaled correctly
+// TestExistingNetworkConfigs checks that every built-in network config survives JSON and YAML round trips unchanged.
 func TestExistingNetworkConfigs(t *testing.T) {
 	for networkName, config := range supportedSSVConfigs {
 		t.Run(networkName, func(t *testing.T) {
@@ -389,7 +388,7 @@ func TestExistingNetworkConfigs(t *testing.T) {
 			err = json.Unmarshal(jsonBytes, &jsonUnmarshaled)
 			require.NoError(t, err)
 
-			assert.Equal(t, config.DomainType, jsonUnmarshaled.DomainType)
+			assert.Equal(t, *config, jsonUnmarshaled)
 
 			// YAML test
 			yamlBytes, err := yaml.Marshal(config)
@@ -399,7 +398,7 @@ func TestExistingNetworkConfigs(t *testing.T) {
 			err = yaml.Unmarshal(yamlBytes, &yamlUnmarshaled)
 			require.NoError(t, err)
 
-			assert.Equal(t, config.DomainType, yamlUnmarshaled.DomainType)
+			assert.Equal(t, *config, yamlUnmarshaled)
 		})
 	}
 }

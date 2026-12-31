@@ -6,9 +6,8 @@
 > blinded block from a relay, the builder reveals the execution payload separately, and a Payload
 > Timeliness Committee attests to its on-time arrival. SSV runs these new duties automatically, with no
 > operator configuration; the optional [direct-builder overlay](#epbs-direct-builder-overlay-gloas) below
-> is the one Gloas surface that takes config. The Gloas fork is at epoch 353024 on Sepolia (2026-10-06) and
-> epoch 143616 on Hoodi (2026-12-15); it isn't scheduled on Ethereum mainnet yet, so the pre-Gloas flow still
-> applies there.
+> is the one Gloas surface that takes config. Gloas is live on Sepolia and Hoodi and reaches Ethereum mainnet
+> at epoch 505600 (26 Jan 2027); until then, the pre-Gloas flow still applies there.
 
 ## ePBS direct-builder overlay (Gloas)
 

@@ -17,7 +17,7 @@ The tests validate that each database correctly prevents slashable operations in
 ## Test Environment
 
 - **Web3Signer 26.12.0** with PostgreSQL slashing protection database; `TestGloasForkInfo` also runs 25.11.0, with `--network=hoodi` on both images
-- **Gloas fork** scheduled at `testenv.GloasForkEpoch` in both the test beacon config and Web3Signer (`--Xnetwork-gloas-fork-epoch`), since mainnet hasn't scheduled it; only suites that move the clock past it run on Gloas
+- **Gloas fork** at `testenv.GloasForkEpoch` instead of mainnet's epoch, in both the test beacon config and Web3Signer (`--Xnetwork-gloas-fork-epoch`); it's years away, so only suites that move the clock past it run on Gloas
 - **TLS Security**: Mandatory HTTPS with self-signed certificates
 - **Docker containers** managed via testcontainers-go
 

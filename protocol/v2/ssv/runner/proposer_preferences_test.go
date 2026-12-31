@@ -779,6 +779,7 @@ func TestProposerPreferencesSlotRunner_buildTargetGasLimit(t *testing.T) {
 		"proposal epoch at the entry: scheduled":              {cfg: withSchedule, proposalSlot: firstScheduledSlot, want: scheduled},
 		"proposal epoch after the entry: scheduled":           {cfg: withSchedule, proposalSlot: firstScheduledSlot + 100, want: scheduled},
 		"configured below the schedule: configured":           {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot, want: 60_000_000},
+		"configured to the 36M default: still the configured": {cfg: withSchedule, configured: 36_000_000, proposalSlot: firstScheduledSlot, want: 36_000_000},
 		"configured, proposal epoch before the entry":         {cfg: withSchedule, configured: 60_000_000, proposalSlot: firstScheduledSlot - 1, want: 60_000_000},
 		"configured above the schedule: still the configured": {cfg: withSchedule, configured: 300_000_000, proposalSlot: firstScheduledSlot, want: 300_000_000},
 	}
