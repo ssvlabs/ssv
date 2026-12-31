@@ -104,6 +104,19 @@ func TestDutiesEraseBefore(t *testing.T) {
 	assert.True(t, duties.IsEpochSet(6))
 }
 
+func TestSyncCommitteeDutiesIsPeriodSet(t *testing.T) {
+	duties := NewSyncCommitteeDuties()
+	assert.False(t, duties.IsPeriodSet(3))
+
+	// A fetch that found no duties still sets the period.
+	duties.Set(3, nil)
+	assert.True(t, duties.IsPeriodSet(3))
+	assert.False(t, duties.IsPeriodSet(4))
+
+	duties.Reset(3)
+	assert.False(t, duties.IsPeriodSet(3))
+}
+
 func TestDutiesEpochDuties(t *testing.T) {
 	duties := NewDuties[eth2apiv1.ProposerDuty]()
 	stored := []StoreDuty[eth2apiv1.ProposerDuty]{
