@@ -191,7 +191,7 @@ func TestBootNodeHealth_Handler(t *testing.T) {
 
 // TestBootNodeHealth_LogRateLimit: /healthz is public, so a probe flood must not
 // flood the log. Each health log line goes out at most once per
-// bootHealthLogInterval, counting the probes it held back.
+// bootHealthLogInterval, counting the probes it held back since the last one.
 func TestBootNodeHealth_LogRateLimit(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -229,6 +229,42 @@ func TestBootNodeHealth_LogRateLimit(t *testing.T) {
 			entries := logs.FilterMessageSnippet(tt.wantLog).AllUntimed()
 			require.Len(t, entries, 2)
 			require.EqualValues(t, probes-1, entries[1].ContextMap()["probes_not_logged"])
+
+			// The count starts over after each line.
+			const more = 3
+			for range more {
+				probe()
+			}
+			now = now.Add(bootHealthLogInterval)
+			probe()
+			entries = logs.FilterMessageSnippet(tt.wantLog).AllUntimed()
+			require.Len(t, entries, 3)
+			require.EqualValues(t, more, entries[2].ContextMap()["probes_not_logged"])
 		})
 	}
+}
+
+// TestBootNodeHealth_LogLinesLimitedApart: each health log line has its own
+// limiter, so one going out doesn't hold the other back.
+func TestBootNodeHealth_LogLinesLimitedApart(t *testing.T) {
+	base := time.Now()
+	now := base
+	h := newTestHealth(fakeLister{count: 0}, freshSocket, func() time.Time { return now })
+	core, logs := observer.New(zap.WarnLevel)
+	h.logger = zap.New(core)
+	now = base.Add(bootEmptyTableGrace + time.Minute) // past the empty-table grace
+
+	probe := func(wantCode int) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		h.handler()(rr, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, wantCode, rr.Code)
+	}
+
+	probe(http.StatusOK) // empty table, drained socket: the error line
+	h.socket = staleSocket
+	probe(http.StatusServiceUnavailable) // undrained now, within the same interval: the warning
+
+	require.Equal(t, 1, logs.FilterMessageSnippet("restart cannot fix").Len())
+	require.Equal(t, 1, logs.FilterMessageSnippet("healthz check failed").Len())
 }
