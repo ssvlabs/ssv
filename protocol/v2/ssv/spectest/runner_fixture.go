@@ -65,7 +65,7 @@ func fixBaseRunnerForRun(
 	}
 	baseRunner.NetworkConfig = netCfg
 
-	ret := createRunnerWithBaseRunner(logger, baseRunner.RunnerRoleType, baseRunner, ks)
+	ret := createRunnerWithBaseRunner(t, logger, baseRunner.RunnerRoleType, baseRunner, ks)
 
 	if baseRunner.QBFTController != nil {
 		baseRunner.QBFTController = fixControllerForRun(logger, baseRunner.QBFTController, ks)
@@ -138,7 +138,7 @@ func fixInstanceForRun(
 	return newInst
 }
 
-func createRunnerWithBaseRunner(logger *zap.Logger, role spectypes.RunnerRole, base *runner.BaseRunner, ks *spectestingutils.TestKeySet) runner.Runner {
+func createRunnerWithBaseRunner(t *testing.T, logger *zap.Logger, role spectypes.RunnerRole, base *runner.BaseRunner, ks *spectestingutils.TestKeySet) runner.Runner {
 	switch role {
 	case spectypes.RoleCommittee:
 		ret := ssvtesting.CommitteeRunner(logger, ks)
@@ -173,6 +173,7 @@ func createRunnerWithBaseRunner(logger *zap.Logger, role spectypes.RunnerRole, b
 		ret.(*runner.CommitteeRunner).BaseRunner = base
 		return ret
 	default:
-		panic("unknown beacon role")
+		t.Fatalf("unknown runner role: %s", role)
+		return nil
 	}
 }

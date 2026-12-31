@@ -3,11 +3,12 @@ package spectest
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"testing"
 
 	eth2clientspec "github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
-	"golang.org/x/exp/maps"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	spectestingutils "github.com/ssvlabs/ssv-spec/types/testingutils"
@@ -51,6 +52,23 @@ func testNetworkConfig(needsAggregator bool) *networkconfig.Network {
 // (see gloasSpecRunnerSkipReason).
 func gloasTestBeaconConfig() *networkconfig.Beacon {
 	return networkconfig.TestNetworkWithGloas(specGloasForkEpoch).Beacon
+}
+
+// skippedSubtest is a multi-test case the harness does not run, and why.
+type skippedSubtest struct {
+	name   string
+	reason string
+}
+
+// reportSkippedSubtests shows the cases the harness does not run as skipped subtests. kept is the number of cases
+// it does run: with none, it skips the multi-test too, which would otherwise pass without having run anything.
+func reportSkippedSubtests(t *testing.T, skipped []skippedSubtest, kept int) {
+	for _, s := range skipped {
+		t.Run(s.name, func(t *testing.T) { t.Skip(s.reason) })
+	}
+	if kept == 0 && len(skipped) > 0 {
+		t.Skip("none of the multi-test's cases runs")
+	}
 }
 
 func decodeDutyFromMap(m map[string]any) (spectypes.Duty, error) {

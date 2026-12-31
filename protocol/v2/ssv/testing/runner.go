@@ -20,6 +20,7 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv/validator"
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 )
 
 var TestingHighestDecidedSlot = phase0.Slot(0)
@@ -114,7 +115,7 @@ var ConstructBaseRunner = func(
 		Signer:         km,
 		OperatorSigner: opSigner,
 	}
-	return newRunner(role, baseOpts, contr, valCheck, []phase0.BLSPubKey{phase0.BLSPubKey(share.SharePubKey)})
+	return newRunner(role, baseOpts, contr, valCheck, []phase0.BLSPubKey{phase0.BLSPubKey(share.SharePubKey)}, gloas.BuilderConfig{})
 }
 
 var baseRunnerWithShareMap = func(logger *zap.Logger, role spectypes.RunnerRole, shareMap map[phase0.ValidatorIndex]*spectypes.Share) runner.Runner {
@@ -129,6 +130,17 @@ var ConstructBaseRunnerWithShareMap = func(
 	logger *zap.Logger,
 	role spectypes.RunnerRole,
 	shareMap map[phase0.ValidatorIndex]*spectypes.Share,
+) (runner.Runner, error) {
+	return ConstructBaseRunnerWithShareMapAndBuilders(logger, role, shareMap, gloas.BuilderConfig{})
+}
+
+// ConstructBaseRunnerWithShareMapAndBuilders is ConstructBaseRunnerWithShareMap with the builder config of the
+// proposer-preferences runner; the other roles ignore it.
+var ConstructBaseRunnerWithShareMapAndBuilders = func(
+	logger *zap.Logger,
+	role spectypes.RunnerRole,
+	shareMap map[phase0.ValidatorIndex]*spectypes.Share,
+	builders gloas.BuilderConfig,
 ) (runner.Runner, error) {
 
 	var identifier spectypes.MessageID
@@ -198,7 +210,7 @@ var ConstructBaseRunnerWithShareMap = func(
 		Signer:         km,
 		OperatorSigner: opSigner,
 	}
-	return newRunner(role, baseOpts, contr, valCheck, sharePubKeys)
+	return newRunner(role, baseOpts, contr, valCheck, sharePubKeys, builders)
 }
 
 // valueChecker returns the value checker of the runners that take one. The committee runners build their own.
@@ -222,14 +234,15 @@ func valueChecker(
 	}
 }
 
-// newRunner constructs the role's runner from the options both constructors build. The committee runners attest
-// for attestingValidators.
+// newRunner constructs the role's runner from the options the constructors build. The committee runners attest
+// for attestingValidators, and the proposer-preferences runner takes builders.
 func newRunner(
 	role spectypes.RunnerRole,
 	baseOpts runner.BaseRunnerOptions,
 	contr *controller.Controller,
 	valCheck ssv.ValueChecker,
 	attestingValidators []phase0.BLSPubKey,
+	builders gloas.BuilderConfig,
 ) (runner.Runner, error) {
 	switch role {
 	case spectypes.RoleCommittee, spectestingutils.UnknownDutyType:
@@ -303,6 +316,7 @@ func newRunner(
 			BaseRunnerOptions:    baseOpts,
 			FeeRecipientProvider: &mocks.FeeRecipientProvider{},
 			GasLimit:             spectypes.DefaultGasLimit,
+			Builders:             builders,
 		})
 	default:
 		return nil, fmt.Errorf("unknown role type: %s", role)

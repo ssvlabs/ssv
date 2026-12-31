@@ -41,9 +41,7 @@ func runSSVMappingTest(t *testing.T) {
 	logger := log.TestLogger(t)
 
 	untypedTests := map[string]any{}
-	if err := json.Unmarshal(jsonTests, &untypedTests); err != nil {
-		panic(err.Error())
-	}
+	require.NoError(t, json.Unmarshal(jsonTests, &untypedTests))
 
 	// Set true if you need to check the post run states of actual and expected committees / runners
 	if DebugDumpState {
@@ -170,30 +168,15 @@ func prepareTest(t *testing.T, logger *zap.Logger, name string, test any) *runna
 			},
 		}
 	case reflect.TypeFor[*tests.MultiMsgProcessingSpecTest]().String():
-		multiName := test.(map[string]any)["Name"].(string)
 		typedTest := &MultiMsgProcessingSpecTest{
-			Name: multiName,
+			Name: test.(map[string]any)["Name"].(string),
 		}
 		subtests := test.(map[string]any)["Tests"].([]any)
 		for _, subtest := range subtests {
 			subtestMap := subtest.(map[string]any)
-			// TODO(convergence unit 5d follow-up): "sync committee aggregator selection proof"
-			// (under "pre consensus post decided") hardcodes an Altair-versioned
-			// AggregatorCommitteeConsensusData at duty slot 2375680 (= ssv-spec's real-mainnet
-			// ForkEpochAltair(74240)*32; see types/testingutils/beacon_node_versions.go). Our
-			// AggregatorCommitteeRunner derives DataVersion from
-			// NetworkConfig.ForkAtEpoch(EstimatedEpochAtSlot(slot)), and our (and boole's,
-			// byte-identical) TestNetwork.Beacon.Forks toy schedule (Phase0=0 .. Fulu=6) can never
-			// resolve epoch 74240 to Altair - it always lands on Electra/Fulu. boole "passes" this
-			// vector only because its msg_processing_type.go downgrades the post-root mismatch to a
-			// non-failing logger.Error (which we deliberately do NOT port - see RunAsPartOfMultiTest).
-			// Skip only this single vector until the toy TestNetwork fork-epoch schedule is
-			// reconciled with these real-epoch v1.2.3 fixtures (or the fixture is regenerated).
-			if multiName == "pre consensus post decided" && subtestMap["Name"] == "sync committee aggregator selection proof" {
-				continue
-			}
 			// Skip the Gloas subtests these multis carry (new roles and Gloas-era variants) — see gloasSpecRunnerSkipReason.
 			if isUnmappedGloasRunnerTest(subtestMap) {
+				typedTest.Skipped = append(typedTest.Skipped, skippedSubtest{name: subtestMap["Name"].(string), reason: gloasSpecRunnerSkipReason})
 				continue
 			}
 			typedTest.Tests = append(typedTest.Tests, msgProcessingSpecTestFromMap(t, subtestMap))
@@ -272,6 +255,7 @@ func prepareTest(t *testing.T, logger *zap.Logger, name string, test any) *runna
 					subtestMap := subtest.(map[string]any)
 					// Skip the Gloas subtests (new roles and Gloas-era variants) — see gloasSpecRunnerSkipReason.
 					if isUnmappedGloasRunnerTest(subtestMap) {
+						typedTest.Skipped = append(typedTest.Skipped, skippedSubtest{name: subtestMap["Name"].(string), reason: gloasSpecRunnerSkipReason})
 						continue
 					}
 					typedTest.Tests = append(typedTest.Tests, newRunnerDutySpecTestFromMap(t, subtestMap))
@@ -309,32 +293,34 @@ func prepareTest(t *testing.T, logger *zap.Logger, name string, test any) *runna
 			},
 		}
 	case reflect.TypeFor[*committee.MultiCommitteeSpecTest]().String():
-		// TODO(#3017): the repinned spec's Committee.StartDuty records the
-		// runner in its map before the duty-level validation that fails this vector
-		// (InvalidAggregatorCommitteeDuty on mismatched inner-duty slots), so the expected post-state
-		// carries the failed runner. The node validates first and never records it — the safer order —
-		// so the post-state roots can't match. Skip until the bookkeeping contract is reconciled with
-		// the spec (or the fixture is regenerated against validate-first).
+		// TODO(#3017): the spec's Committee.StartDuty records the runner before the duty validation that fails
+		// this vector (mismatched inner-duty slots), so the expected post-state carries the failed runner. The
+		// node validates first and never records it, so the post-state roots cannot match.
 		if multiCommitteeName := test.(map[string]any)["Name"].(string); multiCommitteeName == "aggregator committee runner duty with different slots" {
 			return &runnable{
 				name: multiCommitteeName,
-				test: func(t *testing.T) { t.Skip(gloasSpecRunnerSkipReason) },
+				test: func(t *testing.T) {
+					t.Skip("the spec records the runner of a duty that fails validation, the node does not (issue #3017)")
+				},
 			}
 		}
 		subtests := test.(map[string]any)["Tests"].([]any)
 		typedTests := make([]*CommitteeSpecTest, 0)
+		var skipped []skippedSubtest
 		for _, subtest := range subtests {
 			subtestMap := subtest.(map[string]any)
 			// Skip the Gloas-era committee subtests — see gloasSpecRunnerSkipReason.
 			if isUnmappedGloasCommitteeTest(subtestMap) {
+				skipped = append(skipped, skippedSubtest{name: subtestMap["Name"].(string), reason: gloasSpecRunnerSkipReason})
 				continue
 			}
 			typedTests = append(typedTests, committeeSpecTestFromMap(t, logger, subtestMap))
 		}
 
 		typedTest := &MultiCommitteeSpecTest{
-			Name:  test.(map[string]any)["Name"].(string),
-			Tests: typedTests,
+			Name:    test.(map[string]any)["Name"].(string),
+			Tests:   typedTests,
+			Skipped: skipped,
 		}
 
 		return &runnable{
@@ -367,9 +353,7 @@ func newRunnerDutySpecTestFromMap(t *testing.T, m map[string]any) *StartNewRunne
 	baseRunnerMap := runnerMap["BaseRunner"].(map[string]any)
 
 	testDuty, err := decodeDutyFromMap(m)
-	if err != nil {
-		panic("no beacon or committee duty")
-	}
+	require.NoError(t, err)
 
 	outputMsgs, err := decodeOutputMessages(m["OutputMessages"])
 	require.NoError(t, err)
@@ -377,13 +361,8 @@ func newRunnerDutySpecTestFromMap(t *testing.T, m map[string]any) *StartNewRunne
 	shareInstance := &spectypes.Share{}
 	for _, share := range baseRunnerMap["Share"].(map[string]any) {
 		shareBytes, err := json.Marshal(share)
-		if err != nil {
-			panic(err)
-		}
-		err = json.Unmarshal(shareBytes, shareInstance)
-		if err != nil {
-			panic(err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(shareBytes, shareInstance))
 	}
 
 	ks := spectestingutils.KeySetForShare(shareInstance)
@@ -406,9 +385,7 @@ func msgProcessingSpecTestFromMap(t *testing.T, m map[string]any) *MsgProcessing
 	baseRunnerMap := runnerMap["BaseRunner"].(map[string]any)
 
 	duty, err := decodeDutyFromMap(m)
-	if err != nil {
-		panic("no beacon or committee duty")
-	}
+	require.NoError(t, err)
 
 	rawMsgs := m["Messages"].([]any)
 	msgs := make([]*spectypes.SignedSSVMessage, 0, len(rawMsgs))
@@ -446,13 +423,8 @@ func msgProcessingSpecTestFromMap(t *testing.T, m map[string]any) *MsgProcessing
 	shareInstance := &spectypes.Share{}
 	for _, share := range baseRunnerMap["Share"].(map[string]any) {
 		shareBytes, err := json.Marshal(share)
-		if err != nil {
-			panic(err)
-		}
-		err = json.Unmarshal(shareBytes, shareInstance)
-		if err != nil {
-			panic(err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(shareBytes, shareInstance))
 	}
 
 	ks := spectestingutils.KeySetForShare(shareInstance)
@@ -481,11 +453,9 @@ func committeeSpecTestFromMap(t *testing.T, logger *zap.Logger, m map[string]any
 
 	inputs := make([]any, 0)
 	needsAggRunners := false
-	for _, input := range m["Input"].([]any) {
+	for i, input := range m["Input"].([]any) {
 		byts, err := json.Marshal(input)
-		if err != nil {
-			panic(err)
-		}
+		require.NoError(t, err)
 
 		var getDecoder = func() *json.Decoder {
 			decoder := json.NewDecoder(strings.NewReader(string(byts)))
@@ -529,7 +499,7 @@ func committeeSpecTestFromMap(t *testing.T, logger *zap.Logger, m map[string]any
 			continue
 		}
 
-		panic(fmt.Sprintf("Unsupported input: %T\n", input))
+		require.Failf(t, "unsupported input", "input %d is neither a duty nor a message", i)
 	}
 
 	outputMsgs, err := decodeOutputMessages(m["OutputMessages"])
