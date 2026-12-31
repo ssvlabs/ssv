@@ -73,8 +73,7 @@ func (n *p2pNetwork) startDiscovery() error {
 		}
 
 		// Avoid connecting to more peers if we're already at the limit.
-		inbound, outbound := n.connectionStats()
-		vacantOutboundSlots := n.cfg.MaxPeers - (inbound + outbound)
+		vacantOutboundSlots, inbound, outbound := n.vacantOutboundSlots()
 		if vacantOutboundSlots <= 0 {
 			n.logger.Debug("no vacant outbound slots, skipping peer selection",
 				zap.Int("inbound_peers", inbound),
@@ -197,6 +196,13 @@ func (n *p2pNetwork) startDiscovery() error {
 	})
 
 	return nil
+}
+
+// vacantOutboundSlots returns how many more peers discovery can connect to under MaxPeers, and the inbound and
+// outbound peer counts it's based on. A peer counts once, however many connections it has.
+func (n *p2pNetwork) vacantOutboundSlots() (vacant, inbound, outbound int) {
+	inbound, outbound = n.peerStats()
+	return n.cfg.MaxPeers - (inbound + outbound), inbound, outbound
 }
 
 // addDiscoveredPeer stores p, a peer discovery passed on, in the pool. checkPeer passes on only records newer than the
