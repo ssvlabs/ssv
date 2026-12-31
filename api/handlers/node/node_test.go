@@ -118,9 +118,9 @@ func (nm *ComponentMock) Healthy(context.Context) error {
 }
 
 // Type aliases for JSON response types.
-type nodeIdentity = identityJSON
-type peerInfo = peerJSON
-type allPeersAndTopics = AllPeersAndTopicsJSON
+type nodeIdentity = IdentityResponse
+type peerInfo = Peer
+type allPeersAndTopics = TopicsResponse
 
 // TestNodeHandlers verifies the endpoints of the Node (identity, peers, health, topics).
 func TestNodeHandlers(t *testing.T) {
@@ -256,9 +256,9 @@ func TestPeers_SkipsNilMetadata(t *testing.T) {
 	})
 }
 
-// TestHealthCheckJSONString verifies that healthCheckJSON.String() returns correctly formatted JSON.
-func TestHealthCheckJSONString(t *testing.T) {
-	hc := healthCheckJSON{
+// TestHealthResponseString verifies that HealthResponse.String() returns correctly formatted JSON.
+func TestHealthResponseString(t *testing.T) {
+	hc := HealthResponse{
 		P2P:           healthStatus{err: errors.New("not enough connected peers")},
 		BeaconNode:    healthStatus{err: nil},
 		ExecutionNode: healthStatus{err: nil},

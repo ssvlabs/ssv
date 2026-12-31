@@ -50,9 +50,18 @@ func NewNode(
 	}
 }
 
+// Identity godoc
+// @Summary Get node identity information
+// @Description Returns the node's peer ID, P2P addresses, subnets and version.
+// @Tags Node
+// @Produce json
+// @Success 200 {object} IdentityResponse
+// @Failure 429 {string} string "Too Many Requests"
+// @Failure 500 {object} api.ErrorResponse
+// @Router /v1/node/identity [get]
 func (h *Node) Identity(w http.ResponseWriter, r *http.Request) error {
 	nodeInfo := h.peersIndex.Self()
-	resp := identityJSON{
+	resp := IdentityResponse{
 		PeerID: h.network.LocalPeer(),
 	}
 	// invariant: setupPeerServices initializes self.Metadata at startup, so on
@@ -69,29 +78,56 @@ func (h *Node) Identity(w http.ResponseWriter, r *http.Request) error {
 	return api.Render(w, r, resp)
 }
 
+// Peers godoc
+// @Summary Get connected peers
+// @Description Returns the peers the node is connected to.
+// @Tags Node
+// @Produce json
+// @Success 200 {array} Peer
+// @Failure 429 {string} string "Too Many Requests"
+// @Failure 500 {object} api.ErrorResponse
+// @Router /v1/node/peers [get]
 func (h *Node) Peers(w http.ResponseWriter, r *http.Request) error {
 	peers := h.network.Peers()
 	resp := h.peers(peers)
 	return api.Render(w, r, resp)
 }
 
+// Topics godoc
+// @Summary Get subscribed topics
+// @Description Returns the connected peers, and which of them are in each topic the node is subscribed to.
+// @Tags Node
+// @Produce json
+// @Success 200 {object} TopicsResponse
+// @Failure 429 {string} string "Too Many Requests"
+// @Failure 500 {object} api.ErrorResponse
+// @Router /v1/node/topics [get]
 func (h *Node) Topics(w http.ResponseWriter, r *http.Request) error {
 	byTopic := h.topicIndex.PeersByTopic()
 	peers := h.network.Peers()
-	resp := AllPeersAndTopicsJSON{
+	resp := TopicsResponse{
 		AllPeers:     peers,
-		PeersByTopic: make([]topicIndexJSON, 0, len(byTopic)),
+		PeersByTopic: make([]TopicPeers, 0, len(byTopic)),
 	}
 	for topic, peers := range byTopic {
-		resp.PeersByTopic = append(resp.PeersByTopic, topicIndexJSON{TopicName: topic, Peers: peers})
+		resp.PeersByTopic = append(resp.PeersByTopic, TopicPeers{TopicName: topic, Peers: peers})
 	}
 
 	return api.Render(w, r, resp)
 }
 
+// Health godoc
+// @Summary Get node health status
+// @Description Returns the status of the node's P2P network, beacon node, execution node and event syncer. Each is "good", or "bad: " followed by the reason. The response code is 200 either way.
+// @Tags Node
+// @Produce json,plain
+// @Success 200 {object} HealthResponse
+// @Failure 429 {string} string "Too Many Requests"
+// @Failure 500 {object} api.ErrorResponse
+// @Router /v1/node/health [get]
 func (h *Node) Health(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
-	var resp healthCheckJSON
+	var resp HealthResponse
 
 	// Retrieve P2P listen addresses.
 	resp.Advanced.ListenAddresses = h.listenAddresses
@@ -128,12 +164,12 @@ func (h *Node) Health(w http.ResponseWriter, r *http.Request) error {
 	return api.Render(w, r, resp)
 }
 
-func (h *Node) peers(peers []peer.ID) []peerJSON {
-	resp := make([]peerJSON, len(peers))
+func (h *Node) peers(peers []peer.ID) []Peer {
+	resp := make([]Peer, len(peers))
 	for i, id := range peers {
 		subnets, _ := h.peersIndex.GetPeerSubnets(id)
 
-		resp[i] = peerJSON{
+		resp[i] = Peer{
 			ID:            id,
 			Connectedness: h.network.Connectedness(id).String(),
 			SubnetsHex:    subnets.StringHex(),
@@ -145,7 +181,7 @@ func (h *Node) peers(peers []peer.ID) []peerJSON {
 
 		conns := h.network.ConnsToPeer(id)
 		for _, conn := range conns {
-			resp[i].Connections = append(resp[i].Connections, connectionJSON{
+			resp[i].Connections = append(resp[i].Connections, Connection{
 				Address:   conn.RemoteMultiaddr().String(),
 				Direction: conn.Stat().Direction.String(),
 			})

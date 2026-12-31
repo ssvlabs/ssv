@@ -627,6 +627,138 @@
                 }
             }
         },
+        "/v1/node/health": {
+            "get": {
+                "description": "Returns the status of the node's P2P network, beacon node, execution node and event syncer. Each is \"good\", or \"bad: \" followed by the reason. The response code is 200 either way.",
+                "produces": [
+                    "application/json",
+                    "text/plain"
+                ],
+                "tags": [
+                    "Node"
+                ],
+                "summary": "Get node health status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/node.HealthResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/node/identity": {
+            "get": {
+                "description": "Returns the node's peer ID, P2P addresses, subnets and version.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Node"
+                ],
+                "summary": "Get node identity information",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/node.IdentityResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/node/peers": {
+            "get": {
+                "description": "Returns the peers the node is connected to.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Node"
+                ],
+                "summary": "Get connected peers",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/node.Peer"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/node/topics": {
+            "get": {
+                "description": "Returns the connected peers, and which of them are in each topic the node is subscribed to.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Node"
+                ],
+                "summary": "Get subscribed topics",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/node.TopicsResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/v1/validators": {
             "get": {
                 "description": "Returns the list of validators managed by the SSV node. Pagination is provided via the JSON request body under \"pagination\".",
@@ -1330,6 +1462,196 @@
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/exporter.ValidatorSchedule"
+                    }
+                }
+            }
+        },
+        "node.Connection": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "description": "Address is the peer's multiaddress on this connection.",
+                    "type": "string",
+                    "example": "/ip4/203.0.113.10/tcp/13001"
+                },
+                "direction": {
+                    "description": "Direction is Inbound if the peer opened the connection, Outbound if the node did.",
+                    "type": "string",
+                    "enum": [
+                        "Unknown",
+                        "Inbound",
+                        "Outbound"
+                    ],
+                    "example": "Inbound"
+                }
+            }
+        },
+        "node.HealthResponse": {
+            "type": "object",
+            "properties": {
+                "advanced": {
+                    "description": "Advanced contains the numbers behind the P2P status.",
+                    "type": "object",
+                    "properties": {
+                        "inbound_conns": {
+                            "description": "InboundConns is the number of connections opened by peers.",
+                            "type": "integer"
+                        },
+                        "outbound_conns": {
+                            "description": "OutboundConns is the number of connections opened by the node.",
+                            "type": "integer"
+                        },
+                        "p2p_listen_addresses": {
+                            "description": "ListenAddresses lists the configured P2P addresses.",
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            },
+                            "example": [
+                                "tcp://203.0.113.10:13001"
+                            ]
+                        },
+                        "peers": {
+                            "description": "Peers is the number of connected peers.",
+                            "type": "integer"
+                        }
+                    }
+                },
+                "beacon_node": {
+                    "description": "BeaconNode is good if at least one beacon node is healthy.",
+                    "type": "string",
+                    "example": "good"
+                },
+                "event_syncer": {
+                    "description": "EventSyncer is good if the contract events are synced up to a recent block.",
+                    "type": "string",
+                    "example": "good"
+                },
+                "execution_node": {
+                    "description": "ExecutionNode is good if at least one execution node is healthy.",
+                    "type": "string",
+                    "example": "good"
+                },
+                "p2p": {
+                    "description": "P2P is good if the node has enough peers and enough inbound connections.",
+                    "type": "string",
+                    "example": "bad: not enough connected peers"
+                }
+            }
+        },
+        "node.IdentityResponse": {
+            "type": "object",
+            "properties": {
+                "addresses": {
+                    "description": "Addresses lists the multiaddresses the node listens on.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "/ip4/0.0.0.0/tcp/13001"
+                    ]
+                },
+                "peer_id": {
+                    "description": "PeerID is the node's libp2p peer ID.",
+                    "type": "string",
+                    "example": "16Uiu2HAmH9JrTKfYWKB9ewbbE5xRCRrLRkwrNywvMqMk8vo5vqU2"
+                },
+                "subnets": {
+                    "description": "Subnets is a bitmap of the subnets the node is subscribed to (hex).",
+                    "type": "string",
+                    "format": "hex",
+                    "example": "ffffffffffffffffffffffffffffffff"
+                },
+                "version": {
+                    "description": "Version is the node's version.",
+                    "type": "string",
+                    "example": "v2.4.0"
+                }
+            }
+        },
+        "node.Peer": {
+            "type": "object",
+            "properties": {
+                "addresses": {
+                    "description": "Addresses lists the peer's known multiaddresses.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "/ip4/203.0.113.10/tcp/13001"
+                    ]
+                },
+                "connectedness": {
+                    "description": "Connectedness is the state of the connection to the peer.",
+                    "type": "string",
+                    "enum": [
+                        "NotConnected",
+                        "Connected",
+                        "CanConnect",
+                        "CannotConnect",
+                        "Limited"
+                    ],
+                    "example": "Connected"
+                },
+                "connections": {
+                    "description": "Connections lists the open connections to the peer.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/node.Connection"
+                    }
+                },
+                "id": {
+                    "description": "ID is the peer's libp2p peer ID.",
+                    "type": "string",
+                    "example": "16Uiu2HAmH9JrTKfYWKB9ewbbE5xRCRrLRkwrNywvMqMk8vo5vqU2"
+                },
+                "subnets": {
+                    "description": "SubnetsHex is a bitmap of the subnets the peer is subscribed to (hex).",
+                    "type": "string",
+                    "format": "hex",
+                    "example": "ffffffffffffffffffffffffffffffff"
+                },
+                "version": {
+                    "description": "Version is the peer's node version, empty if unknown.",
+                    "type": "string",
+                    "example": "v2.4.0"
+                }
+            }
+        },
+        "node.TopicPeers": {
+            "type": "object",
+            "properties": {
+                "peers": {
+                    "description": "Peers lists the IDs of the peers in the topic.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "topic": {
+                    "description": "TopicName is the name of the pubsub topic.",
+                    "type": "string",
+                    "example": "ssv.v2.42"
+                }
+            }
+        },
+        "node.TopicsResponse": {
+            "type": "object",
+            "properties": {
+                "all_peers": {
+                    "description": "AllPeers lists the IDs of all connected peers.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "peers_by_topic": {
+                    "description": "PeersByTopic lists the peers in each topic the node is subscribed to.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/node.TopicPeers"
                     }
                 }
             }
