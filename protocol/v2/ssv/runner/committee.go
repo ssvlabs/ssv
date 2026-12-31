@@ -1,12 +1,14 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"maps"
 	"slices"
 	"sync"
@@ -750,6 +752,137 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		logger.Debug("🧩 reconstructed partial signatures for root", fields.BlockRoot(root))
 	}
 
+	attestations := make([]*spec.VersionedAttestation, 0, len(attestationsToSubmit))
+	for _, att := range attestationsToSubmit {
+		if att != nil && att.ValidatorIndex != nil {
+			attestations = append(attestations, att)
+		}
+	}
+	if len(attestations) > 0 {
+		validators := make([]phase0.ValidatorIndex, 0, len(attestations))
+		for _, att := range attestations {
+			validators = append(validators, *att.ValidatorIndex)
+		}
+		aLogger := logger.With(zap.Any("validators", validators))
+
+		const submittingAttestationsEvent = "submitting attestations"
+		aLogger.Debug(submittingAttestationsEvent)
+		span.AddEvent(submittingAttestationsEvent)
+
+		submissionStart := time.Now()
+
+		// Submit multiple attestations
+		if err := r.beacon.SubmitAttestations(ctx, attestations); err != nil {
+			recordFailedSubmission(ctx, spectypes.BNRoleAttester)
+			const errMsg = "could not submit attestations"
+			aLogger.Error(errMsg, zap.Error(err))
+			return fmt.Errorf("%s: %w", errMsg, err)
+		}
+
+		currentDutySlot, err := r.currentDutySlot()
+		if err != nil {
+			return fmt.Errorf("current duty slot: %w", err)
+		}
+		recordSuccessfulSubmission(ctx, int64(len(attestations)), r.NetworkConfig.EstimatedEpochAtSlot(currentDutySlot), spectypes.BNRoleAttester)
+		attData, err := attestations[0].Data()
+		if err != nil {
+			return fmt.Errorf("could not get attestation data: %w", err)
+		}
+		const eventMsg = "✅ successfully submitted attestations"
+		span.AddEvent(eventMsg, trace.WithAttributes(
+			observability.BeaconBlockRootAttribute(attData.BeaconBlockRoot),
+			observability.DutyRoundAttribute(r.State.RunningInstance.State.Round),
+			observability.ValidatorCountAttribute(len(attestations)),
+		))
+		aLogger.Info(eventMsg,
+			fields.BlockRoot(attData.BeaconBlockRoot),
+			fields.Took(time.Since(submissionStart)),
+			fields.Count(len(attestations)),
+		)
+
+		// Record successful submissions
+		for validator := range attestationsToSubmit {
+			r.RecordSubmission(spectypes.BNRoleAttester, validator)
+		}
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+		r.noteDutyProgress(submitted, expected, missing, truncated)
+	}
+
+	// Submit multiple sync committee.
+	syncCommitteeMessages := make([]*altair.SyncCommitteeMessage, 0, len(syncCommitteeMessagesToSubmit))
+	for _, syncMsg := range syncCommitteeMessagesToSubmit {
+		syncCommitteeMessages = append(syncCommitteeMessages, syncMsg)
+	}
+	if len(syncCommitteeMessages) > 0 {
+		validators := make([]phase0.ValidatorIndex, 0, len(syncCommitteeMessages))
+		for _, sc := range syncCommitteeMessages {
+			validators = append(validators, sc.ValidatorIndex)
+		}
+		scLogger := logger.With(zap.Any("validators", validators))
+
+		const submittingSyncCommitteeEvent = "submitting sync committee"
+		scLogger.Debug(submittingSyncCommitteeEvent)
+		span.AddEvent(submittingSyncCommitteeEvent)
+
+		submissionStart := time.Now()
+		if err := r.beacon.SubmitSyncMessages(ctx, syncCommitteeMessages); err != nil {
+			recordFailedSubmission(ctx, spectypes.BNRoleSyncCommittee)
+			const errMsg = "could not submit sync committee messages"
+			scLogger.Error(errMsg, zap.Error(err))
+			return fmt.Errorf("%s: %w", errMsg, err)
+		}
+
+		syncMsgsCount := len(syncCommitteeMessages)
+		if syncMsgsCount <= math.MaxUint32 {
+			currentDutySlot, err := r.currentDutySlot()
+			if err != nil {
+				return fmt.Errorf("current duty slot: %w", err)
+			}
+			recordSuccessfulSubmission(
+				ctx,
+				int64(syncMsgsCount),
+				r.NetworkConfig.EstimatedEpochAtSlot(currentDutySlot),
+				spectypes.BNRoleSyncCommittee,
+			)
+		}
+
+		currentDutySlot, err := r.currentDutySlot()
+		if err != nil {
+			return fmt.Errorf("current duty slot: %w", err)
+		}
+		const eventMsg = "✅ successfully submitted sync committee"
+		span.AddEvent(eventMsg, trace.WithAttributes(
+			observability.BeaconSlotAttribute(currentDutySlot),
+			observability.DutyRoundAttribute(r.State.RunningInstance.State.Round),
+			observability.BeaconBlockRootAttribute(syncCommitteeMessages[0].BeaconBlockRoot),
+			observability.ValidatorCountAttribute(len(syncCommitteeMessages)),
+			attribute.Float64("ssv.validator.duty.submission_time", time.Since(submissionStart).Seconds()),
+			attribute.Float64("ssv.validator.duty.consensus_time_total", time.Since(r.measurements.consensusStart).Seconds()),
+		))
+		scLogger.Info(eventMsg,
+			fields.BlockRoot(syncCommitteeMessages[0].BeaconBlockRoot),
+			fields.Took(time.Since(submissionStart)),
+			fields.Count(syncMsgsCount),
+		)
+
+		// Record successful submissions
+		for validator := range syncCommitteeMessagesToSubmit {
+			r.RecordSubmission(spectypes.BNRoleSyncCommittee, validator)
+		}
+		submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+		r.noteDutyProgress(submitted, expected, missing, truncated)
+	}
+
+	// Snapshot progress for partial-outcome classification before checking errs.err(), so both
+	// partial-success and recoverable-reconstruct-error paths record current counts and missing duties.
+	submitted, expected, missing, truncated := r.submissionProgress(attestationMap, committeeMap)
+	r.noteDutyProgress(submitted, expected, missing, truncated)
+
+	// A terminal error on any root wins over a recoverable one, and the defer records it as failed. A
+	// recoverable reconstruct failure keeps its recoverableReconstructError tag so the defer leaves the
+	// duty open: FallBackAndVerifyEachSignature can drop the root below quorum, so a later partial-sig
+	// message re-crosses quorum and re-enters this loop to retry pending roots (already-submitted roots
+	// are skipped via HasSubmitted).
 	// Attestations and sync-committee messages are independent duties, so a failed submit of one must not hold the
 	// other back. Either failure is terminal, and joining them makes the duty's outcome report both.
 	errs.terminal = errors.Join(
@@ -926,26 +1059,55 @@ func (r *CommitteeRunner) concludeDutyFlow(ctx context.Context, logger *zap.Logg
 	logger.Info(event, logFields...)
 }
 
+const maxLoggedMissingValidators = 20
+
 // HasSubmittedAllValidatorDuties -- Returns true if the runner has done submissions for all validators for the given slot
 func (r *CommitteeRunner) HasSubmittedAllValidatorDuties(attestationMap map[phase0.ValidatorIndex][32]byte, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) bool {
-	// Expected total
-	expectedTotalSubmissions := len(attestationMap) + len(syncCommitteeMap)
+	submitted, expected, _, _ := r.submissionProgress(attestationMap, syncCommitteeMap)
+	return submitted >= expected
+}
 
-	totalSubmissions := 0
+func (r *CommitteeRunner) isOwnValidator(valIdx phase0.ValidatorIndex) bool {
+	return r.BaseRunner != nil && r.Share[valIdx] != nil
+}
 
-	// Add submitted attestation duties
+func (r *CommitteeRunner) submissionProgress(attestationMap, syncCommitteeMap map[phase0.ValidatorIndex][32]byte) (submitted, expected uint64, missing []missingValidator, truncated bool) {
+	expected = uint64(len(attestationMap) + len(syncCommitteeMap))
 	for valIdx := range attestationMap {
 		if r.HasSubmitted(spectypes.BNRoleAttester, valIdx) {
-			totalSubmissions++
+			submitted++
+		} else {
+			missing = append(missing, missingValidator{
+				Role:           spectypes.BNRoleAttester.String(),
+				ValidatorIndex: valIdx,
+				OwnValidator:   r.isOwnValidator(valIdx),
+			})
 		}
 	}
-	// Add submitted sync committee duties
 	for valIdx := range syncCommitteeMap {
 		if r.HasSubmitted(spectypes.BNRoleSyncCommittee, valIdx) {
-			totalSubmissions++
+			submitted++
+		} else {
+			missing = append(missing, missingValidator{
+				Role:           spectypes.BNRoleSyncCommittee.String(),
+				ValidatorIndex: valIdx,
+				OwnValidator:   r.isOwnValidator(valIdx),
+			})
 		}
 	}
-	return totalSubmissions >= expectedTotalSubmissions
+	if len(missing) > 0 {
+		slices.SortFunc(missing, func(a, b missingValidator) int {
+			if c := cmp.Compare(a.Role, b.Role); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ValidatorIndex, b.ValidatorIndex)
+		})
+		if len(missing) > maxLoggedMissingValidators {
+			missing = missing[:maxLoggedMissingValidators]
+			truncated = true
+		}
+	}
+	return submitted, expected, missing, truncated
 }
 
 // RecordSubmission -- Records a submission for the (role, validator index, slot) tuple
