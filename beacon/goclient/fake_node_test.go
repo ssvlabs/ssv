@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -88,12 +89,15 @@ func (n *fakeNode) lastRequest(t *testing.T) (*http.Request, []byte) {
 }
 
 // waitForRequests waits until each node has got a request to its route, as fastestClientSubmit may return before
-// a slow node has.
+// a slow node has. It then checks for longer than submitRetryDelay that no node gets a second one.
 func waitForRequests(t *testing.T, nodes ...*fakeNode) {
 	t.Helper()
 	for i, node := range nodes {
 		require.Eventually(t, func() bool { return node.requestCount() == 1 }, time.Second, time.Millisecond, "node %d", i)
 	}
+	require.Never(t, func() bool {
+		return slices.ContainsFunc(nodes, func(node *fakeNode) bool { return node.requestCount() > 1 })
+	}, 100*time.Millisecond, 5*time.Millisecond, "a node got a second request")
 }
 
 // newFakeNodeClient returns a GoClient on the given fake beacon nodes, in order.

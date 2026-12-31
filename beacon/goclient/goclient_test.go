@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/api"
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
@@ -154,6 +155,22 @@ func TestFastestClientResult_LogsTheWinner(t *testing.T) {
 func TestFastestClientSubmit_NoClients(t *testing.T) {
 	err := (&GoClient{}).fastestClientSubmit(t.Context(), "Route", 0, time.Time{}, func(context.Context, Client) error { return nil })
 	require.ErrorContains(t, err, "no clients available")
+}
+
+// A client's answer that it already has the data counts as accepting it, but is logged at debug.
+func TestSubmitUntilAccepted_LogsAlreadyKnown(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	gc := &GoClient{log: zap.New(core), commonTimeout: defaultCommonTimeout}
+	client := clientAt("http://client:5052")
+	alreadyKnown := &api.Error{StatusCode: http.StatusBadRequest, Data: []byte("Already received execution payload envelope")}
+
+	require.NoError(t, gc.submitUntilAccepted(t.Context(), "Route", client, time.Time{}, func(context.Context, Client) error { return alreadyKnown }))
+
+	entries := logs.FilterMessage("beacon node already has the submitted data").All()
+	require.Len(t, entries, 1)
+	require.Equal(t, zap.DebugLevel, entries[0].Level)
+	want := map[string]any{"route_name": "Route", "client_addr": client.Address(), "error": alreadyKnown.Error()}
+	require.Equal(t, want, entries[0].ContextMap())
 }
 
 func TestHealthy(t *testing.T) {

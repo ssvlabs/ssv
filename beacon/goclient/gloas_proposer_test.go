@@ -516,9 +516,8 @@ func (n *blockNode) SubmitProposal(ctx context.Context, _ *api.SubmitProposalOpt
 	return n.ended
 }
 
-// Once a beacon node has accepted the block, the others have blockSubmitGrace to answer, so one that hangs
-// doesn't hold up the §6 reveal. A slow node still gets the block, as its request goes on after that. Each node
-// is asked once.
+// Once a beacon node has accepted the block, the others have 500 ms to answer, so one that hangs doesn't hold up
+// the §6 reveal. A slow node still gets the block, as its request goes on after that. Each node is asked once.
 func TestSubmitGloasBeaconBlockSlowNodes(t *testing.T) {
 	const (
 		commonTimeout = 2 * time.Second
@@ -543,19 +542,19 @@ func TestSubmitGloasBeaconBlockSlowNodes(t *testing.T) {
 		{
 			name:  "one is slow",
 			nodes: []*blockNode{{delay: 100 * time.Millisecond}, {delay: 900 * time.Millisecond}},
-			took:  100*time.Millisecond + blockSubmitGrace,
+			took:  600 * time.Millisecond,
 			ended: []error{nil, nil},
 		},
 		{
 			name:  "one hangs",
 			nodes: []*blockNode{{delay: hang}, {delay: 100 * time.Millisecond}, {delay: 300 * time.Millisecond}},
-			took:  100*time.Millisecond + blockSubmitGrace,
+			took:  600 * time.Millisecond,
 			ended: []error{context.DeadlineExceeded, nil, nil},
 		},
 		{
 			name:  "one hangs, the other knows the block",
 			nodes: []*blockNode{{delay: hang}, {delay: 100 * time.Millisecond, err: alreadyKnown}},
-			took:  100*time.Millisecond + blockSubmitGrace,
+			took:  600 * time.Millisecond,
 			ended: []error{context.DeadlineExceeded, alreadyKnown},
 		},
 		{

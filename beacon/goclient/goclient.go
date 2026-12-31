@@ -536,6 +536,13 @@ func (gc *GoClient) submitUntilAccepted(ctx context.Context, routeName string, c
 		_, err := tryClient(ctx, gc, routeName, http.MethodPost, client, func(ctx context.Context, client Client) (struct{}, error) {
 			err := submit(ctx, client)
 			if isAlreadyKnown(err) {
+				// Logged, as it doesn't prove that the client published the data: Teku also answers like this if it
+				// accepted the envelope before but then failed to build its data columns.
+				gc.log.Debug("beacon node already has the submitted data",
+					zap.String("route_name", routeName),
+					zap.String("client_addr", client.Address()),
+					zap.Error(maskRequestURL(err)),
+				)
 				err = nil
 			}
 			return struct{}{}, err
