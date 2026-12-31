@@ -81,6 +81,18 @@ func (b *syncCommitteeContributionSubmitCaptureBeacon) SubmitSignedContributionA
 	return nil
 }
 
+// testingSyncCommitteeContributionDuty is the testing validator's sync committee contribution duty at the testing
+// slot, for the given sync committee indices.
+func testingSyncCommitteeContributionDuty(indices []spectypes.ValidatorSyncCommitteeIndex) *spectypes.ValidatorDuty {
+	return &spectypes.ValidatorDuty{
+		Type:                          spectypes.BNRoleSyncCommitteeContribution,
+		PubKey:                        spectestingutils.TestingValidatorPubKey,
+		Slot:                          spectestingutils.TestingDutySlot,
+		ValidatorIndex:                spectestingutils.TestingValidatorIndex,
+		ValidatorSyncCommitteeIndices: indices,
+	}
+}
+
 // decideSyncCommitteeContributions starts a duty on runner and decides the three contributions the
 // post-consensus fixtures sign, in a value of the given version, skipping pre-consensus. It returns a channel that
 // observes the duty's conclusion and the first error ProcessConsensus returns.
@@ -93,13 +105,7 @@ func decideSyncCommitteeContributions(
 	t.Helper()
 
 	ctx, logger := t.Context(), zap.NewNop()
-	duty := &spectypes.ValidatorDuty{
-		Type:                          spectypes.BNRoleSyncCommitteeContribution,
-		PubKey:                        spectestingutils.TestingValidatorPubKey,
-		Slot:                          spectestingutils.TestingDutySlot,
-		ValidatorIndex:                spectestingutils.TestingValidatorIndex,
-		ValidatorSyncCommitteeIndices: spectestingutils.TestingContributionProofIndexes,
-	}
+	duty := testingSyncCommitteeContributionDuty(spectestingutils.TestingContributionProofIndexes)
 	require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
 	concluded := observeDutyConclusion(runner.BaseRunner)
 
@@ -209,4 +215,24 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsPastARejection(t *tes
 	require.ErrorContains(t, err, "contribution rejected")
 	require.ElementsMatch(t, []uint64{0, 2}, testBeacon.submittedSubnets)
 	requireConcluded(t, concluded, dutyOutcomeFailed)
+}
+
+// RunningDutySlot is the slot of the last started duty, finished or not, and 0 before the first duty or on a nil
+// runner.
+func TestSyncCommitteeAggregatorRunnerRunningDutySlot(t *testing.T) {
+	t.Parallel()
+
+	var nilRunner *SyncCommitteeAggregatorRunner
+	require.Zero(t, nilRunner.RunningDutySlot())
+	require.Zero(t, (&SyncCommitteeAggregatorRunner{}).RunningDutySlot(), "a nil BaseRunner")
+
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, protocoltesting.NewTestingBeaconNodeWrapped())
+	require.Zero(t, runner.RunningDutySlot())
+
+	duty := testingSyncCommitteeContributionDuty(spectestingutils.TestingContributionProofIndexes)
+	require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+	require.Equal(t, duty.Slot, runner.RunningDutySlot())
+
+	runner.State.Succeeded = true
+	require.Equal(t, duty.Slot, runner.RunningDutySlot(), "a finished duty keeps its slot")
 }

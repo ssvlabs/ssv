@@ -1377,13 +1377,20 @@ func SetupRunners(
 			// and only affects already-decided pre-fork sync committee contribution stragglers — no
 			// correctness impact. These legacy runners retire wholesale together with the Alan topics.
 			if !options.NetworkConfig.BooleFork() {
-				syncCommitteeContributionValueChecker := ssv.NewSyncCommitteeContributionChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex)
+				// The value check reads the runner's running slot, but the runner is built from the check, so the
+				// closure resolves the runner once it exists.
+				var syncCommitteeContributionRunner *runner.SyncCommitteeAggregatorRunner
+				syncCommitteeContributionValueChecker := ssv.NewSyncCommitteeContributionChecker(options.NetworkConfig.Beacon, share.ValidatorPubKey, share.ValidatorIndex,
+					func() phase0.Slot { return syncCommitteeContributionRunner.RunningDutySlot() })
 				runners[role], err = runner.NewSyncCommitteeAggregatorRunner(runner.SyncCommitteeAggregatorRunnerOptions{
 					BaseRunnerOptions:  baseOpts,
 					QBFTController:     buildController(ssvtypes.RoleSyncCommitteeContribution),
 					ValCheck:           syncCommitteeContributionValueChecker,
 					HighestDecidedSlot: 0,
 				})
+				if err == nil {
+					syncCommitteeContributionRunner = runners[role].(*runner.SyncCommitteeAggregatorRunner)
+				}
 			}
 		case ssvtypes.RoleValidatorRegistration:
 			runners[role], err = runner.NewValidatorRegistrationRunner(runner.ValidatorRegistrationRunnerOptions{

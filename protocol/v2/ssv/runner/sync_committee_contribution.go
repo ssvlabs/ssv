@@ -78,6 +78,14 @@ func NewSyncCommitteeAggregatorRunner(opts SyncCommitteeAggregatorRunnerOptions)
 	}, nil
 }
 
+// RunningDutySlot is runningDutySlot, and 0 on a nil runner.
+func (r *SyncCommitteeAggregatorRunner) RunningDutySlot() phase0.Slot {
+	if r == nil {
+		return 0
+	}
+	return r.runningDutySlot()
+}
+
 func (r *SyncCommitteeAggregatorRunner) StartNewDuty(ctx context.Context, logger *zap.Logger, duty spectypes.Duty, quorum uint64) error {
 	validatorDuty, err := validatorDutyFromDuty(duty)
 	if err != nil {
