@@ -7,6 +7,8 @@ import (
 	"github.com/libp2p/go-libp2p"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ssvlabs/ssv/networkconfig"
 )
 
 // TestConfig_ApplyDefaults checks ApplyDefaults seeds the in-code p2p defaults, spot-checking the
@@ -19,6 +21,14 @@ func TestConfig_ApplyDefaults(t *testing.T) {
 	require.True(t, c.PubSubScoring)
 	require.Equal(t, 60, c.MaxPeers)
 	require.Equal(t, DiscoveryDiscv5, c.Discovery)
+}
+
+func TestConfig_TransformBootnodes(t *testing.T) {
+	c := Config{NetworkConfig: &networkconfig.Network{SSV: &networkconfig.SSV{Bootnodes: []string{"enr:-network"}}}}
+	require.Equal(t, []string{"enr:-network"}, c.TransformBootnodes())
+
+	c.Bootnodes = "enr:-a; enr:-b;" // with a stray space and ";"
+	require.Equal(t, []string{"enr:-a", "enr:-b", "enr:-network"}, c.TransformBootnodes())
 }
 
 // TestConfig_AddrsFactory checks that the host listens on 0.0.0.0, plus the local IP with discv5, and advertises

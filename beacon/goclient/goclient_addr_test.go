@@ -20,22 +20,6 @@ import (
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
 
-func TestSplitBeaconAddrs(t *testing.T) {
-	for _, tc := range []struct {
-		in   string
-		want []string
-	}{
-		{"http://a:5052", []string{"http://a:5052"}},
-		{"http://b:5052;http://a:5052", []string{"http://b:5052", "http://a:5052"}},      // in the order given
-		{" http://a:5052 ; http://b:5052\n", []string{"http://a:5052", "http://b:5052"}}, // spaces around an address
-		{";http://a:5052;; ;http://b:5052;", []string{"http://a:5052", "http://b:5052"}}, // empty entries
-		{"", nil},
-		{" ; ", nil},
-	} {
-		require.Equal(t, tc.want, splitBeaconAddrs(tc.in), "input %q", tc.in)
-	}
-}
-
 // New accepts a list with stray spaces and separators, and keeps its order. A list without any address fails.
 func TestNew_BeaconAddrList(t *testing.T) {
 	first, second := mocks.NewServer(nil), mocks.NewServer(nil)

@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -54,6 +53,7 @@ import (
 	"github.com/ssvlabs/ssv/ssvsigner"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/storage/basedb"
+	"github.com/ssvlabs/ssv/utils/commons"
 )
 
 // shutdownGraceTimeout bounds the whole graceful teardown — services unwinding plus the node close —
@@ -123,12 +123,7 @@ func buildNode(ctx context.Context, cfg *config, logger *zap.Logger) (*node, err
 	}
 	logGlamsterdamFork(logger, networkConfig)
 
-	var executionAddrList []string
-	for _, addr := range strings.Split(cfg.ExecutionClient.Addr, ";") {
-		if addr = strings.TrimSpace(addr); addr != "" {
-			executionAddrList = append(executionAddrList, addr)
-		}
-	}
+	executionAddrList := commons.SplitList(cfg.ExecutionClient.Addr)
 	if len(executionAddrList) == 0 {
 		return nil, fmt.Errorf("no execution node address provided")
 	}

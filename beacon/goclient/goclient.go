@@ -29,6 +29,7 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/utils/async"
+	"github.com/ssvlabs/ssv/utils/commons"
 	"github.com/ssvlabs/ssv/utils/format"
 	"github.com/ssvlabs/ssv/utils/hashmap"
 )
@@ -242,7 +243,7 @@ type domainDataCacheKey struct {
 }
 
 func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error) {
-	beaconAddrList := splitBeaconAddrs(opt.BeaconNodeAddr)
+	beaconAddrList := commons.SplitList(opt.BeaconNodeAddr)
 	if len(beaconAddrList) == 0 {
 		return nil, fmt.Errorf("no beacon node address provided")
 	}
@@ -548,18 +549,6 @@ func (gc *GoClient) submitUntilAccepted(ctx context.Context, routeName string, c
 	}
 }
 
-// splitBeaconAddrs returns the ";"-separated addresses of a BeaconNodeAddr value, without the spaces around them
-// and without empty entries, such as the one a trailing ";" leaves.
-func splitBeaconAddrs(addrs string) []string {
-	var split []string
-	for addr := range strings.SplitSeq(addrs, ";") {
-		if addr = strings.TrimSpace(addr); addr != "" {
-			split = append(split, addr)
-		}
-	}
-	return split
-}
-
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
 // any basic-auth credentials and path prefix, so RedactBeaconAddr can parse it as a URL. go-eth2-client's
 // parseAddress does the same but adds no scheme to an address starting with "http", such as a host named
@@ -574,7 +563,7 @@ func normalizeBeaconAddr(addr string) string {
 // RedactBeaconAddr masks what may be a credential in a BeaconNodeAddr value (one address, or several separated
 // by ";") for logging, each address normalized and then masked by format.RedactURL.
 func RedactBeaconAddr(addrs string) string {
-	redacted := splitBeaconAddrs(addrs)
+	redacted := commons.SplitList(addrs)
 	for i, addr := range redacted {
 		redacted[i] = format.RedactURL(normalizeBeaconAddr(addr))
 	}
