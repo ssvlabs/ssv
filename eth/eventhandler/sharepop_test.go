@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/eth/contract"
+	"github.com/ssvlabs/ssv/eth/eventparser"
 	"github.com/ssvlabs/ssv/eth/executionclient"
 	"github.com/ssvlabs/ssv/eth/localevents"
 	"github.com/ssvlabs/ssv/eth/sharepop"
@@ -493,27 +494,32 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 	tests := []struct {
 		name string
 		// prepare edits the event, which starts as a valid registration in the legacy layout.
-		prepare  func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded)
-		accepted bool
-		wantMsgs []string
+		prepare       func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded)
+		accepted      bool
+		wantErrs      []error // what the rejection wraps
+		wantMsgs      []string
+		wantLoggedErr string // in the error field of the first message
 	}{
 		{
 			name: "duplicated operator",
 			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
 				event.OperatorIds[len(event.OperatorIds)-1] = event.OperatorIds[len(event.OperatorIds)-2]
 			},
-			wantMsgs: []string{"malformed event: invalid operators"},
+			wantMsgs:      []string{"malformed event: invalid operators"},
+			wantLoggedErr: "duplicated operator ID",
 		},
 		{
 			name: "unknown operator",
 			prepare: func(_ *testing.T, _ *testValidatorData, event *contract.ContractValidatorAdded) {
 				event.OperatorIds[len(event.OperatorIds)-1] = 99
 			},
+			wantErrs: []error{ErrOperatorDataNotFound},
 			wantMsgs: []string{"malformed event: not all operators exist"},
 		},
 		{
 			name:     "no proofs",
 			prepare:  func(*testing.T, *testValidatorData, *contract.ContractValidatorAdded) {},
+			wantErrs: []error{ErrSharePoPRequired},
 			wantMsgs: []string{"malformed event: share proof of possession is required"},
 		},
 		{
@@ -522,6 +528,7 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 				declareAnotherKey(event, nonce)
 				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce))
 			},
+			wantErrs: []error{ssvtypes.ErrInvalidSharePublicKeys},
 			wantMsgs: []string{"malformed event: invalid share public keys"},
 		},
 		{
@@ -529,6 +536,7 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 			prepare: func(t *testing.T, vd *testValidatorData, event *contract.ContractValidatorAdded) {
 				event.Shares = withPoP(t, vd, event, popRegistration(net, event, nonce+1))
 			},
+			wantErrs: []error{ErrSharePoPVerification, sharepop.ErrProof},
 			wantMsgs: []string{"malformed event: share proof of possession failed"},
 		},
 		{
@@ -567,12 +575,16 @@ func TestHandleValidatorAddedLogsOwnValidator(t *testing.T) {
 					requireAccepted(t, eh, txn, event, err)
 					require.Equal(t, own, ownShare != nil)
 				} else {
-					requireRejected(t, eh, txn, event, err, 0, 1)
+					requireRejected(t, eh, txn, event, err, 0, 1, tc.wantErrs...)
 				}
 
 				handlerLogs := logs.FilterField(fields.EventName(ValidatorAdded))
 				for _, msg := range tc.wantMsgs {
 					require.Equal(t, 1, handlerLogs.FilterMessage(msg).Len(), "%q must be logged once", msg)
+				}
+				if tc.wantLoggedErr != "" {
+					logged := handlerLogs.FilterMessage(tc.wantMsgs[0]).All()[0]
+					require.Contains(t, logged.ContextMap()["error"], tc.wantLoggedErr)
 				}
 				for _, entry := range handlerLogs.All() {
 					ownFields := 0
@@ -965,6 +977,22 @@ func validatorAddedLog(t *testing.T, event *contract.ContractValidatorAdded) eth
 	raw.Topics = []ethcommon.Hash{abiEvent.ID, ethcommon.BytesToHash(event.Owner.Bytes())}
 	raw.Data = data
 	return raw
+}
+
+// operatorAddedLog returns the raw OperatorAdded log of owner registering op.
+func operatorAddedLog(t *testing.T, op *testOperator, owner ethcommon.Address) ethtypes.Log {
+	t.Helper()
+	contractABI, err := contract.ContractMetaData.GetAbi()
+	require.NoError(t, err)
+	abiEvent := contractABI.Events[OperatorAdded]
+	pubKey, err := op.privateKey.Public().Base64()
+	require.NoError(t, err)
+	packedPubKey, err := eventparser.PackOperatorPublicKey(pubKey)
+	require.NoError(t, err)
+	data, err := abiEvent.Inputs.NonIndexed().Pack(packedPubKey, big.NewInt(0))
+	require.NoError(t, err)
+	id := ethcommon.BigToHash(new(big.Int).SetUint64(op.id))
+	return ethtypes.Log{Topics: []ethcommon.Hash{abiEvent.ID, id, ethcommon.BytesToHash(owner.Bytes())}, Data: data}
 }
 
 // TestProcessBlockEventsPlacesBlockBeforeTxn checks that processBlockEvents places a block relative to
