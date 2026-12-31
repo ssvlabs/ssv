@@ -20,6 +20,41 @@ import (
 	"github.com/ssvlabs/ssv/beacon/goclient/mocks"
 )
 
+func TestSplitBeaconAddrs(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"http://a:5052", []string{"http://a:5052"}},
+		{"http://b:5052;http://a:5052", []string{"http://b:5052", "http://a:5052"}},      // in the order given
+		{" http://a:5052 ; http://b:5052\n", []string{"http://a:5052", "http://b:5052"}}, // spaces around an address
+		{";http://a:5052;; ;http://b:5052;", []string{"http://a:5052", "http://b:5052"}}, // empty entries
+		{"", nil},
+		{" ; ", nil},
+	} {
+		require.Equal(t, tc.want, splitBeaconAddrs(tc.in), "input %q", tc.in)
+	}
+}
+
+// New accepts a list with stray spaces and separators, and keeps its order. A list without any address fails.
+func TestNew_BeaconAddrList(t *testing.T) {
+	first, second := mocks.NewServer(nil), mocks.NewServer(nil)
+	t.Cleanup(first.Close)
+	t.Cleanup(second.Close)
+	opt := Options{CommonTimeout: time.Second, LongTimeout: time.Second}
+
+	opt.BeaconNodeAddr = " " + first.URL + " ; " + second.URL + ";"
+	client, err := New(t.Context(), zap.NewNop(), opt)
+	require.NoError(t, err)
+	require.Len(t, client.clients, 2)
+	require.Equal(t, first.URL, client.clients[0].Address())
+	require.Equal(t, second.URL, client.clients[1].Address())
+
+	opt.BeaconNodeAddr = " ; "
+	_, err = New(t.Context(), zap.NewNop(), opt)
+	require.EqualError(t, err, "no beacon node address provided")
+}
+
 func TestNormalizeBeaconAddr(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"141.95.98.197:32555", "http://141.95.98.197:32555"},                                                        // scheme-less host:port (config.yaml default)
@@ -42,6 +77,7 @@ func TestRedactBeaconAddr(t *testing.T) {
 		{"ethereum-beacon.blockpi.network/rpc/v1/KEY", "http://ethereum-beacon.blockpi.network/xxxxx"}, // API key in the path
 		{"http://host:5052/?apikey=KEY&network=main", "http://host:5052/xxxxx?apikey=xxxxx&network=xxxxx"},
 		{"http://host:5052;user:pass@host2:5052", "http://host:5052;http://user:xxxxx@host2:5052"}, // ";"-separated list
+		{"host:5052; user:pass@host2:5052;", "http://host:5052;http://user:xxxxx@host2:5052"},      // with a stray space and ";"
 		{"http://user:pass@host:port/KEY", "<malformed>"},                                          // can't be parsed, so masked whole
 	} {
 		require.Equal(t, tc.want, RedactBeaconAddr(tc.in), "input %q", tc.in)

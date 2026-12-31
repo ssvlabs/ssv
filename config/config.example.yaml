@@ -16,7 +16,8 @@ ssv:
   Network: mainnet
 
 eth2:
-  # HTTP URL of the Beacon node to connect to.
+  # HTTP URL of the Beacon node to connect to. At least two nodes running different clients are recommended:
+  # separate their URLs with a semicolon, the more stable node first. See docs/BEACON_NODES.md.
   BeaconNodeAddr: http://example.url:5052
 
   ValidatorOptions:

@@ -242,11 +242,10 @@ type domainDataCacheKey struct {
 }
 
 func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error) {
-	if opt.BeaconNodeAddr == "" {
+	beaconAddrList := splitBeaconAddrs(opt.BeaconNodeAddr)
+	if len(beaconAddrList) == 0 {
 		return nil, fmt.Errorf("no beacon node address provided")
 	}
-
-	beaconAddrList := strings.Split(opt.BeaconNodeAddr, ";")
 
 	client := &GoClient{
 		log:                                logger.Named(log.NameConsensusClient),
@@ -264,10 +263,8 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		activatedClients:                   hashmap.New[string, struct{}](),
 	}
 
-	// First error stops the loop on purpose. addSingleClient sets WithAllowDelayedStart(true), so a valid
-	// but currently-unreachable CL does not error here - it's tolerated and connected to later. Only a genuine
-	// construction error (e.g. a malformed address) surfaces, and that must reach the operator rather than be
-	// silently skipped.
+	// A malformed address fails the start, so that the operator sees it. An unreachable beacon node is no error
+	// here: its client connects later (WithAllowDelayedStart).
 	for i, beaconAddr := range beaconAddrList {
 		if err := client.addSingleClient(ctx, beaconAddr); err != nil {
 			return nil, fmt.Errorf("beacon node address #%d: %w", i+1, err)
@@ -551,6 +548,18 @@ func (gc *GoClient) submitUntilAccepted(ctx context.Context, routeName string, c
 	}
 }
 
+// splitBeaconAddrs returns the ";"-separated addresses of a BeaconNodeAddr value, without the spaces around them
+// and without empty entries, such as the one a trailing ";" leaves.
+func splitBeaconAddrs(addrs string) []string {
+	var split []string
+	for addr := range strings.SplitSeq(addrs, ";") {
+		if addr = strings.TrimSpace(addr); addr != "" {
+			split = append(split, addr)
+		}
+	}
+	return split
+}
+
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
 // any basic-auth credentials and path prefix, so RedactBeaconAddr can parse it as a URL. go-eth2-client's
 // parseAddress does the same but adds no scheme to an address starting with "http", such as a host named
@@ -565,7 +574,7 @@ func normalizeBeaconAddr(addr string) string {
 // RedactBeaconAddr masks what may be a credential in a BeaconNodeAddr value (one address, or several separated
 // by ";") for logging, each address normalized and then masked by format.RedactURL.
 func RedactBeaconAddr(addrs string) string {
-	redacted := strings.Split(addrs, ";")
+	redacted := splitBeaconAddrs(addrs)
 	for i, addr := range redacted {
 		redacted[i] = format.RedactURL(normalizeBeaconAddr(addr))
 	}
