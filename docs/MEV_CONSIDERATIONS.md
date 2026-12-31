@@ -146,8 +146,8 @@ own Operators started consensus ~1.1s into the slot (median) with no delay at al
 [SIP-102](https://github.com/ssvlabs/SIPs/blob/main/sips/qbft_round_timeouts_glamsterdam.md).
 
 A cluster that rolled back to the pre-SIP-102 round budget of 2s (`LegacyProposerRoundTimeout`) has only ~300ms. That
-applies to the cluster as a whole: the rollback takes effect once at most `f` of its Operators still run the 1.5s budget,
-and until then all of them follow the 1.5s schedule.
+applies to the cluster as a whole: the rollback takes effect once at most `f` of its Operators still run the 1.5s budget.
+Until then all of them move to round 2 after ~1.5s, where those that rolled back stay for 2s instead of 1.5s.
 
 **To enforce proposer safety limits, the SSV node will automatically prevent startup if ProposerDelay exceeds 1s 
 unless the Operator explicitly acknowledges the risk by setting `AllowDangerousProposerDelay: true`.**
