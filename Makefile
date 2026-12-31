@@ -51,7 +51,7 @@ RUN_TOOL=go tool -modfile=tool.mod
 SSVSIGNER_RUN_TOOL=go tool -modfile=../tool.mod
 
 .PHONY: lint
-lint: golangci-lint deadcode-lint openapi-lint ssvsigner-boundary-lint
+lint: golangci-lint deadcode-lint openapi-lint ssvsigner-boundary-lint ssvnode-test-deps-lint
 
 .PHONY: golangci-lint
 golangci-lint:
@@ -76,6 +76,10 @@ install-hooks:
 .PHONY: ssvsigner-boundary-lint
 ssvsigner-boundary-lint:
 	./scripts/ssvsigner_boundary.sh
+
+.PHONY: ssvnode-test-deps-lint
+ssvnode-test-deps-lint:
+	./scripts/ssvnode_test_deps.sh
 
 .PHONY: unit-test
 unit-test:
