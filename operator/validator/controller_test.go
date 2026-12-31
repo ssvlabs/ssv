@@ -2183,13 +2183,16 @@ func (emptySigner) SignBeaconObject(
 	return make(spectypes.Signature, phase0.SignatureLength), phase0.Root{}, nil
 }
 
-// selfBuildBeacon answers every Gloas produce with a self-build whose payload pays feeRecipient.
+// selfBuildBeacon answers every Gloas produce with a self-build whose payload pays feeRecipient, and records the
+// address each request names.
 type selfBuildBeacon struct {
 	beacon.BeaconNode
 	feeRecipient bellatrix.ExecutionAddress
+	requested    []*bellatrix.ExecutionAddress
 }
 
-func (b selfBuildBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, _, _ []byte, _ *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (b *selfBuildBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot, _, _ []byte, _ *gloas.ProduceBuilderConfig, requested *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
+	b.requested = append(b.requested, requested)
 	return &gloas.ProducedBlock{
 		Block: gloas.TestingBeaconBlock(slot),
 		Envelope: &gloas.ProducedEnvelope{
@@ -2199,7 +2202,8 @@ func (b selfBuildBeacon) GetGloasBeaconBlock(_ context.Context, slot phase0.Slot
 }
 
 // SetupRunners gives the proposer runner both addresses a Gloas self-build may pay: the owner's fee recipient as of the
-// slot's cutoff, and the current one. A self-build paying neither is logged with both, and still proposed.
+// slot's cutoff, which the block request names, and the current one. A self-build paying neither is logged with both,
+// and still proposed.
 func TestSetupRunnersSelfBuildFeeRecipient(t *testing.T) {
 	netCfg := networkconfig.TestNetworkWithGloas(0)
 	duty := ssvtestingutils.TestingProposerDutyV(networkconfig.DataVersionGloas)
@@ -2208,10 +2212,11 @@ func TestSetupRunnersSelfBuildFeeRecipient(t *testing.T) {
 	share := &types.SSVShare{Share: *spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex), OwnerAddress: owner}
 	atCutoff, paid := bellatrix.ExecutionAddress{0xa1}, bellatrix.ExecutionAddress{0xc3}
 	recipients := &recordingFeeRecipients{addr: atCutoff}
+	beaconNode := &selfBuildBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), feeRecipient: paid}
 	options := &validator.CommonOptions{
 		NetworkConfig:       netCfg,
 		Network:             protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1]),
-		Beacon:              selfBuildBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(), feeRecipient: paid},
+		Beacon:              beaconNode,
 		Signer:              emptySigner{},
 		OperatorSigner:      spectestingutils.NewOperatorSigner(keySet, 1),
 		DoppelgangerHandler: doppelganger.NoOpHandler{},
@@ -2237,6 +2242,7 @@ func TestSetupRunnersSelfBuildFeeRecipient(t *testing.T) {
 	require.NotNil(t, proposerRunner.State.RunningInstance, "no instance started")
 	cutoff := netCfg.ProposerPreferencesFeeRecipientCutoff(netCfg.EstimatedEpochAtSlot(duty.Slot))
 	require.Equal(t, []feeRecipientAsk{{owner: owner, cutoff: cutoff}}, recipients.asks)
+	require.Equal(t, []*bellatrix.ExecutionAddress{&atCutoff}, beaconNode.requested)
 	current, err := fixedFeeRecipientStore{}.GetFeeRecipient(share.ValidatorPubKey)
 	require.NoError(t, err)
 	warned := logs.FilterMessageSnippet("fee recipient").All()

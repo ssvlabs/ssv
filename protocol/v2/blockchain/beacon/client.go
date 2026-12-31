@@ -8,6 +8,7 @@ import (
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	ssz "github.com/ferranbt/fastssz"
 
@@ -123,7 +124,10 @@ type GloasProposerCalls interface {
 	// is sent as the POST body (beacon-APIs#630) — the direct-builder overlay when configured, else a
 	// neutral local-build config; the result's BuilderURL is the Eth-Builder-Url of the winning builder-API
 	// bid, empty when self-built or won by a p2p bid.
-	GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error)
+	//
+	// feeRecipient, if not nil, is the address a self-build should pay. Only Lodestar honors it, so a
+	// self-build can still pay another one.
+	GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig, feeRecipient *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error)
 	// SubmitGloasBeaconBlock publishes a signed Gloas block. A non-empty builderURL is echoed as the
 	// Eth-Builder-Url header so the beacon node forwards the block to the winning builder (beacon-APIs#630).
 	// Once a beacon node has accepted the block this doesn't wait long for the others: their requests go on

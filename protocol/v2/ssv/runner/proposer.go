@@ -134,7 +134,7 @@ type ProposerRunnerOptions struct {
 	RequestAuthCache *ssv.RequestAuthCache
 
 	// CutoffFeeRecipientProvider / FeeRecipientProvider give the validator's fee recipient as of a cutoff and the
-	// current one, to check whom a Gloas self-build pays (see checkSelfBuildFeeRecipient).
+	// current one, the addresses a Gloas self-build may pay (see expectedSelfBuildFeeRecipients).
 	CutoffFeeRecipientProvider ssv.CutoffFeeRecipientProvider
 	FeeRecipientProvider       feeRecipientProvider
 }
@@ -340,8 +340,16 @@ func (r *ProposerRunner) gloasProposalInput(
 	randaoReveal []byte,
 	builderConfig *gloas.ProduceBuilderConfig,
 ) (*spectypes.ProposerConsensusData, error) {
+	// Name the address a self-build should pay: with no proposer preferences for the slot, the beacon node may use
+	// its default. Only Lodestar honors it, so the payload is checked as well.
+	expected, lookupErr := r.expectedSelfBuildFeeRecipients(duty.Slot)
+	var requested *bellatrix.ExecutionAddress
+	if len(expected) > 0 {
+		requested = &expected[0]
+	}
+
 	start := time.Now()
-	produced, err := r.GetBeaconNode().GetGloasBeaconBlock(ctx, duty.Slot, r.graffiti, randaoReveal, builderConfig)
+	produced, err := r.GetBeaconNode().GetGloasBeaconBlock(ctx, duty.Slot, r.graffiti, randaoReveal, builderConfig, requested)
 	if err != nil {
 		return nil, fmt.Errorf("get gloas beacon block: %w", err)
 	}
@@ -382,7 +390,7 @@ func (r *ProposerRunner) gloasProposalInput(
 
 		// A self-build's fees go to its payload's fee recipient. The bid's means nothing: Lighthouse leaves it zero.
 		feeRecipient = produced.Envelope.Envelope.Payload.FeeRecipient
-		r.checkSelfBuildFeeRecipient(logger, duty.Slot, feeRecipient)
+		checkSelfBuildFeeRecipient(logger, duty.Slot, feeRecipient, expected, lookupErr)
 	}
 
 	byts, err := proposalData.Encode()
@@ -408,25 +416,25 @@ func (r *ProposerRunner) gloasProposalInput(
 	}, nil
 }
 
-// checkSelfBuildFeeRecipient logs a self-built payload that doesn't pay the validator's fee recipient. The beacon node
-// picks the address: with no proposer preferences for the slot, it may use its default, which is the operator's address
-// or, if unset, the zero address. The proposed value carries only the payload's root (SIP #94 §4), so each operator
-// checks the payload it built itself, leading the duty or not.
+// checkSelfBuildFeeRecipient logs a self-built payload that doesn't pay the validator's fee recipient. The block
+// request names that one, but only Lodestar honors it: with no proposer preferences for the slot, another beacon node
+// may use its default, which is the operator's address or, if unset, the zero address. The proposed value carries only
+// the payload's root (SIP #94 §4), so each operator checks the payload it built itself, leading the duty or not.
+// expected and lookupErr come from expectedSelfBuildFeeRecipients.
 //
 // The block is proposed all the same: refusing it would also lose the consensus reward, and save no fees.
-func (r *ProposerRunner) checkSelfBuildFeeRecipient(logger *zap.Logger, slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress) {
-	expected, err := r.expectedSelfBuildFeeRecipients(slot)
+func checkSelfBuildFeeRecipient(logger *zap.Logger, slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress, expected []bellatrix.ExecutionAddress, lookupErr error) {
 	isExpected := slices.Contains(expected, feeRecipient)
 	logFields := []zap.Field{
 		fields.Slot(slot),
 		fields.FeeRecipient(feeRecipient[:]),
 		zap.String("expected_fee_recipients", fmt.Sprintf("%x", expected)),
-		zap.Error(err),
+		zap.Error(lookupErr),
 	}
 	switch {
 	case feeRecipient.IsZero():
 		logger.Error("gloas self-build proposal missing fee recipient - fees will be burned", logFields...)
-	case !isExpected && err != nil:
+	case !isExpected && lookupErr != nil:
 		logger.Warn("could not check the fee recipient of a gloas self-build proposal", logFields...)
 	case !isExpected:
 		logger.Warn("gloas self-build proposal pays its fees to an address other than the validator's fee recipient", logFields...)
@@ -436,7 +444,7 @@ func (r *ProposerRunner) checkSelfBuildFeeRecipient(logger *zap.Logger, slot pha
 // expectedSelfBuildFeeRecipients returns the addresses a self-built payload for slot may pay: the validator's fee
 // recipient as of the slot's cutoff, which the proposer preferences carry (SIP #94 §5), and its current one, which the
 // proposal preparations carry and some beacon nodes fall back to. They differ for up to two epochs after the owner
-// changes it. One that can't be read is left out, and the error says why.
+// changes it. One that can't be read is left out, and the error says why. The block request names the first.
 func (r *ProposerRunner) expectedSelfBuildFeeRecipients(slot phase0.Slot) ([]bellatrix.ExecutionAddress, error) {
 	if r.cutoffFeeRecipientProvider == nil || r.feeRecipientProvider == nil {
 		return nil, errors.New("no fee recipient provider")

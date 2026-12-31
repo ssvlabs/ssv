@@ -82,7 +82,7 @@ func TestNew_NormalizesBeaconAddr(t *testing.T) {
 	client, err := New(t.Context(), zap.NewNop(), Options{BeaconNodeAddr: addr, CommonTimeout: time.Second, LongTimeout: time.Second})
 	require.NoError(t, err)
 	require.Equal(t, "http://"+addr, client.clients[0].Address())
-	_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil)
+	_, err = client.GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -118,7 +118,7 @@ func TestRequestErrorOmitsAddressPath(t *testing.T) {
 		return client
 	}
 
-	_, err := newClient().GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil) // the single-client errors, joined
+	_, err := newClient().GetGloasBeaconBlock(t.Context(), 7, nil, testRandao, nil, nil) // the single-client errors, joined
 	require.ErrorContains(t, err, "EOF")
 	require.NotContains(t, err.Error(), apiKey)
 

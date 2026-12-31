@@ -18,6 +18,7 @@ import (
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	spec "github.com/attestantio/go-eth2-client/spec"
 	altair "github.com/attestantio/go-eth2-client/spec/altair"
+	bellatrix "github.com/attestantio/go-eth2-client/spec/bellatrix"
 	phase0 "github.com/attestantio/go-eth2-client/spec/phase0"
 	ssz "github.com/ferranbt/fastssz"
 	gloas "github.com/ssvlabs/ssv/protocol/v2/types/gloas"
@@ -602,18 +603,18 @@ func (m *MockGloasProposerCalls) EXPECT() *MockGloasProposerCallsMockRecorder {
 }
 
 // GetGloasBeaconBlock mocks base method.
-func (m *MockGloasProposerCalls) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (m *MockGloasProposerCalls) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig, feeRecipient *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetGloasBeaconBlock", ctx, slot, graffiti, randao, builderConfig)
+	ret := m.ctrl.Call(m, "GetGloasBeaconBlock", ctx, slot, graffiti, randao, builderConfig, feeRecipient)
 	ret0, _ := ret[0].(*gloas.ProducedBlock)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetGloasBeaconBlock indicates an expected call of GetGloasBeaconBlock.
-func (mr *MockGloasProposerCallsMockRecorder) GetGloasBeaconBlock(ctx, slot, graffiti, randao, builderConfig any) *gomock.Call {
+func (mr *MockGloasProposerCallsMockRecorder) GetGloasBeaconBlock(ctx, slot, graffiti, randao, builderConfig, feeRecipient any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGloasBeaconBlock", reflect.TypeOf((*MockGloasProposerCalls)(nil).GetGloasBeaconBlock), ctx, slot, graffiti, randao, builderConfig)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGloasBeaconBlock", reflect.TypeOf((*MockGloasProposerCalls)(nil).GetGloasBeaconBlock), ctx, slot, graffiti, randao, builderConfig, feeRecipient)
 }
 
 // SubmitGloasBeaconBlock mocks base method.
@@ -1088,18 +1089,18 @@ func (mr *MockBeaconNodeMockRecorder) GetBeaconBlock(ctx, slot, graffiti, randao
 }
 
 // GetGloasBeaconBlock mocks base method.
-func (m *MockBeaconNode) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (m *MockBeaconNode) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig, feeRecipient *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetGloasBeaconBlock", ctx, slot, graffiti, randao, builderConfig)
+	ret := m.ctrl.Call(m, "GetGloasBeaconBlock", ctx, slot, graffiti, randao, builderConfig, feeRecipient)
 	ret0, _ := ret[0].(*gloas.ProducedBlock)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetGloasBeaconBlock indicates an expected call of GetGloasBeaconBlock.
-func (mr *MockBeaconNodeMockRecorder) GetGloasBeaconBlock(ctx, slot, graffiti, randao, builderConfig any) *gomock.Call {
+func (mr *MockBeaconNodeMockRecorder) GetGloasBeaconBlock(ctx, slot, graffiti, randao, builderConfig, feeRecipient any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGloasBeaconBlock", reflect.TypeOf((*MockBeaconNode)(nil).GetGloasBeaconBlock), ctx, slot, graffiti, randao, builderConfig)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGloasBeaconBlock", reflect.TypeOf((*MockBeaconNode)(nil).GetGloasBeaconBlock), ctx, slot, graffiti, randao, builderConfig, feeRecipient)
 }
 
 // GetSyncCommitteeContribution mocks base method.

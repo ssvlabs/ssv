@@ -9,6 +9,7 @@ import (
 
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
@@ -19,6 +20,9 @@ import (
 // neutral local-build config. The payload is asked for (include_payload, SIP #94 §6), so a self-build comes
 // back with the envelope, blobs and KZG proofs the operator reveals in §6, and the reveal never depends on
 // which beacon node built the block; a builder's bid comes back as the bare block.
+//
+// feeRecipient, if not nil, is the address a self-build should pay. It is sent as the fee_recipient parameter,
+// which isn't in the beacon-APIs: only Lodestar reads it, and puts it ahead of the proposer preferences.
 //
 // Every beacon node is asked at once, each with its own timeout, and the first usable block is returned: a
 // slow or hung beacon node delays the proposal only when no other one answers. Unlike GetBeaconBlock,
@@ -33,7 +37,7 @@ import (
 // beacon node for the node's other calls. go-eth2-client's checks of a bid against the builder config are
 // skipped: the beacon node applies that config when it picks a bid, and the blocks aren't compared by value,
 // so a refused bid could only cost the proposal.
-func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig) (*gloas.ProducedBlock, error) {
+func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, graffiti, randao []byte, builderConfig *gloas.ProduceBuilderConfig, feeRecipient *bellatrix.ExecutionAddress) (*gloas.ProducedBlock, error) {
 	if builderConfig == nil {
 		builderConfig = gloas.NeutralProduceBuilderConfig()
 	}
@@ -43,6 +47,7 @@ func (gc *GoClient) GetGloasBeaconBlock(ctx context.Context, slot phase0.Slot, g
 		BuilderConfig:       builderConfig,
 		IncludePayload:      &includePayload,
 		SkipBidVerification: true,
+		FeeRecipient:        feeRecipient,
 	}
 	copy(opts.RandaoReveal[:], randao)
 	copy(opts.Graffiti[:], graffiti)
