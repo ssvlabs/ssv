@@ -11,12 +11,13 @@ Exporter (AKA Fullnode) node is responsible for collecting and exporting informa
 
 ## Usage
 
-In order to run an exporter, add the following in the config.yaml:
+In order to run an exporter, add the following in the config.yaml (or start from the complete example, [config.exporter.example.yaml](../config/config.exporter.example.yaml)):
 ```yaml
+exporter:
+  Enabled: true
 p2p:
-  Subnets: 0xffffffffffffffffffffffffffffffff
-  MaxPeers: 150 # recommended but not a must
-WebSocketAPIPort: 15000
+  MaxPeers: 1000 # recommended but not a must
+WebSocketAPIPort: 16001
 ```
 
 In case the node misses messages, you can increase the amount of goroutines that handles incoming messages by:
@@ -29,9 +30,9 @@ ssv:
 
 With environment variables:
 ```dotenv
-SUBNETS=0xffffffffffffffffffffffffffffffff
-WS_API_PORT=15000
-P2P_MAX_PEERS=150 # recommended but not a must
+EXPORTER=true
+WS_API_PORT=16001
+P2P_MAX_PEERS=1000 # recommended but not a must
 ```
 
 ## APIs
