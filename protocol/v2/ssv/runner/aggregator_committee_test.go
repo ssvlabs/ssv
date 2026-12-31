@@ -4,8 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -23,7 +29,9 @@ import (
 	protocoltesting "github.com/ssvlabs/ssv/protocol/v2/testing"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
+	"github.com/ssvlabs/ssv/ssvsigner"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/web3signer"
 )
 
 // faultyAggregateSubmitBeacon wraps the testing beacon node and forces the aggregate-selection-proof
@@ -137,6 +145,28 @@ func (e *aggregatorCommitteeRunnerEnv) startAndFeedThroughConsensus(t *testing.T
 	return concluded, nil
 }
 
+// postConsensusValidators returns, in ascending order, the validators the runner broadcast post-consensus partial
+// signatures for. It fails the test if the runner broadcast more than one post-consensus message, or one with no
+// partials.
+func (e *aggregatorCommitteeRunnerEnv) postConsensusValidators(t *testing.T) []phase0.ValidatorIndex {
+	t.Helper()
+
+	var validators []phase0.ValidatorIndex
+	broadcasts := 0
+	for _, msg := range partialSigBroadcasts(e.network.BroadcastedMsgs) {
+		if psig := decodeBroadcastedPartialSig(t, msg); psig.Type == spectypes.PostConsensusPartialSig {
+			broadcasts++
+			require.NotEmpty(t, psig.Messages, "a post-consensus message with no partials")
+			for _, partial := range psig.Messages {
+				validators = append(validators, partial.ValidatorIndex)
+			}
+		}
+	}
+	require.LessOrEqual(t, broadcasts, 1, "at most one post-consensus message per duty")
+	slices.Sort(validators)
+	return slices.Compact(validators)
+}
+
 // The runner's value check pins the value's Version to the fork of the duty it runs (see
 // NewAggregatorCommitteeChecker): skipped before a duty starts, a value for another fork is rejected once one runs.
 func TestAggregatorCommitteeRunnerValCheck_PinsVersionToDutySlotFork(t *testing.T) {
@@ -173,6 +203,283 @@ func TestAggregatorCommitteeRunnerProcessConsensus_NotesFailureAfterDecision(t *
 	concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
 	require.ErrorContains(t, err, "signing failed")
 	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
+}
+
+// A signing failure skips only its own entry: when every aggregate fails to sign, as on Gloas with a Web3Signer older
+// than 26.9.0, the contributions are still broadcast, and the failure is still returned and noted for the watcher.
+func TestAggregatorCommitteeRunnerProcessConsensus_SigningFailureKeepsOtherPartials(t *testing.T) {
+	const version = spec.DataVersionElectra
+
+	env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+	env.runner.signer = failingDomainSigner{BeaconSigner: env.runner.signer, domain: spectypes.DomainAggregateAndProof}
+	duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{2}, version)
+
+	concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
+	require.ErrorContains(t, err, "failed to sign aggregate and proof for validator 1")
+	requireNotedFailure(t, env.runner.BaseRunner, concluded, "signing failed")
+	require.Equal(t, []phase0.ValidatorIndex{2}, env.postConsensusValidators(t), "only the contributor's partials are signed")
+}
+
+// A signing timeout means the signer isn't answering, so ProcessConsensus stops signing rather than waiting out a
+// timeout for each remaining aggregate and contribution. Any failure but a refusal that took slowSigningFailure counts
+// as one, as when a server behind the signer times out. The entries signed before the stop are still broadcast, and
+// the failure is still returned and noted for the watcher.
+func TestAggregatorCommitteeRunnerProcessConsensus_SigningTimeoutStopsSigning(t *testing.T) {
+	const version = spec.DataVersionElectra
+
+	// Validators 1 and 2 are both aggregators and contributors, and the aggregates are signed first.
+	tests := []struct {
+		name          string
+		timeoutDomain phase0.DomainType
+		slow          bool
+		wantCause     error
+		wantErr       string
+		wantSigned    []phase0.ValidatorIndex
+	}{
+		{
+			name:          "aggregate times out",
+			timeoutDomain: spectypes.DomainAggregateAndProof,
+			wantCause:     context.DeadlineExceeded,
+			wantErr:       "failed to sign aggregate and proof for validator 1",
+		},
+		{
+			name:          "contribution times out",
+			timeoutDomain: spectypes.DomainContributionAndProof,
+			wantCause:     context.DeadlineExceeded,
+			wantErr:       "failed to sign contribution and proof for validator 1",
+			wantSigned:    []phase0.ValidatorIndex{1, 2}, // their aggregates
+		},
+		{
+			name:          "aggregate fails slowly",
+			timeoutDomain: spectypes.DomainAggregateAndProof,
+			slow:          true,
+			wantCause:     errSlowSigningFailure,
+			wantErr:       "failed to sign aggregate and proof for validator 1",
+		},
+		{
+			name:          "contribution fails slowly",
+			timeoutDomain: spectypes.DomainContributionAndProof,
+			slow:          true,
+			wantCause:     errSlowSigningFailure,
+			wantErr:       "failed to sign contribution and proof for validator 1",
+			wantSigned:    []phase0.ValidatorIndex{1, 2}, // their aggregates
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel() // a slow failure takes slowSigningFailure
+
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: tt.timeoutDomain, slow: tt.slow}
+			env.runner.signer = signer
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1, 2}, []int{1, 2}, version)
+
+			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
+			require.ErrorIs(t, err, tt.wantCause)
+			require.ErrorContains(t, err, tt.wantErr)
+			requireNotedFailure(t, env.runner.BaseRunner, concluded, tt.wantErr)
+
+			require.EqualValues(t, 1, signer.asked.Load(), "signing must stop after the first timeout")
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
+		})
+	}
+}
+
+// Once the duty's context ends, as on shutdown, the remote signer fails every request at once, so ProcessConsensus
+// stops signing as on a timeout. A cancellation isn't the duty's failure, so it's returned but not noted.
+func TestAggregatorCommitteeRunnerProcessConsensus_CanceledContextStopsSigning(t *testing.T) {
+	const version = spec.DataVersionElectra
+
+	// Validators 1 and 2 are both aggregators and contributors, and the aggregates are signed first.
+	tests := []struct {
+		name         string
+		cancelDomain phase0.DomainType
+		wantErr      string
+		wantSigned   []phase0.ValidatorIndex
+	}{
+		{
+			name:         "canceled while signing an aggregate",
+			cancelDomain: spectypes.DomainAggregateAndProof,
+			wantErr:      "failed to sign aggregate and proof for validator 1",
+		},
+		{
+			name:         "canceled while signing a contribution",
+			cancelDomain: spectypes.DomainContributionAndProof,
+			wantErr:      "failed to sign contribution and proof for validator 1",
+			wantSigned:   []phase0.ValidatorIndex{1, 2}, // their aggregates
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			signer := &hangingSigner{BeaconSigner: env.runner.signer, domain: tt.cancelDomain, endCtx: cancel}
+			env.runner.signer = signer
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1, 2}, []int{1, 2}, version)
+
+			concluded, err := env.startAndFeedThroughConsensus(t, ctx, duty, version)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Empty(t, concluded, "the duty stays open")
+			require.Empty(t, env.runner.dutyFailureNoted, "a cancellation isn't noted")
+
+			require.EqualValues(t, 1, signer.asked.Load(), "signing must stop once the context ends")
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
+		})
+	}
+}
+
+// Signing goes on past a slow request the signer answered: a refusal never counts as a timeout, however long it
+// took, and each request is timed on its own, so a slow aggregate doesn't make a prompt contribution failure count
+// as one.
+func TestAggregatorCommitteeRunnerProcessConsensus_SlowAnswerKeepsSigning(t *testing.T) {
+	t.Parallel() // each case takes slowSigningFailure
+
+	const version = spec.DataVersionElectra
+	refusal := signerRefusal(t)
+
+	// Validator 1 is the aggregator, validators 1 and 2 are the contributors, and the aggregate is signed first.
+	tests := []struct {
+		name       string
+		signer     func(ekm.BeaconSigner) ekm.BeaconSigner
+		wantErr    string
+		wantSigned []phase0.ValidatorIndex
+	}{
+		{
+			name: "aggregate refused slowly",
+			signer: func(s ekm.BeaconSigner) ekm.BeaconSigner {
+				return slowSigner{BeaconSigner: s, domain: spectypes.DomainAggregateAndProof, err: refusal}
+			},
+			wantErr:    "failed to sign aggregate and proof for validator 1",
+			wantSigned: []phase0.ValidatorIndex{1, 2}, // their contributions
+		},
+		{
+			name: "contribution fails at once after a slow aggregate",
+			signer: func(s ekm.BeaconSigner) ekm.BeaconSigner {
+				slow := slowSigner{BeaconSigner: s, domain: spectypes.DomainAggregateAndProof}
+				return &failingOnceSigner{BeaconSigner: slow, domain: spectypes.DomainContributionAndProof}
+			},
+			wantErr:    "failed to sign contribution and proof for validator 1",
+			wantSigned: []phase0.ValidatorIndex{1, 2}, // validator 1's aggregate, validator 2's contributions
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newAggregatorCommitteeRunnerEnv(t, []int{1, 2}, protocoltesting.NewTestingBeaconNodeWrapped())
+			env.runner.signer = tt.signer(env.runner.signer)
+			duty := ssvtestingutils.TestingAggregatorCommitteeDutyForValidators([]int{1}, []int{1, 2}, version)
+
+			concluded, err := env.startAndFeedThroughConsensus(t, t.Context(), duty, version)
+			require.ErrorContains(t, err, tt.wantErr)
+			requireNotedFailure(t, env.runner.BaseRunner, concluded, tt.wantErr)
+			require.Equal(t, tt.wantSigned, env.postConsensusValidators(t))
+		})
+	}
+}
+
+// errSlowSigningFailure is the error a slow hangingSigner fails with: ssv-signer's answer when its own request to
+// Web3Signer times out.
+var errSlowSigningFailure = errors.New("500 Internal Server Error")
+
+// hangingSigner never answers a signing request under domain in time: each one ends with its timeout, with
+// errSlowSigningFailure after slowSigningFailure if slow is set, or by ending the duty's context if endCtx is set.
+// It counts the requests.
+type hangingSigner struct {
+	ekm.BeaconSigner
+	domain phase0.DomainType
+	slow   bool
+	endCtx context.CancelFunc
+	asked  atomic.Int32
+}
+
+func (s *hangingSigner) SignBeaconObject(
+	ctx context.Context,
+	obj spectypes.HashRoot,
+	domain phase0.Domain,
+	pubKey phase0.BLSPubKey,
+	slot phase0.Slot,
+	signatureDomain phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	if signatureDomain != s.domain {
+		return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
+	}
+	s.asked.Add(1)
+	err := context.DeadlineExceeded
+	switch {
+	case s.slow:
+		time.Sleep(slowSigningFailure)
+		err = errSlowSigningFailure
+	case s.endCtx != nil:
+		s.endCtx()
+		err = ctx.Err()
+	}
+	return nil, phase0.Root{}, fmt.Errorf("remote signer: request failed: %w", err)
+}
+
+// signerRefusal returns the error the remote key manager fails with when ssv-signer relays Web3Signer's refusal of a
+// request, e.g. of AGGREGATE_AND_PROOF_V2 by a Web3Signer older than 26.9.0.
+func signerRefusal(t *testing.T) error {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	_, err := ssvsigner.NewClient(server.URL).Sign(t.Context(), phase0.BLSPubKey{}, web3signer.SignRequest{})
+	require.Error(t, err)
+	return fmt.Errorf("remote signer: %w", err)
+}
+
+// slowSigner answers every signing request under domain only after slowSigningFailure: with err if set, or else with
+// the embedded signer's answer.
+type slowSigner struct {
+	ekm.BeaconSigner
+	domain phase0.DomainType
+	err    error
+}
+
+func (s slowSigner) SignBeaconObject(
+	ctx context.Context,
+	obj spectypes.HashRoot,
+	domain phase0.Domain,
+	pubKey phase0.BLSPubKey,
+	slot phase0.Slot,
+	signatureDomain phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	if signatureDomain == s.domain {
+		time.Sleep(slowSigningFailure)
+		if s.err != nil {
+			return nil, phase0.Root{}, s.err
+		}
+	}
+	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
+}
+
+// failingOnceSigner fails the first signing request under domain at once, and passes the others to the embedded
+// signer.
+type failingOnceSigner struct {
+	ekm.BeaconSigner
+	domain phase0.DomainType
+	failed atomic.Bool
+}
+
+func (s *failingOnceSigner) SignBeaconObject(
+	ctx context.Context,
+	obj spectypes.HashRoot,
+	domain phase0.Domain,
+	pubKey phase0.BLSPubKey,
+	slot phase0.Slot,
+	signatureDomain phase0.DomainType,
+) (spectypes.Signature, phase0.Root, error) {
+	if signatureDomain == s.domain && s.failed.CompareAndSwap(false, true) {
+		return nil, phase0.Root{}, errors.New("signing failed")
+	}
+	return s.BeaconSigner.SignBeaconObject(ctx, obj, domain, pubKey, slot, signatureDomain)
 }
 
 // postConsensusMsgsFromFixture returns the (valid) post-consensus PartialSignatureMessages from signers

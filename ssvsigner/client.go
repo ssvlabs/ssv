@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -455,6 +456,22 @@ func isMeaningfulReason(s string) bool {
 		return false
 	}
 	return true
+}
+
+// IsRefusal reports whether err is ssv-signer refusing a request, or relaying Web3Signer's refusal
+// (e.g. 400 for a request type it doesn't know, 412 for slashing protection): a 4xx status other
+// than 408 (Request Timeout) and 429 (Too Many Requests), which report a slow or overloaded server.
+func IsRefusal(err error) bool {
+	re := new(requests.ResponseError)
+	if !errors.As(err, &re) {
+		return false
+	}
+	switch re.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	default:
+		return re.StatusCode >= http.StatusBadRequest && re.StatusCode < http.StatusInternalServerError
+	}
 }
 
 // applyTLSConfig applies the given TLS configuration to the HTTP client.
