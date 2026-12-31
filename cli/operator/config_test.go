@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"gopkg.in/yaml.v3"
 
 	exporterconfig "github.com/ssvlabs/ssv/exporter/config"
 	p2pv1 "github.com/ssvlabs/ssv/network/p2p"
@@ -127,6 +129,27 @@ func Test_config_load_legacyProposerRoundTimeout(t *testing.T) {
 		require.NoError(t, c.load(writeConfig(t, ""), ""))
 		require.True(t, c.LegacyProposerRoundTimeout)
 	})
+}
+
+// Test_config_load_exporterExample checks that the exporter example config makes the node an exporter, and that the
+// node knows every key in it. Loading ignores unknown keys, so a renamed setting would otherwise break the example
+// unnoticed.
+func Test_config_load_exporterExample(t *testing.T) {
+	const path = "../../config/config.exporter.example.yaml"
+
+	var c config
+	require.NoError(t, c.load(path, ""))
+	res, err := c.resolveAndValidate(zap.NewNop())
+	require.NoError(t, err)
+	require.True(t, res.isExporter())
+	_, err = setupSSVNetwork(zap.NewNop(), &c)
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	decoder := yaml.NewDecoder(bytes.NewReader(content))
+	decoder.KnownFields(true)
+	require.NoError(t, decoder.Decode(new(config)))
 }
 
 // Test_resolveAndValidate_proposerDelay covers the proposer-delay advisory warning emitted by

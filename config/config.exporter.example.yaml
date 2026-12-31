@@ -4,15 +4,32 @@ global:
 db:
   Path: ./data/db
 
+# An exporter performs no duties, so it needs no operator key.
+exporter:
+  Enabled: true
+  # standard tracks which operators signed each duty, archive also tracks the pre-consensus and consensus steps.
+  Mode: standard
+  # Number of slots to keep in standard mode: 50400 is 7 days. Archive mode keeps everything.
+  RetainSlots: 50400
+
+ssv:
+  # The SSV network to join
+  # Mainnet = Network: mainnet (default)
+  # Testnet = Network: hoodi
+  Network: mainnet
+
 eth2:
-  BeaconNodeAddr: example.url
-  Network: prater
+  # HTTP URL of the Beacon node to connect to.
+  BeaconNodeAddr: http://example.url:5052
 
 eth1:
-  # ETH1 node WebSocket address
-  ETH1Addr: example.url
+  # WebSocket URL of the Eth1 node to connect to.
+  ETH1Addr: ws://example.url:8546/ws
 
 p2p:
+  # Recommended for an exporter, which joins all subnets. The default is 60.
+  MaxPeers: 150
+
   # replace with an address every peer can reach, usually your public IP
 #  HostAddress: example.ip
 #  TcpPort:
@@ -23,26 +40,16 @@ p2p:
 # An mdns or none node without HostAddress or HostDNS advertises all of its host's interface addresses.
 #  Discovery: mdns
 
-ssv:
-  ValidatorOptions:
-    SignatureCollectionTimeout: 5s
-    FullNode: true
-    Exporter: true
-
-GenerateOperatorPrivateKey: true
-
-bootnode:
-  ExternalIP:
-  PrivateKey:
-
 LocalEventsPath: # path to local events. used for running the node with custom local events
-WebSocketAPIPort: 16000
 
 # This enables Open Telemetry traces
 EnableTraces: false
 
-# These settings enable the SSV API at the specified address+port. Refer to the documentation at https://bloxapp.github.io/ssv/
+# These settings enable the SSV API (HTTP) at the specified address+port. Its endpoints are described in docs/api/ssvnode.openapi.yaml.
 # Prefer 127.0.0.1 and listen on all interfaces only when remote access is intentional and protected by network controls (to prevent potential resource-intensive attacks).
 # If SSVAPIAddress is omitted, the API listens on all interfaces (for backward compatibility).
-# SSVAPIAddress: 127.0.0.1
-# SSVAPIPort: 16000
+SSVAPIAddress: 127.0.0.1
+SSVAPIPort: 16000
+
+# This enables the WebSocket API at the specified port, on all interfaces. It is described in exporter/README.md.
+WebSocketAPIPort: 16001
