@@ -1,6 +1,8 @@
 bin
 data
 docs
+# needed by the tests in api/server
+!docs/api
 .cache
 .github
 coverage.out
