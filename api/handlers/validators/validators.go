@@ -28,7 +28,7 @@ type Validators struct {
 // @Param request body ValidatorsRequest false "Filters and pagination as JSON body"
 // @Success 200 {object} ValidatorsResponse
 // @Failure 400 {object} api.ErrorResponse
-// @Failure 429 {object} api.ErrorResponse "Too Many Requests"
+// @Failure 429 {string} string "Too Many Requests"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /v1/validators [get]
 func (h *Validators) List(w http.ResponseWriter, r *http.Request) error {
