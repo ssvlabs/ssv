@@ -224,6 +224,8 @@ func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
 	}
 }
 
+// newSyncCommitteeAggregatorRunnerForTest is newSyncCommitteeAggregatorRunnerOfKeySet for ssv-spec's key set of four
+// operators, which it returns too.
 func newSyncCommitteeAggregatorRunnerForTest(
 	t *testing.T,
 	netCfg *networkconfig.Network,
@@ -231,8 +233,21 @@ func newSyncCommitteeAggregatorRunnerForTest(
 ) (*SyncCommitteeAggregatorRunner, *spectestingutils.TestKeySet) {
 	t.Helper()
 
-	logger := zap.NewNop()
 	keySet := spectestingutils.Testing4SharesSet()
+	return newSyncCommitteeAggregatorRunnerOfKeySet(t, netCfg, testBeacon, keySet), keySet
+}
+
+// newSyncCommitteeAggregatorRunnerOfKeySet builds operator 1's sync committee contribution runner for the testing
+// validator, shared among keySet's operators.
+func newSyncCommitteeAggregatorRunnerOfKeySet(
+	t *testing.T,
+	netCfg *networkconfig.Network,
+	testBeacon beacon.BeaconNode,
+	keySet *spectestingutils.TestKeySet,
+) *SyncCommitteeAggregatorRunner {
+	t.Helper()
+
+	logger := zap.NewNop()
 	share := spectestingutils.TestingShare(keySet, spectestingutils.TestingValidatorIndex)
 	identifier := ssvtestingutils.NewMsgID(spectypes.JatoTestnet, spectestingutils.TestingValidatorPubKey[:], ssvtypes.RoleSyncCommitteeContribution)
 	network := protocoltesting.NewTestingNetwork(1, keySet.OperatorKeys[1])
@@ -278,5 +293,5 @@ func newSyncCommitteeAggregatorRunnerForTest(
 	runner.SetQBFTRoundTimerF(func(_ context.Context, _ *zap.Logger, _ phase0.Slot) ssv.QBFTRoundTimer {
 		return roundtimer.NewTestingTimer()
 	})
-	return runner, keySet
+	return runner
 }
