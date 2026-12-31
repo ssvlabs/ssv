@@ -45,44 +45,11 @@ func New(
 	router.Use(middlewareLogger(logger))
 	router.Use(middlewareNodeVersion)
 
-	// @Summary Get node identity information
-	// @Description Returns the identity information of the SSV node
-	// @Tags Node
-	// @Produce json
-	// @Success 200 {object} handlers.NodeIdentityResponse
-	// @Router /v1/node/identity [get]
 	router.Get("/v1/node/identity", api.Handler(node.Identity))
-
-	// @Summary Get connected peers
-	// @Description Returns the list of peers connected to the SSV node
-	// @Tags Node
-	// @Produce json
-	// @Success 200 {object} handlers.PeersResponse
-	// @Router /v1/node/peers [get]
 	router.Get("/v1/node/peers", api.Handler(node.Peers))
-
-	// @Summary Get subscribed topics
-	// @Description Returns the list of topics the SSV node is subscribed to
-	// @Tags Node
-	// @Produce json
-	// @Success 200 {object} handlers.TopicsResponse
-	// @Router /v1/node/topics [get]
 	router.Get("/v1/node/topics", api.Handler(node.Topics))
-
-	// @Summary Get node health status
-	// @Description Returns the health status of the SSV node
-	// @Tags Node
-	// @Produce json
-	// @Success 200 {object} handlers.HealthResponse
-	// @Router /v1/node/health [get]
 	router.Get("/v1/node/health", api.Handler(node.Health))
 
-	// @Summary Get validators
-	// @Description Returns the list of validators managed by the SSV node
-	// @Tags Validators
-	// @Produce json
-	// @Success 200 {object} handlers.ValidatorsResponse
-	// @Router /v1/validators [get]
 	router.Get("/v1/validators", api.Handler(validators.List))
 
 	// We kept both GET and POST methods to ensure compatibility and avoid breaking changes for clients that may rely on either method

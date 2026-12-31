@@ -18,7 +18,7 @@ import (
 // @Param request body CommitteeTracesRequest false "Filters as JSON body"
 // @Success 200 {object} CommitteeTracesResponse
 // @Failure 400 {object} api.ErrorResponse
-// @Failure 429 {object} api.ErrorResponse "Too Many Requests"
+// @Failure 429 {string} string "Too Many Requests"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /v1/exporter/traces/committee [get]
 // @Router /v1/exporter/traces/committee [post]

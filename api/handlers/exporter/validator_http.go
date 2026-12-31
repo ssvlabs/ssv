@@ -26,7 +26,7 @@ import (
 // @Param request body ValidatorTracesRequest false "Filters as JSON body"
 // @Success 200 {object} ValidatorTracesResponse
 // @Failure 400 {object} api.ErrorResponse
-// @Failure 429 {object} api.ErrorResponse "Too Many Requests"
+// @Failure 429 {string} string "Too Many Requests"
 // @Failure 500 {object} api.ErrorResponse
 // @Router /v1/exporter/traces/validator [get]
 // @Router /v1/exporter/traces/validator [post]

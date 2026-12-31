@@ -501,6 +501,152 @@ definitions:
           $ref: '#/definitions/exporter.ValidatorSchedule'
         type: array
     type: object
+  node.Connection:
+    properties:
+      address:
+        description: Address is the peer's multiaddress on this connection.
+        example: /ip4/203.0.113.10/tcp/13001
+        type: string
+      direction:
+        description: Direction is Inbound if the peer opened the connection, Outbound
+          if the node did.
+        enum:
+        - Unknown
+        - Inbound
+        - Outbound
+        example: Inbound
+        type: string
+    type: object
+  node.HealthResponse:
+    properties:
+      advanced:
+        description: Advanced contains the numbers behind the P2P status.
+        properties:
+          inbound_conns:
+            description: InboundConns is the number of connections opened by peers.
+            type: integer
+          outbound_conns:
+            description: OutboundConns is the number of connections opened by the
+              node.
+            type: integer
+          p2p_listen_addresses:
+            description: ListenAddresses lists the configured P2P addresses.
+            example:
+            - tcp://203.0.113.10:13001
+            items:
+              type: string
+            type: array
+          peers:
+            description: Peers is the number of connected peers.
+            type: integer
+        type: object
+      beacon_node:
+        description: BeaconNode is good if at least one beacon node is healthy.
+        example: good
+        type: string
+      event_syncer:
+        description: EventSyncer is good if the contract events are synced up to a
+          recent block.
+        example: good
+        type: string
+      execution_node:
+        description: ExecutionNode is good if at least one execution node is healthy.
+        example: good
+        type: string
+      p2p:
+        description: P2P is good if the node has enough peers and enough inbound connections.
+        example: 'bad: not enough connected peers'
+        type: string
+    type: object
+  node.IdentityResponse:
+    properties:
+      addresses:
+        description: Addresses lists the multiaddresses the node listens on.
+        example:
+        - /ip4/0.0.0.0/tcp/13001
+        items:
+          type: string
+        type: array
+      peer_id:
+        description: PeerID is the node's libp2p peer ID.
+        example: 16Uiu2HAmH9JrTKfYWKB9ewbbE5xRCRrLRkwrNywvMqMk8vo5vqU2
+        type: string
+      subnets:
+        description: Subnets is a bitmap of the subnets the node is subscribed to
+          (hex).
+        example: ffffffffffffffffffffffffffffffff
+        format: hex
+        type: string
+      version:
+        description: Version is the node's version.
+        example: v2.4.0
+        type: string
+    type: object
+  node.Peer:
+    properties:
+      addresses:
+        description: Addresses lists the peer's known multiaddresses.
+        example:
+        - /ip4/203.0.113.10/tcp/13001
+        items:
+          type: string
+        type: array
+      connectedness:
+        description: Connectedness is the state of the connection to the peer.
+        enum:
+        - NotConnected
+        - Connected
+        - CanConnect
+        - CannotConnect
+        - Limited
+        example: Connected
+        type: string
+      connections:
+        description: Connections lists the open connections to the peer.
+        items:
+          $ref: '#/definitions/node.Connection'
+        type: array
+      id:
+        description: ID is the peer's libp2p peer ID.
+        example: 16Uiu2HAmH9JrTKfYWKB9ewbbE5xRCRrLRkwrNywvMqMk8vo5vqU2
+        type: string
+      subnets:
+        description: SubnetsHex is a bitmap of the subnets the peer is subscribed
+          to (hex).
+        example: ffffffffffffffffffffffffffffffff
+        format: hex
+        type: string
+      version:
+        description: Version is the peer's node version, empty if unknown.
+        example: v2.4.0
+        type: string
+    type: object
+  node.TopicPeers:
+    properties:
+      peers:
+        description: Peers lists the IDs of the peers in the topic.
+        items:
+          type: string
+        type: array
+      topic:
+        description: TopicName is the name of the pubsub topic.
+        example: ssv.v2.42
+        type: string
+    type: object
+  node.TopicsResponse:
+    properties:
+      all_peers:
+        description: AllPeers lists the IDs of all connected peers.
+        items:
+          type: string
+        type: array
+      peers_by_topic:
+        description: PeersByTopic lists the peers in each topic the node is subscribed
+          to.
+        items:
+          $ref: '#/definitions/node.TopicPeers'
+        type: array
+    type: object
   validators.Validator:
     properties:
       activation_epoch:
@@ -669,7 +815,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -745,7 +891,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -812,7 +958,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -878,7 +1024,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -963,7 +1109,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -1047,7 +1193,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:
@@ -1055,6 +1201,96 @@ paths:
       summary: Retrieve validator duty traces
       tags:
       - Exporter
+  /v1/node/health:
+    get:
+      description: 'Returns the status of the node''s P2P network, beacon node, execution
+        node and event syncer. Each is "good", or "bad: " followed by the reason.
+        The response code is 200 either way.'
+      produces:
+      - application/json
+      - text/plain
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/node.HealthResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Get node health status
+      tags:
+      - Node
+  /v1/node/identity:
+    get:
+      description: Returns the node's peer ID, P2P addresses, subnets and version.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/node.IdentityResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Get node identity information
+      tags:
+      - Node
+  /v1/node/peers:
+    get:
+      description: Returns the peers the node is connected to.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/node.Peer'
+            type: array
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Get connected peers
+      tags:
+      - Node
+  /v1/node/topics:
+    get:
+      description: Returns the connected peers, and which of them are in each topic
+        the node is subscribed to.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/node.TopicsResponse'
+        "429":
+          description: Too Many Requests
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Get subscribed topics
+      tags:
+      - Node
   /v1/validators:
     get:
       consumes:
@@ -1081,7 +1317,7 @@ paths:
         "429":
           description: Too Many Requests
           schema:
-            $ref: '#/definitions/api.ErrorResponse'
+            type: string
         "500":
           description: Internal Server Error
           schema:

@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +147,38 @@ func TestNew(t *testing.T) {
 	require.NotNil(t, server)
 	require.Equal(t, logger, server.logger)
 	require.Equal(t, ":8080", server.addr)
+}
+
+// TestNew_RoutesAreDocumented checks that the OpenAPI spec lists exactly the routes the server serves.
+// openapi-lint can't tell: it compares the spec with the handlers' annotations, and a route without any goes unnoticed.
+func TestNew_RoutesAreDocumented(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile("../../docs/api/ssvnode.openapi.json")
+	require.NoError(t, err)
+
+	var spec struct {
+		Paths map[string]map[string]any `json:"paths"`
+	}
+	require.NoError(t, json.Unmarshal(data, &spec))
+
+	documented := make([]string, 0, len(spec.Paths))
+	for path, methods := range spec.Paths {
+		for method := range methods {
+			documented = append(documented, strings.ToUpper(method)+" "+path)
+		}
+	}
+
+	server := New(zaptest.NewLogger(t), ":8080", &hnode.Node{}, &hvalidators.Validators{}, &hexporter.Exporter{}, true)
+
+	var served []string
+	err = chi.Walk(server.router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		served = append(served, method+" "+route)
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, served, documented)
 }
 
 // TestStart_ActualExecution verifies Start binds a listener, serves the API,
