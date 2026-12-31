@@ -13,9 +13,11 @@ import (
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 
+	"github.com/ssvlabs/ssv/ekmadapter"
 	"github.com/ssvlabs/ssv/networkconfig"
 	registry "github.com/ssvlabs/ssv/protocol/v2/blockchain/eth1"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
@@ -70,6 +72,7 @@ type storage struct {
 	recipientStore registrystorage.Recipients
 	shareStore     registrystorage.Shares
 	validatorStore registrystorage.ValidatorStore
+	signerStore    registry.RegistryStore // the key manager's store, held only to drop its registry data
 }
 
 // NewNodeStorage creates a new instance of Storage
@@ -89,6 +92,7 @@ func NewNodeStorage(beaconCfg *networkconfig.Beacon, logger *zap.Logger, db base
 		db:             db,
 		operatorStore:  operatorStore,
 		recipientStore: recipientStore,
+		signerStore:    ekm.NewSignerStorage(ekmadapter.NewDatabaseAdapter(db), beaconCfg.NetworkName(), logger),
 	}
 
 	// Create shares storage with recipients dependency
@@ -197,9 +201,16 @@ func (s *storage) BumpNonce(rw basedb.ReadWriter, owner common.Address) error {
 }
 
 // DropRegistryData drops what the node builds from the contract's events: shares, operators, recipients
-// with their nonces, the last processed block and the fork schedule record. The drops are separate
-// writes, so a mark is set before the first and removed after the last: a node that stopped in between
-// finds it at the next start (RegistryDropPending) and has to drop again before it syncs.
+// with their nonces, the last processed block, the fork schedule record, and the local key manager's
+// share accounts. The drops are separate writes, so a mark is set before the first and removed after the
+// last: a node that stopped in between finds it at the next start (RegistryDropPending) and has to drop
+// again before it syncs.
+//
+// The share accounts go too because the next sync can refuse a validator that the last one accepted, and
+// no event would then remove its share key. Slashing records stay. So do share keys in a remote signer:
+// the node removes the leftover ones after the sync (see ekm.RemoteKeyManager.RemoveLeftoverShares).
+//
+// Call it only before a key manager is created (see ekm.Storage).
 func (s *storage) DropRegistryData() error {
 	err := s.db.Set(OperatorStoragePrefix, registryDropPendingKey, []byte{1})
 	if err != nil {
@@ -216,6 +227,12 @@ func (s *storage) DropRegistryData() error {
 	err = s.DropShares()
 	if err != nil {
 		return fmt.Errorf("drop shares: %w", err)
+	}
+	// After the last processed block and the shares: without those, even a version that doesn't know the mark
+	// syncs from scratch and adds every account back.
+	err = s.signerStore.DropRegistryData()
+	if err != nil {
+		return fmt.Errorf("drop share accounts: %w", err)
 	}
 	err = s.DropOperators()
 	if err != nil {

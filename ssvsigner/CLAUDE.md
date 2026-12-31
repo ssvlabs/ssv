@@ -153,6 +153,7 @@ BATCH_SIZE=20 \
 - SSV node uses `RemoteKeyManager` when configured with `SSVSignerEndpoint`
 - On startup, node validates signer availability and operator key consistency
 - On startup, node probes `/v1/operator/encrypt` and `/v1/operator/decrypt` to decide whether the persisted P2P network key can be protected with the remote operator key. Older `ssv-signer` versions that explicitly do not implement these endpoints still work for legacy plaintext records, but encrypted records require the original local operator key or the `ssv-signer` version that encrypted them, since these endpoints now use a different key. Other fetch failures should fail startup instead of silently downgrading protection.
+- On startup, between the historical and the ongoing registry sync, node checks that the signer has the keys of its non-liquidated validators, and removes leftover keys: those that it added (it has slashing records for them) for validators that are no longer in its registry. Nodes that run the same operator on one signer must therefore sync the same registry.
 - Configuration is locked to prevent switching between local/remote signing
 
 ### Error Handling

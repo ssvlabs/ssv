@@ -297,6 +297,10 @@ func (env *TestEnvironment) GetWeb3SignerClient() *web3signer.Web3Signer {
 }
 
 // Implement signerClient interface by delegating to ssvSignerClient
+func (env *TestEnvironment) ListValidators(ctx context.Context) ([]phase0.BLSPubKey, error) {
+	return env.ssvSignerClient.ListValidators(ctx)
+}
+
 func (env *TestEnvironment) AddValidators(ctx context.Context, shares ...ssvsigner.ShareKeys) (statuses []web3signer.Status, err error) {
 	return env.ssvSignerClient.AddValidators(ctx, shares...)
 }

@@ -32,6 +32,7 @@ import (
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	kv "github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
@@ -222,6 +223,66 @@ func TestHandleValidatorAddedGlamsterdamForkRule(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestResyncUnderEarlierForkForgetsRefusedShareKey syncs two legacy registrations before the fork, then drops
+// the registry and syncs them again with the fork moved between their blocks, as on a node whose fork epoch
+// was corrected. The second one is now refused, so the node must not keep its share key.
+func TestResyncUnderEarlierForkForgetsRefusedShareKey(t *testing.T) {
+	const earlierFork = popTestForkEpoch - 10
+	ctx := t.Context()
+	logger := zaptest.NewLogger(t)
+	db, err := kv.NewInMemory(logger, basedb.Options{Ctx: ctx})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ops, err := createOperators(4, 0)
+	require.NoError(t, err)
+
+	var events [2]*contract.ContractValidatorAdded
+	var sharePubKeys [2]phase0.BLSPubKey
+	for i, epoch := range []phase0.Epoch{earlierFork - 1, earlierFork} {
+		vd, err := createNewValidator(ops)
+		require.NoError(t, err)
+		events[i] = validatorAddedEvent(t, vd, ops, testAddr, i)
+		inBlockAt(popTestNetwork(), events[i], epoch, 0)
+		sharePubKeys[i] = phase0.BLSPubKey(vd.operatorsShares[0].pub.Serialize())
+	}
+
+	// syncEvents handles both events with a new event handler on db and the given fork epoch, as a sync from
+	// the contract's first block does. It returns the second event's error.
+	syncEvents := func(fork phase0.Epoch) (*EventHandler, error) {
+		net := popTestNetwork()
+		net.SSV.Forks.Glamsterdam.Epoch = fork
+		eh, _, err := setupEventHandlerWithDB(t, ctx, logger, net, ops[0], true, db)
+		require.NoError(t, err)
+		txn := eh.nodeStorage.Begin()
+		defer txn.Discard()
+		for _, op := range ops {
+			pubKey, err := op.privateKey.Public().Base64()
+			require.NoError(t, err)
+			_, err = eh.nodeStorage.SaveOperatorData(txn, &registrystorage.OperatorData{ID: op.id, PublicKey: pubKey, OwnerAddress: testAddr})
+			require.NoError(t, err)
+		}
+		_, err = handleValidatorAddedInBlock(ctx, eh, txn, events[0])
+		requireAccepted(t, eh, txn, events[0], err)
+		_, err = handleValidatorAddedInBlock(ctx, eh, txn, events[1])
+		require.NoError(t, txn.Commit())
+		return eh, err
+	}
+
+	eh, err := syncEvents(popTestForkEpoch)
+	requireAccepted(t, eh, nil, events[1], err)
+	requireAccounts(t, eh, 2)
+	signed := seedSlashingProtection(t, eh, eh.keyManager.(*ekm.LocalKeyManager), sharePubKeys[1])
+
+	require.NoError(t, eh.nodeStorage.DropRegistryData())
+
+	eh, err = syncEvents(earlierFork)
+	requireRejected(t, eh, nil, events[1], err, 1, 2, ErrSharePoPRequired)
+	accounts, err := eh.keyManager.(*ekm.LocalKeyManager).ListAccounts()
+	require.NoError(t, err)
+	require.Equal(t, sharePubKeys[0][:], accounts[0].ValidatorPublicKey(), "only the accepted registration's key is left")
+	requireSlashingProtection(t, eh.keyManager.(*ekm.LocalKeyManager), sharePubKeys[1], signed)
 }
 
 // handleValidatorAddedInBlock handles event as processBlockEvents does: it places event's block

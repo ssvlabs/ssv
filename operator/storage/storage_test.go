@@ -1,25 +1,33 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
+	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/herumi/bls-eth-go-binary/bls"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 
 	"github.com/ssvlabs/ssv/observability/log"
 
+	"github.com/ssvlabs/ssv/ekmadapter"
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
+	"github.com/ssvlabs/ssv/ssvsigner/ekm"
+	"github.com/ssvlabs/ssv/ssvsigner/keys"
 	kv "github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
@@ -194,6 +202,8 @@ func TestDropRegistryData(t *testing.T) {
 	require.NoError(t, storage.SaveLastProcessedBlock(nil, big.NewInt(100)))
 	require.NoError(t, storage.SaveRegistryForkSchedule(nil, &RegistryForkSchedule{LastProcessedBlock: 100}))
 	requireSaved(t, len(operatorIDs), len(sharePubKeys), len(recipientOwners))
+	addedShare := addShareAccount(t, logger, db)
+	requireShareAccounts(t, logger, db, 1)
 
 	// Re-open storage and check again that everything is still saved.
 	// Re-opening helps ensure that the changes were persisted and not just cached.
@@ -201,13 +211,38 @@ func TestDropRegistryData(t *testing.T) {
 	require.NoError(t, err)
 	requireSaved(t, len(operatorIDs), len(sharePubKeys), len(recipientOwners))
 
+	// A drop that stops at the share accounts leaves the mark, so the next start drops again. The last processed
+	// block and the shares are gone by then: a sync from any version starts over and adds the accounts back.
+	interrupted, err := NewNodeStorage(network.Beacon, logger, failDropPrefixDB{Database: db, failing: "signer_data-accounts-"})
+	require.NoError(t, err)
+	require.ErrorIs(t, interrupted.DropRegistryData(), errDropPrefix)
+	pending, err := interrupted.RegistryDropPending()
+	require.NoError(t, err)
+	require.True(t, pending)
+	_, found, err := interrupted.GetLastProcessedBlock(nil)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Empty(t, interrupted.Shares().List(nil))
+	requireShareAccounts(t, logger, db, 1)
+
 	// Drop registry data.
 	err = storage.DropRegistryData()
 	require.NoError(t, err)
+	pending, err = storage.RegistryDropPending()
+	require.NoError(t, err)
+	require.False(t, pending)
 
-	// Check that everything was dropped.
+	// Check that everything was dropped, except the share's slashing records.
 	requireSaved(t, 0, 0, 0)
-	_, found, err := storage.GetLastProcessedBlock(nil)
+	requireShareAccounts(t, logger, db, 0)
+	signerStorage := ekm.NewSignerStorage(ekmadapter.NewDatabaseAdapter(db), network.Beacon.Name, logger)
+	_, found, err = signerStorage.RetrieveHighestAttestation(addedShare[:])
+	require.NoError(t, err)
+	require.True(t, found, "highest attestation is kept")
+	_, found, err = signerStorage.RetrieveHighestProposal(addedShare[:])
+	require.NoError(t, err)
+	require.True(t, found, "highest proposal is kept")
+	_, found, err = storage.GetLastProcessedBlock(nil)
 	require.NoError(t, err)
 	require.False(t, found)
 	_, found, err = storage.GetRegistryForkSchedule(nil)
@@ -217,6 +252,52 @@ func TestDropRegistryData(t *testing.T) {
 	// Re-open storage and check again that everything is still dropped.
 	storage, err = NewNodeStorage(network.Beacon, logger, db)
 	require.NoError(t, err)
+}
+
+var errDropPrefix = errors.New("drop prefix failed")
+
+// failDropPrefixDB fails to drop the prefixes that end with failing.
+type failDropPrefixDB struct {
+	basedb.Database
+	failing string
+}
+
+func (d failDropPrefixDB) DropPrefix(prefix []byte) error {
+	if bytes.HasSuffix(prefix, []byte(d.failing)) {
+		return errDropPrefix
+	}
+	return d.Database.DropPrefix(prefix)
+}
+
+// addShareAccount adds a share to a local key manager on db, as the event sync does for the operator's own
+// validators, and returns its public key.
+func addShareAccount(t *testing.T, logger *zap.Logger, db basedb.Database) phase0.BLSPubKey {
+	t.Helper()
+
+	operatorPrivKey, err := keys.GeneratePrivateKey()
+	require.NoError(t, err)
+	km, err := ekm.NewLocalKeyManager(logger, ekmadapter.NewDatabaseAdapter(db), network.Beacon, operatorPrivKey)
+	require.NoError(t, err)
+
+	var share bls.SecretKey
+	share.SetByCSPRNG()
+	encryptedShare, err := operatorPrivKey.Public().Encrypt([]byte(share.SerializeToHexStr()))
+	require.NoError(t, err)
+	sharePubKey := phase0.BLSPubKey(share.GetPublicKey().Serialize())
+	require.NoError(t, km.AddShare(t.Context(), encryptedShare, sharePubKey))
+	return sharePubKey
+}
+
+// requireShareAccounts checks how many share accounts db holds. It counts them without decrypting them.
+func requireShareAccounts(t *testing.T, logger *zap.Logger, db basedb.Database, want int) {
+	t.Helper()
+
+	got := 0
+	require.NoError(t, db.GetAll([]byte(network.Beacon.Name+"signer_data-accounts-"), func(int, basedb.Obj) error {
+		got++
+		return nil
+	}))
+	require.Equal(t, want, got, "share accounts")
 }
 
 func TestNetworkAndLocalEventsConfig(t *testing.T) {

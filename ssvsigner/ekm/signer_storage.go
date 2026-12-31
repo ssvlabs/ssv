@@ -46,6 +46,12 @@ var (
 // can't be deleted: callers only ever raise them, and a removed share keeps them (see
 // KeyManager.RemoveShare).
 type Storage interface {
+	// DropRegistryData drops what the key manager builds from the registry contract's events: the share
+	// accounts and the wallet, which finds them by public key. Syncing the events again adds them back.
+	// The slashing records stay.
+	//
+	// Call it only before a LocalKeyManager opens the wallet: it keeps the wallet in memory, and saves
+	// it again with the next share.
 	DropRegistryData() error
 
 	core.Storage
@@ -94,7 +100,18 @@ func (s *storage) SetEncryptionKey(key []byte) {
 }
 
 func (s *storage) DropRegistryData() error {
-	return s.db.DropPrefix(s.objPrefix(accountsPrefix))
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	// The accounts go first: if the wallet's drop fails, the wallet lists missing accounts, which AddShare
+	// adds again. The other way around, accounts would be left that no wallet lists and nothing removes.
+	if err := s.db.DropPrefix(s.objPrefix(accountsPrefix)); err != nil {
+		return fmt.Errorf("drop accounts: %w", err)
+	}
+	if err := s.db.DropPrefix(s.objPrefix(walletPrefix)); err != nil {
+		return fmt.Errorf("drop wallet: %w", err)
+	}
+	return nil
 }
 
 func (s *storage) objPrefix(obj string) []byte {

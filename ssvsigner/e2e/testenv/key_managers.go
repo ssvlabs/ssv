@@ -5,14 +5,17 @@ import (
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest"
 
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 )
 
 // initializeKeyManagers initializes both local and remote key managers
 func (env *TestEnvironment) initializeKeyManagers() error {
-	logger := zaptest.NewLogger(nil)
+	// The environment has no testing.T to log to.
+	logger, err := zap.NewDevelopment()
+	if err != nil {
+		return fmt.Errorf("failed to create logger: %w", err)
+	}
 
 	if err := env.createLocalKeyManager(logger); err != nil {
 		return fmt.Errorf("failed to create local key manager: %w", err)

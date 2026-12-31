@@ -15,6 +15,14 @@ type MockRemoteSigner struct {
 	mock.Mock
 }
 
+func (m *MockRemoteSigner) ListValidators(ctx context.Context) ([]phase0.BLSPubKey, error) {
+	args := m.Called(ctx)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]phase0.BLSPubKey), args.Error(1)
+}
+
 func (m *MockRemoteSigner) AddValidators(ctx context.Context, shares ...ssvclient.ShareKeys) ([]web3signer.Status, error) {
 	args := m.Called(ctx, shares[0])
 	if args.Get(0) == nil {

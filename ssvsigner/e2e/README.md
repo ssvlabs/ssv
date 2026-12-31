@@ -41,6 +41,7 @@ e2e/
 │   ├── proposer_test.go        # Block proposal slashing tests
 │   ├── gloas_test.go           # Gloas (ePBS) signing consistency tests
 │   ├── gloas_fork_info_test.go # Gloas signing through deployed Web3Signer setups
+│   ├── share_removal_test.go   # Removal of shares, repeated and of leftover ones
 │   └── ...                     # More tests to be implemented
 ├── testenv/                    # Container & environment management
 └── testdata/migrations/        # Web3Signer DB migrations
@@ -72,6 +73,11 @@ e2e/
 - Runs once per deployed Web3Signer setup, both with `--network=hoodi` and the node's config at Hoodi's Gloas epoch 143616: 25.11.0, whose own Hoodi schedule has no Gloas, and 26.12.0, whose schedule has it
 - Local and remote signers agree at Gloas slots on the block, attestations with index 0 and 1, randao reveal, aggregation slot and the sync committee requests, with Fulu-slot controls; on 26.12.0 also aggregates at the last Fulu and first Gloas slots and at a later Gloas slot (Web3Signer picks their container from its own schedule) and a payload attestation (accepted only with Gloas in that schedule); on 25.11.0 the Gloas aggregates and the payload attestation must be refused
 - Both sides of the fork epoch: randao and sync committee message at the last Fulu and first Gloas slots, the aggregation slot and an attestation at the first Gloas slot
+
+### Share Removal (`TestShareRemoval`)
+- Removing a share twice is no error, whether it has signed (Web3Signer answers `not_active`) or not (`not_found`)
+- Only leftover shares are removed: those that the key manager added and that aren't registered
+- A removed share can be added again, with slashing protection intact
 
 ## Running Tests
 

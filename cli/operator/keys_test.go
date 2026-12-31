@@ -10,7 +10,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,12 +30,16 @@ import (
 
 	"github.com/ssvlabs/ssv/ekmadapter"
 	"github.com/ssvlabs/ssv/networkconfig"
+	operatordatastore "github.com/ssvlabs/ssv/operator/datastore"
 	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
+	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
+	registrystorage "github.com/ssvlabs/ssv/registry/storage"
 	"github.com/ssvlabs/ssv/ssvsigner"
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 	"github.com/ssvlabs/ssv/ssvsigner/keys"
 	"github.com/ssvlabs/ssv/ssvsigner/keys/rsaencryption"
 	"github.com/ssvlabs/ssv/ssvsigner/keys/rsatesting"
+	"github.com/ssvlabs/ssv/ssvsigner/web3signer"
 	"github.com/ssvlabs/ssv/storage/badger"
 	"github.com/ssvlabs/ssv/storage/basedb"
 )
@@ -168,6 +175,209 @@ func Test_fetchMissingKeysWithRetry(t *testing.T) {
 		}
 		require.Equal(t, maxDelay, delays[len(delays)-1], "backoff should plateau at the cap")
 	})
+}
+
+// fakeSSVSigner is an ssv-signer that keeps the share keys it's given. It can't sign.
+type fakeSSVSigner struct {
+	URL string
+
+	mu          sync.Mutex
+	keys        []phase0.BLSPubKey
+	failLists   int // how many more requests for the keys fail
+	failDeletes bool
+}
+
+func newFakeSSVSigner(t *testing.T, operatorPubKey keys.OperatorPublicKey, shareKeys ...phase0.BLSPubKey) *fakeSSVSigner {
+	t.Helper()
+
+	operatorPubKeyBase64, err := operatorPubKey.Base64()
+	require.NoError(t, err)
+
+	signer := &fakeSSVSigner{keys: shareKeys}
+	mux := http.NewServeMux()
+	mux.HandleFunc(ssvsigner.PathOperatorIdentity, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, operatorPubKeyBase64)
+	})
+	mux.HandleFunc(ssvsigner.PathValidators, signer.handleValidators)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	signer.URL = server.URL
+	return signer
+}
+
+func (s *fakeSSVSigner) handleValidators(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch r.Method {
+	case http.MethodGet:
+		if s.failLists > 0 {
+			s.failLists--
+			http.Error(w, "web3signer is starting up", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.keys)
+
+	case http.MethodPost:
+		var req ssvsigner.AddValidatorRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var resp web3signer.ImportKeystoreResponse
+		for _, share := range req.ShareKeys {
+			status := web3signer.StatusDuplicated
+			if !slices.Contains(s.keys, share.PubKey) {
+				status = web3signer.StatusImported
+				s.keys = append(s.keys, share.PubKey)
+			}
+			resp.Data = append(resp.Data, web3signer.KeyManagerResponseData{Status: status})
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+
+	case http.MethodDelete:
+		if s.failDeletes {
+			http.Error(w, "web3signer is down", http.StatusBadGateway)
+			return
+		}
+		var req web3signer.DeleteKeystoreRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var resp web3signer.DeleteKeystoreResponse
+		for _, pubKey := range req.Pubkeys {
+			status := web3signer.StatusNotFound
+			if i := slices.Index(s.keys, pubKey); i >= 0 {
+				status = web3signer.StatusDeleted
+				s.keys = slices.Delete(s.keys, i, i+1)
+			}
+			resp.Data = append(resp.Data, web3signer.KeyManagerResponseData{Status: status})
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+}
+
+// FailLists makes the next n requests for the signer's keys fail.
+func (s *fakeSSVSigner) FailLists(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failLists = n
+}
+
+// Keys returns the share keys that the signer holds.
+func (s *fakeSSVSigner) Keys() []phase0.BLSPubKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.keys)
+}
+
+// registryShare returns a registered validator of the operator. The registry holds share keys only for the
+// node's own validators, so sharePubKey is nil for another operator's.
+func registryShare(operatorID spectypes.OperatorID, validatorPubKey spectypes.ValidatorPK, sharePubKey []byte) *ssvtypes.SSVShare {
+	return &ssvtypes.SSVShare{
+		Share: spectypes.Share{
+			ValidatorPubKey: validatorPubKey,
+			SharePubKey:     sharePubKey,
+			Committee:       []*spectypes.ShareMember{{Signer: operatorID, SharePubKey: sharePubKey}},
+		},
+	}
+}
+
+func Test_removeLeftoverKeys(t *testing.T) {
+	const operatorID = spectypes.OperatorID(1)
+	active, liquidated, foreign := phase0.BLSPubKey{1}, phase0.BLSPubKey{2}, phase0.BLSPubKey{3}
+	many := make([]phase0.BLSPubKey, manyLeftoverKeys+1)
+	for i := range many {
+		many[i] = phase0.BLSPubKey{4, byte(i)}
+	}
+	few := many[:manyLeftoverKeys]
+
+	operatorPrivKey, err := keys.GeneratePrivateKey()
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name        string
+		operatorID  spectypes.OperatorID
+		leftover    []phase0.BLSPubKey
+		failDeletes bool
+		wantKept    bool // the leftover keys
+		wantLevel   zapcore.Level
+		wantLog     string
+	}{
+		{
+			name:       "removes only the leftover keys",
+			operatorID: operatorID,
+			leftover:   few,
+			wantLevel:  zapcore.InfoLevel,
+			wantLog:    "removed leftover share keys from the remote signer",
+		},
+		{
+			name:       "warns when it removes many",
+			operatorID: operatorID,
+			leftover:   many,
+			wantLevel:  zapcore.WarnLevel,
+			wantLog:    "removed leftover share keys from the remote signer",
+		},
+		{
+			name:       "removes nothing while the operator isn't in the registry",
+			operatorID: 0,
+			leftover:   few,
+			wantKept:   true,
+		},
+		{
+			name:        "only logs a failure",
+			operatorID:  operatorID,
+			leftover:    few,
+			failDeletes: true,
+			wantKept:    true,
+			wantLevel:   zapcore.WarnLevel,
+			wantLog:     "could not clean up leftover share keys in the remote signer",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.InfoLevel)
+			db, err := badger.NewInMemory(zap.NewNop(), basedb.Options{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			beacon := networkconfig.TestNetwork.Beacon
+			nodeStorage, err := operatorstorage.NewNodeStorage(beacon, zap.NewNop(), db)
+			require.NoError(t, err)
+			operatorDataStore := operatordatastore.New(&registrystorage.OperatorData{ID: tt.operatorID})
+
+			signer := newFakeSSVSigner(t, operatorPrivKey.Public(), foreign)
+			signer.failDeletes = tt.failDeletes
+			km, err := ekm.NewRemoteKeyManager(t.Context(), zap.NewNop(), beacon, ssvsigner.NewClient(signer.URL),
+				ekmadapter.NewDatabaseAdapter(db), operatorDataStore.GetOperatorID)
+			require.NoError(t, err)
+			for _, pubKey := range append([]phase0.BLSPubKey{active, liquidated}, tt.leftover...) {
+				require.NoError(t, km.AddShare(t.Context(), []byte{1}, pubKey))
+			}
+
+			liquidatedShare := registryShare(operatorID, spectypes.ValidatorPK{2}, liquidated[:])
+			liquidatedShare.Liquidated = true
+			require.NoError(t, nodeStorage.Shares().Save(nil,
+				registryShare(operatorID, spectypes.ValidatorPK{1}, active[:]),
+				liquidatedShare,
+				registryShare(operatorID+1, spectypes.ValidatorPK{5}, nil),
+			))
+
+			removeLeftoverKeys(t.Context(), zap.New(core), nodeStorage, operatorDataStore, km)
+
+			wantKeys := []phase0.BLSPubKey{active, liquidated, foreign}
+			if tt.wantKept {
+				wantKeys = append(wantKeys, tt.leftover...)
+			}
+			require.ElementsMatch(t, wantKeys, signer.Keys())
+			if tt.wantLog == "" {
+				require.Zero(t, logs.Len())
+				return
+			}
+			require.Equal(t, 1, logs.Len())
+			require.Equal(t, tt.wantLevel, logs.All()[0].Level)
+			require.Contains(t, logs.All()[0].Message, tt.wantLog)
+		})
+	}
 }
 
 func Test_operatorKeyCheckValue(t *testing.T) {

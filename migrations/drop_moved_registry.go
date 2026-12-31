@@ -9,9 +9,9 @@ import (
 )
 
 // dropMovedRegistry drops the registry data of a database of network, which moved to a new registry contract.
-// Otherwise the node would keep the previous contract's operators and validators, and resume syncing from its last
-// processed block, past the new contract's first events. The event sync rebuilds the registry from the new
-// contract's deployment block. The rest of the database (slashing protection, the p2p key, an exporter's duty
+// Otherwise the node would keep the previous contract's operators, validators and share accounts, and resume syncing
+// from its last processed block, past the new contract's first events. The event sync rebuilds the registry from the
+// new contract's deployment block. The rest of the database (slashing protection, the p2p key, an exporter's duty
 // history) stays.
 //
 // Databases of other networks, fresh ones (no stored config yet) and local-events ones (whose registry doesn't
