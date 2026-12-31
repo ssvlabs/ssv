@@ -99,7 +99,7 @@ MetricsAPIPort: 15000
 # This enables Open Telemetry traces
 EnableTraces: false
 
-# These settings enable the SSV API at the specified address+port. Refer to the documentation at https://bloxapp.github.io/ssv/
+# These settings enable the SSV API at the specified address+port. Refer to the documentation at https://docs.ssv.network/operators/operator-node/node-setup/node-configuration-reference#api-methods-reference
 # Prefer 127.0.0.1 and listen on all interfaces only when remote access is intentional and protected by network controls (to prevent potential resource-intensive attacks).
 # If SSVAPIAddress is omitted, the API listens on all interfaces (for backward compatibility).
 # SSVAPIAddress: 127.0.0.1

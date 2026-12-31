@@ -16,7 +16,7 @@ In order to run an exporter, add the following in the config.yaml (or start from
 exporter:
   Enabled: true
 p2p:
-  MaxPeers: 150 # recommended but not a must
+  MaxPeers: 1000 # recommended but not a must
 WebSocketAPIPort: 16001
 ```
 
@@ -32,7 +32,7 @@ With environment variables:
 ```dotenv
 EXPORTER=true
 WS_API_PORT=16001
-P2P_MAX_PEERS=150 # recommended but not a must
+P2P_MAX_PEERS=1000 # recommended but not a must
 ```
 
 ## APIs

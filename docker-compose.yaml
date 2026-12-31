@@ -83,9 +83,13 @@ services:
     container_name: exporter-node
     environment:
       CONFIG_PATH: ./config/config.exporter.yaml
+      # To be reachable from outside the container, the API has to listen on all interfaces.
+      # The ports below keep it on this host.
+      SSV_API_ADDRESS: 0.0.0.0
     ports:
-      - 16005:16000
+      - 127.0.0.1:16005:16000
       - 17005:15005
+      - 127.0.0.1:18005:16001
 
   # dev services:
 
@@ -145,7 +149,7 @@ services:
     #    ports:
     #      - 40009:40009
     environment:
-      RUN_CMD: start-exporter
+      RUN_CMD: start-node
       BUILD_PATH: /bin/tmp/ssv
       DEBUG_PORT: 40009
       CONFIG_PATH: ./config/config.exporter.yaml

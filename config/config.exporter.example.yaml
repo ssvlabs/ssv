@@ -27,8 +27,8 @@ eth1:
   ETH1Addr: ws://example.url:8546/ws
 
 p2p:
-  # Recommended for an exporter, which joins all subnets. The default is 60.
-  MaxPeers: 150
+  # The more peers an exporter has, the more of the network it sees. 1000 is recommended, the default is 60.
+  MaxPeers: 1000
 
   # replace with an address every peer can reach, usually your public IP
 #  HostAddress: example.ip
@@ -45,11 +45,11 @@ LocalEventsPath: # path to local events. used for running the node with custom l
 # This enables Open Telemetry traces
 EnableTraces: false
 
-# These settings enable the SSV API (HTTP) at the specified address+port. Its endpoints are described in docs/api/ssvnode.openapi.yaml.
+# These settings enable the SSV API (HTTP) at the specified address+port. Refer to the documentation at https://docs.ssv.network/operators/exporter/api-reference
 # Prefer 127.0.0.1 and listen on all interfaces only when remote access is intentional and protected by network controls (to prevent potential resource-intensive attacks).
 # If SSVAPIAddress is omitted, the API listens on all interfaces (for backward compatibility).
 SSVAPIAddress: 127.0.0.1
 SSVAPIPort: 16000
 
-# This enables the WebSocket API at the specified port, on all interfaces. It is described in exporter/README.md.
-WebSocketAPIPort: 16001
+# This enables the WebSocket API at the specified port, see exporter/README.md. It has no authentication and listens on all interfaces.
+# WebSocketAPIPort: 16001
