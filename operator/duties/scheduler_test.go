@@ -14,13 +14,18 @@ import (
 	"github.com/prysmaticlabs/prysm/v4/async/event"
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability"
 	"github.com/ssvlabs/ssv/observability/log"
+	"github.com/ssvlabs/ssv/observability/utils"
 	"github.com/ssvlabs/ssv/operator/slotticker"
 	mockslotticker "github.com/ssvlabs/ssv/operator/slotticker/mocks"
+	"github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
 const (
@@ -515,6 +520,55 @@ func TestScheduler_Run(t *testing.T) {
 		cancel()
 		require.NoError(t, s.Wait())
 	})
+}
+
+// The scheduled-duty counter starts at zero for every runner role, but not on an exporter: it executes no
+// duties, so zeros would make it look like an operator that stopped executing them.
+func TestScheduler_Start_StartsDutiesScheduledCounter(t *testing.T) {
+	everyRole := make(map[string]int64)
+	for role := spectypes.RunnerRole(0); role <= 15; role++ { // leaves room for roles the spec adds
+		if types.RunnerRoleToString(role) != "UNDEFINED" {
+			everyRole[utils.FormatRunnerRole(role)] = 0
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		exporterMode bool
+		want         map[string]int64
+	}{
+		"operator": {exporterMode: false, want: everyRole},
+		"exporter": {exporterMode: true, want: map[string]int64{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			counter, err := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("ssv.test").Int64Counter("ssv.test")
+			require.NoError(t, err)
+			original := dutiesScheduledCounter
+			dutiesScheduledCounter = counter
+			t.Cleanup(func() { dutiesScheduledCounter = original })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			scheduler, ticker := setupSchedulerAndMocks(ctx, t, nil)
+			scheduler.exporterMode = tc.exporterMode
+			require.NoError(t, scheduler.Start(ctx))
+			cancel()
+			require.NoError(t, scheduler.Wait())
+			ticker.WaitShutdown()
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &rm))
+			got := make(map[string]int64)
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+						role, _ := dp.Attributes.Value(observability.RunnerRoleAttrKey)
+						got[role.AsString()] = dp.Value
+					}
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestScheduler_Regression_IndicesChangeStuck(t *testing.T) {

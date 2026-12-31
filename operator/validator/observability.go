@@ -51,7 +51,7 @@ var (
 		meter.Int64Counter(
 			observability.InstrumentName(observabilityNamespace, "validators.removed"),
 			metric.WithUnit("{validator}"),
-			metric.WithDescription("total number of validator errors")))
+			metric.WithDescription("total number of removed validators")))
 
 	validatorErrorsCounter = metrics.New(
 		meter.Int64Counter(
@@ -70,6 +70,17 @@ var (
 			metric.WithUnit("{message}"),
 			metric.WithDescription("current number of buffered messages in the router channel")))
 )
+
+func init() {
+	metrics.RegisterBaseline(validatorsRemovedCounter)
+	metrics.RegisterBaseline(validatorErrorsCounter)
+	metrics.RegisterBaseline(routerDroppedMessagesCounter, routerDropReasonAttribute(routerDropReasonContextCanceled))
+	metrics.RegisterBaseline(routerDroppedMessagesCounter, routerDropReasonAttribute(routerDropReasonBufferFull))
+}
+
+func routerDropReasonAttribute(reason string) attribute.KeyValue {
+	return attribute.String("ssv.validator.router.drop_reason", reason)
+}
 
 func validatorStatusAttribute(value validatorStatus) attribute.KeyValue {
 	attrName := fmt.Sprintf("%s.status", observabilityNamespace)

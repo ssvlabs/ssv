@@ -37,6 +37,11 @@ var (
 	rejectsNotLogged uint64
 )
 
+func init() {
+	metrics.RegisterBaseline(recordsRejectedCounter, rejectedKeyAttribute(KeyDomainType))
+	metrics.RegisterBaseline(recordsRejectedCounter, rejectedKeyAttribute(KeyNextDomainType))
+}
+
 func rejectedKeyAttribute(key ENRKey) attribute.KeyValue {
 	return attribute.String("ssv.p2p.records.enr_key", string(key))
 }

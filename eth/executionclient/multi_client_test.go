@@ -15,6 +15,7 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 
@@ -134,6 +135,35 @@ func TestNewMulti(t *testing.T) {
 		require.Nil(t, mc, "MultiClient should be nil on error")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "create single client")
+	})
+}
+
+// A client hands over to the next one in the list, and each of these switches has a series from the start.
+func TestNewMulti_StartsSwitchCounter(t *testing.T) {
+	_, err := NewMulti(t.Context(), []string{"switch-test-1", "switch-test-2", "switch-test-3"}, ethcommon.Address{})
+	require.Error(t, err, "none of the clients exists")
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, pkgTestMetricReader.Collect(t.Context(), &rm))
+	switches := make(map[string]int64)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "ssv.el.client.switch" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok, "%s is not an int64 counter", m.Name)
+			for _, dp := range sum.DataPoints {
+				from, _ := dp.Attributes.Value("ssv.el.from_addr")
+				to, _ := dp.Attributes.Value("ssv.el.to_addr")
+				switches[from.AsString()+" to "+to.AsString()] = dp.Value
+			}
+		}
+	}
+	require.Subset(t, switches, map[string]int64{
+		"switch-test-1 to switch-test-2": 0,
+		"switch-test-2 to switch-test-3": 0,
+		"switch-test-3 to switch-test-1": 0,
 	})
 }
 

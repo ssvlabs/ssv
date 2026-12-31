@@ -14,10 +14,18 @@ import (
 	"time"
 
 	eth2apiv1 "github.com/attestantio/go-eth2-client/api/v1"
+	apiv1electra "github.com/attestantio/go-eth2-client/api/v1/electra"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	ssz "github.com/ferranbt/fastssz"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ssvlabs/ssv/observability/log"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
@@ -101,8 +109,8 @@ func createProposalBeaconServer(t *testing.T, options beaconProposalServerOption
 				return
 			}
 
-			// Generate response dynamically (this should not cause races since each server has its own goroutine)
-			proposalResp := createProposalResponseSafe(phase0.Slot(slot), options.FeeRecipient, options.BlindedProposal)
+			// Generate response dynamically
+			proposalResp := createProposalResponseSafe(t, phase0.Slot(slot), options.FeeRecipient, options.BlindedProposal)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Eth-Consensus-Version", "electra")
 			if options.BlindedProposal {
@@ -128,39 +136,37 @@ func createProposalBeaconServer(t *testing.T, options beaconProposalServerOption
 	return server, serverGotRequests
 }
 
-// Create a safe proposal response using ssv-spec utilities (called once during server setup)
-func createProposalResponseSafe(slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress, blinded bool) []byte {
-	if blinded {
-		// Get a blinded block from ssv-spec testing utilities
-		versionedBlinded := ssvtestingutils.TestingBlindedBeaconBlockV(spec.DataVersionElectra)
-		block := versionedBlinded.ElectraBlinded
+// createProposalResponseSafe returns a beacon node's response with a test block of the given slot and fee
+// recipient. It changes a copy: the test blocks are shared, and servers build their responses concurrently.
+func createProposalResponseSafe(t *testing.T, slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress, blinded bool) []byte {
+	t.Helper()
 
-		// Modify the fields we need for our test
+	var data any
+	if blinded {
+		block := new(apiv1electra.BlindedBeaconBlock)
+		copySSZ(t, block, ssvtestingutils.TestingBlindedBeaconBlockV(spec.DataVersionElectra).ElectraBlinded)
 		block.Slot = slot
 		block.Body.ExecutionPayloadHeader.FeeRecipient = feeRecipient
-
-		// Wrap in response structure
-		response := map[string]any{
-			"data": block,
-		}
-		data, _ := json.Marshal(response)
-		return data
+		data = block
+	} else {
+		contents := new(apiv1electra.BlockContents)
+		copySSZ(t, contents, ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra).Electra)
+		contents.Block.Slot = slot
+		contents.Block.Body.ExecutionPayload.FeeRecipient = feeRecipient
+		data = contents
 	}
 
-	// Get a regular block from ssv-spec testing utilities
-	versioned := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
-	blockContents := versioned.Electra
+	response, err := json.Marshal(map[string]any{"data": data})
+	require.NoError(t, err)
+	return response
+}
 
-	// Modify the fields we need for our test
-	blockContents.Block.Slot = slot
-	blockContents.Block.Body.ExecutionPayload.FeeRecipient = feeRecipient
-
-	// Wrap in response structure
-	response := map[string]any{
-		"data": blockContents,
-	}
-	data, _ := json.Marshal(response)
-	return data
+// copySSZ makes dst a deep copy of src.
+func copySSZ(t *testing.T, dst ssz.Unmarshaler, src ssz.Marshaler) {
+	t.Helper()
+	encoded, err := src.MarshalSSZ()
+	require.NoError(t, err)
+	require.NoError(t, dst.UnmarshalSSZ(encoded))
 }
 
 func TestGetBeaconBlock_FeeRecipientValidation(t *testing.T) {
@@ -389,9 +395,9 @@ func TestGetProposalParallel_MultiClient(t *testing.T) {
 		feeRecipient3 := bellatrix.ExecutionAddress{0x33}
 
 		// Pre-generate block responses to avoid race conditions
-		blockResponse1 := createProposalResponseSafe(testSlot, feeRecipient1, false)
-		blockResponse2 := createProposalResponseSafe(testSlot, feeRecipient2, false)
-		blockResponse3 := createProposalResponseSafe(testSlot, feeRecipient3, false)
+		blockResponse1 := createProposalResponseSafe(t, testSlot, feeRecipient1, false)
+		blockResponse2 := createProposalResponseSafe(t, testSlot, feeRecipient2, false)
+		blockResponse3 := createProposalResponseSafe(t, testSlot, feeRecipient3, false)
 
 		server1, _ := createProposalBeaconServer(t, beaconProposalServerOptions{
 			ProposalResponseDuration: 500 * time.Millisecond,
@@ -685,6 +691,130 @@ func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
 
 	// Should not have made any requests since provider is nil
 	require.Equal(t, 0, requestCounter, "should not have made any requests when provider is nil")
+}
+
+func TestVerifyProposalParent(t *testing.T) {
+	proposal := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
+	parentRoot, err := proposal.ParentRoot()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		slot       phase0.Slot
+		parentHead *phase0.Root // cached head of the previous slot
+		counted    map[string]int64
+		logged     bool
+	}{
+		{name: "match", slot: testSlot, parentHead: &parentRoot, counted: map[string]int64{"verify": 1, "match": 1}},
+		{name: "mismatch", slot: testSlot, parentHead: &phase0.Root{0xAA}, counted: map[string]int64{"verify": 1, "mismatch": 1}, logged: true},
+		{name: "cache miss", slot: testSlot, counted: map[string]int64{"verify": 1, "cache_miss": 1}},
+		{name: "genesis", slot: 0, counted: map[string]int64{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const clientAddr = "http://verify-proposal-parent"
+			core, logs := observer.New(zap.InfoLevel)
+			gc := &GoClient{headCache: ttlcache.New[phase0.Slot, phase0.Root]()}
+			if tt.parentHead != nil {
+				gc.headCache.Set(tt.slot-1, *tt.parentHead, ttlcache.NoTTL)
+			}
+
+			before := proposalParentCounts(t, clientAddr)
+			gc.verifyProposalParent(t.Context(), zap.New(core), tt.slot, proposal, clientAddr)
+			require.Equal(t, tt.counted, countedSince(before, proposalParentCounts(t, clientAddr)))
+
+			if !tt.logged {
+				require.Empty(t, logs.All())
+				return
+			}
+			require.Equal(t, 1, logs.Len())
+			entry := logs.All()[0]
+			require.Equal(t, zap.InfoLevel, entry.Level)
+			require.Equal(t, clientAddr, entry.ContextMap()["client"])
+		})
+	}
+}
+
+// Every beacon node has its own proposal parent counters from the start, and a check counts for the one whose
+// proposal is used.
+func TestGetBeaconBlock_CountsParentCheckPerBeaconNode(t *testing.T) {
+	tests := []struct {
+		name        string
+		beaconNodes int           // only the last one answers
+		softTimeout time.Duration // how long proposals are collected
+	}{
+		{name: "one beacon node", beaconNodes: 1},
+		{name: "proposal during collection", beaconNodes: 2, softTimeout: time.Minute},
+		{name: "proposal after collection", beaconNodes: 2, softTimeout: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			last := tt.beaconNodes - 1
+			urls := make([]string, tt.beaconNodes)
+			for i := range urls {
+				server, _ := createProposalBeaconServer(t, beaconProposalServerOptions{WithProposalEndpointError: i != last})
+				defer server.Close()
+				urls[i] = server.URL
+			}
+			client, err := createClient(t.Context(), strings.Join(urls, ";"), false)
+			require.NoError(t, err)
+			client.proposalSoftTimeout = tt.softTimeout
+
+			before := make([]map[string]int64, tt.beaconNodes)
+			for i, c := range client.clients {
+				before[i] = proposalParentCounts(t, c.Address())
+				require.Len(t, before[i], 4, "every counter has a series before the first proposal")
+			}
+
+			_, _, err = client.GetBeaconBlock(t.Context(), testSlot, []byte(testGraffiti), getTestRANDAO())
+			require.NoError(t, err)
+
+			for i, c := range client.clients {
+				want := map[string]int64{}
+				if i == last {
+					want = map[string]int64{"verify": 1, "cache_miss": 1}
+				}
+				require.Equal(t, want, countedSince(before[i], proposalParentCounts(t, c.Address())))
+			}
+		})
+	}
+}
+
+// proposalParentCounts returns the values of the ssv.cl.proposal.parent_* counters for the beacon node at
+// clientAddr, by the rest of their name.
+func proposalParentCounts(t *testing.T, clientAddr string) map[string]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, pkgTestMetricReader.Collect(t.Context(), &rm))
+	attrs := attribute.NewSet(semconv.ServerAddress(clientAddr))
+	counts := make(map[string]int64)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			name, ok := strings.CutPrefix(m.Name, "ssv.cl.proposal.parent_")
+			if !ok {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok, "%s is not an int64 counter", m.Name)
+			for _, dp := range sum.DataPoints {
+				if dp.Attributes.Equals(&attrs) {
+					counts[name] = dp.Value
+				}
+			}
+		}
+	}
+	return counts
+}
+
+// countedSince returns the counters that grew between before and after, and by how much.
+func countedSince(before, after map[string]int64) map[string]int64 {
+	counted := make(map[string]int64)
+	for name, value := range after {
+		if value != before[name] {
+			counted[name] = value - before[name]
+		}
+	}
+	return counted
 }
 
 func createClientForProposerTest(t *testing.T, serverURL string) (*GoClient, error) {

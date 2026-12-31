@@ -18,6 +18,7 @@ The conventions described in this document are based on the [OpenTelemetry docum
 - **Avoiding `total` Suffix**: The `total` suffix **SHOULD NOT** be used.
 - **Counter Naming**: Counters **SHOULD NOT** include a `.count` suffix. Pluralization **MAY** be used (e.g., `ssv.operator.duty.executions`). [See explanation](https://github.com/open-telemetry/opentelemetry-specification/issues/3457).
 - **UpDownCounter Naming**: UpDownCounters **SHOULD** include a `.count` suffix (e.g., `ssv.operator.duty.execution.count`). [See explanation](https://github.com/open-telemetry/opentelemetry-specification/issues/3457).
+- **Rare Events**: counters of rare events **SHOULD** register their series with `metrics.RegisterBaseline`. Otherwise `increase()` and `rate()` miss the first event after every start of the node.
 - **Pluralization**: [OTeL documentation](https://opentelemetry.io/docs/specs/semconv/general/metrics/#pluralization)
 
 ### Examples of idiomatic metric names

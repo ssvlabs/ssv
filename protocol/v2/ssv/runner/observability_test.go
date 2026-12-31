@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+
+	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
 func TestEpochMetricRecorder(t *testing.T) {
@@ -74,4 +76,13 @@ func TestEpochMetricRecorder(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A role missing from the table would have its outcomes start at one, which hides its first failure.
+func TestDutyOutcomesByRole_HasEveryRole(t *testing.T) {
+	for role := types.RunnerRole(0); role <= 15; role++ { // leaves room for roles the spec adds
+		if name := ssvtypes.RunnerRoleToString(role); name != "UNDEFINED" {
+			require.Contains(t, dutyOutcomesByRole, role, "no outcomes for %s", name)
+		}
+	}
 }

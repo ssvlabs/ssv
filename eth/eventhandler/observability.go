@@ -38,6 +38,22 @@ var (
 			metric.WithDescription("last processed block by event handler")))
 )
 
+func init() {
+	for _, eventName := range []string{
+		OperatorAdded,
+		OperatorRemoved,
+		ValidatorAdded,
+		ValidatorRemoved,
+		ClusterLiquidated,
+		ClusterReactivated,
+		FeeRecipientAddressUpdated,
+		ValidatorExited,
+	} {
+		metrics.RegisterBaseline(eventsProcessSuccessCounter, eventNameAttribute(eventName))
+		metrics.RegisterBaseline(eventsProcessFailureCounter, eventNameAttribute(eventName))
+	}
+}
+
 func eventNameAttribute(eventName string) attribute.KeyValue {
 	const eventNameAttrName = "ssv.event_syncer.event_name"
 	return attribute.String(eventNameAttrName, eventName)

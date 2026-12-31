@@ -273,6 +273,7 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 			return nil, fmt.Errorf("beacon node address #%d: %w", i+1, err)
 		}
 	}
+	startProposalParentCounters(ctx, client.clients)
 
 	client.log.Debug("connecting")
 
