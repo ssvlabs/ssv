@@ -10,16 +10,15 @@ db:
   Path: ./data/db
 
 ssv:
-  # The SSV network to join to
+  # The SSV network to join
   # Mainnet = Network: mainnet (default)
-  # Testnet = Network: holesky
+  # Testnet = Network: hoodi
   Network: mainnet
 
 eth2:
-  # HTTP URL of the Beacon node to connect to.
+  # HTTP URL of the Beacon node to connect to. At least two nodes running different clients are recommended:
+  # separate their URLs with a semicolon, the more stable node first. See docs/BEACON_NODES.md.
   BeaconNodeAddr: http://example.url:5052
-
-  ValidatorOptions:
 
 eth1:
   # WebSocket URL of the Eth1 node to connect to.

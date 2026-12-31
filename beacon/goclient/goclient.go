@@ -29,6 +29,7 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/protocol/v2/types/gloas"
 	"github.com/ssvlabs/ssv/utils/async"
+	"github.com/ssvlabs/ssv/utils/commons"
 	"github.com/ssvlabs/ssv/utils/format"
 	"github.com/ssvlabs/ssv/utils/hashmap"
 )
@@ -242,11 +243,10 @@ type domainDataCacheKey struct {
 }
 
 func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error) {
-	if opt.BeaconNodeAddr == "" {
+	beaconAddrList := commons.SplitList(opt.BeaconNodeAddr)
+	if len(beaconAddrList) == 0 {
 		return nil, fmt.Errorf("no beacon node address provided")
 	}
-
-	beaconAddrList := strings.Split(opt.BeaconNodeAddr, ";")
 
 	client := &GoClient{
 		log:                                logger.Named(log.NameConsensusClient),
@@ -264,10 +264,8 @@ func New(ctx context.Context, logger *zap.Logger, opt Options) (*GoClient, error
 		activatedClients:                   hashmap.New[string, struct{}](),
 	}
 
-	// First error stops the loop on purpose. addSingleClient sets WithAllowDelayedStart(true), so a valid
-	// but currently-unreachable CL does not error here - it's tolerated and connected to later. Only a genuine
-	// construction error (e.g. a malformed address) surfaces, and that must reach the operator rather than be
-	// silently skipped.
+	// A malformed address fails the start, so that the operator sees it. An unreachable beacon node is no error
+	// here: its client connects later (WithAllowDelayedStart).
 	for i, beaconAddr := range beaconAddrList {
 		if err := client.addSingleClient(ctx, beaconAddr); err != nil {
 			return nil, fmt.Errorf("beacon node address #%d: %w", i+1, err)
@@ -565,7 +563,7 @@ func normalizeBeaconAddr(addr string) string {
 // RedactBeaconAddr masks what may be a credential in a BeaconNodeAddr value (one address, or several separated
 // by ";") for logging, each address normalized and then masked by format.RedactURL.
 func RedactBeaconAddr(addrs string) string {
-	redacted := strings.Split(addrs, ";")
+	redacted := commons.SplitList(addrs)
 	for i, addr := range redacted {
 		redacted[i] = format.RedactURL(normalizeBeaconAddr(addr))
 	}

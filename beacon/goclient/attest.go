@@ -216,10 +216,8 @@ func (gc *GoClient) scaleToAttestationWindow(base time.Duration, slot phase0.Slo
 
 func (gc *GoClient) weightedAttestationData(ctx context.Context, slot phase0.Slot) (*phase0.AttestationData, error) {
 	logger := gc.log.With(fields.Slot(slot), weightedAttestationDataRequestIDField(uuid.New()))
-	// We have two timeouts: a soft timeout and a hard timeout.
-	// At the soft timeout, we return if we have any responses so far.
-	// At the hard timeout, we return unconditionally.
-	// The soft timeout is half the duration of the hard timeout.
+	// At the soft timeout we return the best response so far, if there is one. At the hard timeout we return
+	// either way.
 	ctx, cancel := context.WithTimeout(ctx, gc.scaleToAttestationWindow(gc.weightedAttestationDataHardTimeout, slot))
 	defer cancel()
 

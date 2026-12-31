@@ -13,9 +13,11 @@ The response with the **highest score** is selected. This mechanism is expected 
 
 ## Trade-offs
 
-Fetching attestation data is part of the consensus duty flow. With WAD enabled, this phase may take slightly longer, as it waits for multiple responses. However, the implementation includes several **safeguards** (e.g., soft/hard timeouts, retries) to avoid negative impact from unresponsive or slow Beacon nodes.
+Fetching attestation data is part of the consensus duty flow. With WAD enabled, this phase may take slightly longer, as it waits for multiple responses. However, the implementation includes several **safeguards** (e.g., soft/hard timeouts, retries) to limit the impact of unresponsive or slow Beacon nodes.
 
-To fully benefit from this feature, the SSV Node **must** be configured with **more than one Beacon node**. Enabling WAD with a single node has no performance gain.
+On a chain split, WAD follows the Beacon node that reports the highest epochs. That's the side most validators are on, right or wrong.
+
+To fully benefit from this feature, the SSV Node **must** be configured with **more than one Beacon node**. Enabling WAD with a single node has no performance gain. [Choosing beacon nodes](../../docs/BEACON_NODES.md) explains which nodes to run, in what order to list them, and what a hanging one costs.
 
 ## Recommended Companion Feature
 

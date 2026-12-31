@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -236,15 +235,9 @@ func publicAddrs(addrs []ma.Multiaddr) []ma.Multiaddr {
 	return public
 }
 
-// TransformBootnodes converts bootnodes string and convert it to slice
+// TransformBootnodes returns the configured bootnodes, followed by the network's own.
 func (c *Config) TransformBootnodes() []string {
-	if c.Bootnodes == "" {
-		return c.NetworkConfig.Bootnodes
-	}
-
-	// extend additional bootnodes from config
-	extraBootnodes := strings.Split(c.Bootnodes, ";")
-	return append(extraBootnodes, c.NetworkConfig.Bootnodes...)
+	return append(uc.SplitList(c.Bootnodes), c.NetworkConfig.Bootnodes...)
 }
 
 func userAgent(fromCfg string) string {
