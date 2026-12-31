@@ -493,6 +493,10 @@ func (m *mockShares) SetLiquidated(_ basedb.ReadWriter, _ bool, _ ...storage.Sha
 	return nil, nil
 }
 
+func (m *mockShares) SetMinParticipationEpoch(_ basedb.ReadWriter, _ []byte, _ phase0.Epoch) (*types.SSVShare, error) {
+	return nil, nil
+}
+
 func (m *mockShares) Delete(_ basedb.ReadWriter, _ []byte) error {
 	return nil
 }

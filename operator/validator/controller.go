@@ -540,7 +540,7 @@ func (c *Controller) StartValidators(_ context.Context, validators []*validator.
 
 func (c *Controller) startValidators(validators []*validator.Validator) (started int, errs []error) {
 	for _, v := range validators {
-		s, err := c.startValidator(v)
+		s, err := c.startValidator(v, v.Share)
 		if err != nil {
 			c.logger.Error("could not start validator", zap.Error(err))
 			errs = append(errs, err)
@@ -676,7 +676,7 @@ func (c *Controller) startEligibleValidators(ctx context.Context, pubKeys []spec
 		// Start validator (if not already started).
 		// TODO: why its in the map if not started?
 		if v, found := c.validatorsMap.GetValidator(share.ValidatorPubKey); found {
-			started, err := c.startValidator(v)
+			started, err := c.startValidator(v, share)
 			if err != nil {
 				c.logger.Warn("could not start validator", zap.Error(err))
 			}
@@ -982,7 +982,7 @@ func (c *Controller) onShareStart(share *ssvtypes.SSVShare) (bool, error) {
 		return false, nil
 	}
 
-	started, err := c.startValidator(v)
+	started, err := c.startValidator(v, share)
 	if err != nil {
 		return false, fmt.Errorf("start validator: %w", err)
 	}
@@ -1003,9 +1003,10 @@ func (c *Controller) printShare(s *ssvtypes.SSVShare, msg string) {
 	)
 }
 
-// startValidator will start the given validator if applicable
-func (c *Controller) startValidator(v *validator.Validator) (bool, error) {
-	c.reportValidatorStatus(v.Share)
+// startValidator will start the given validator if applicable. The given share is the current one, while v.Share may
+// be outdated.
+func (c *Controller) startValidator(v *validator.Validator, share *ssvtypes.SSVShare) (bool, error) {
+	c.reportValidatorStatus(share)
 	if v.Share.ValidatorIndex == 0 {
 		return false, fmt.Errorf("validator index not found")
 	}

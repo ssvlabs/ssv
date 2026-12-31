@@ -341,7 +341,7 @@ func (eh *EventHandler) handleShareCreation(
 		}
 
 		if !ran {
-			eh.delayParticipation(share)
+			share.SetMinParticipationEpoch(eh.minParticipationEpoch())
 		}
 	}
 
@@ -386,10 +386,11 @@ func (eh *EventHandler) ranSince(txn basedb.Txn, event ethtypes.Log, sharePubKey
 	return attested, nil
 }
 
-// delayParticipation keeps the validator from attesting in the current epoch, for which its bumped slashing
-// protection refuses to sign: another instance of our operator may have attested with the share already.
-func (eh *EventHandler) delayParticipation(share *ssvtypes.SSVShare) {
-	share.SetMinParticipationEpoch(eh.networkConfig.EstimatedCurrentEpoch() + contractParticipationDelay)
+// minParticipationEpoch returns the first epoch in which a validator can attest after its slashing protection was
+// bumped. The bumped protection refuses to sign for the current one, because another instance of our operator may
+// have attested with the share already.
+func (eh *EventHandler) minParticipationEpoch() phase0.Epoch {
+	return eh.networkConfig.EstimatedCurrentEpoch() + contractParticipationDelay
 }
 
 func (eh *EventHandler) validatorAddedEventToShare(
@@ -633,28 +634,25 @@ func (eh *EventHandler) handleClusterReactivated(txn basedb.Txn, event *contract
 	inUse := eh.validatorsUsingShareKeys(eh.operatorDataStore.GetOperatorID(), sharePubKeys, attestingElsewhere)
 
 	// bump slashing protection for operator reactivated validators, unless the node has run them since
-	for _, share := range toReactivate {
+	for i, share := range toReactivate {
+		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
 		if other, found := inUse[string(share.SharePubKey)]; found {
 			logger.Warn("share public key is used by another attesting validator, not bumping its slashing protection",
 				fields.Validator(share.ValidatorPubKey[:]),
 				zap.String("share_pubkey", hex.EncodeToString(share.SharePubKey)),
 				zap.String("other_validator_pubkey", hex.EncodeToString(other.ValidatorPubKey[:])))
-			eh.delayParticipation(share)
-			continue
-		}
-
-		sharePubKey := phase0.BLSPubKey(share.SharePubKey)
-		ran, err := eh.ranSince(txn, event.Raw, sharePubKey)
-		if err != nil {
+		} else if ran, err := eh.ranSince(txn, event.Raw, sharePubKey); err != nil {
 			return nil, err
-		}
-		if ran {
+		} else if ran {
 			continue
-		}
-		if err := eh.keyManager.BumpSlashingProtection(sharePubKey); err != nil {
+		} else if err := eh.keyManager.BumpSlashingProtection(sharePubKey); err != nil {
 			return nil, fmt.Errorf("could not bump slashing protection: %w", err)
 		}
-		eh.delayParticipation(share)
+
+		toReactivate[i], err = eh.nodeStorage.Shares().SetMinParticipationEpoch(txn, share.ValidatorPubKey[:], eh.minParticipationEpoch())
+		if err != nil {
+			return nil, fmt.Errorf("could not set minimum participation epoch: %w", err)
+		}
 	}
 
 	if len(enabledPubKeys) > 0 {
