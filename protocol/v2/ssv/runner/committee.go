@@ -58,6 +58,8 @@ type CommitteeRunner struct {
 	// ValCheck is used to validate the qbft-value(s) proposed by other Operators.
 	ValCheck ssv.ValueChecker
 
+	// submittedDuties holds, for each role, the set of validators whose duty the beacon node has accepted. Both sets
+	// always exist (see newSubmittedDuties), as the two roles are submitted in parallel and each fills its own.
 	submittedDuties map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{}
 }
 
@@ -90,11 +92,19 @@ func NewCommitteeRunner(opts CommitteeRunnerOptions) (Runner, error) {
 		network:             opts.Network,
 		signer:              opts.Signer,
 		operatorSigner:      opts.OperatorSigner,
-		submittedDuties:     make(map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{}),
+		submittedDuties:     newSubmittedDuties(),
 		DutyGuard:           opts.DutyGuard,
 		doppelgangerHandler: opts.DoppelgangerHandler,
 		measurements:        newMeasurementsStore(),
 	}, nil
+}
+
+// newSubmittedDuties returns an empty set for each role that the committee runner submits.
+func newSubmittedDuties() map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{} {
+	return map[spectypes.BeaconRole]map[phase0.ValidatorIndex]struct{}{
+		spectypes.BNRoleAttester:      {},
+		spectypes.BNRoleSyncCommittee: {},
+	}
 }
 
 func (r *CommitteeRunner) StartNewDuty(ctx context.Context, logger *zap.Logger, duty spectypes.Duty, quorum uint64) error {
@@ -122,8 +132,7 @@ func (r *CommitteeRunner) StartNewDuty(ctx context.Context, logger *zap.Logger, 
 		return err
 	}
 
-	r.submittedDuties[spectypes.BNRoleAttester] = make(map[phase0.ValidatorIndex]struct{})
-	r.submittedDuties[spectypes.BNRoleSyncCommittee] = make(map[phase0.ValidatorIndex]struct{})
+	r.submittedDuties = newSubmittedDuties()
 
 	return nil
 }
@@ -750,13 +759,17 @@ func (r *CommitteeRunner) ProcessPostConsensus(ctx context.Context, logger *zap.
 		logger.Debug("🧩 reconstructed partial signatures for root", fields.BlockRoot(root))
 	}
 
-	// Attestations and sync-committee messages are independent duties, so a failed submit of one must not hold the
-	// other back. Either failure is terminal, and joining them makes the duty's outcome report both.
-	errs.terminal = errors.Join(
-		errs.terminal,
-		r.submitAttestations(ctx, logger, attestationsToSubmit),
-		r.submitSyncCommitteeMessages(ctx, logger, syncCommitteeMessagesToSubmit),
+	// Attestations and sync-committee messages are independent duties, so submit them in parallel: one that fails, or
+	// hangs until its timeout, doesn't hold the other back. Either failure is terminal, and joining them makes the
+	// duty's outcome report both.
+	var (
+		submits                          sync.WaitGroup
+		attestationsErr, syncMessagesErr error
 	)
+	submits.Go(func() { attestationsErr = r.submitAttestations(ctx, logger, attestationsToSubmit) })
+	submits.Go(func() { syncMessagesErr = r.submitSyncCommitteeMessages(ctx, logger, syncCommitteeMessagesToSubmit) })
+	submits.Wait()
+	errs.terminal = errors.Join(errs.terminal, attestationsErr, syncMessagesErr)
 
 	// A terminal error on any root or submit wins over a recoverable one, and the defer records the duty as failed.
 	// A recoverable one keeps its tag, so the defer leaves the duty open: its root fell below quorum, and is
@@ -948,19 +961,13 @@ func (r *CommitteeRunner) HasSubmittedAllValidatorDuties(attestationMap map[phas
 	return totalSubmissions >= expectedTotalSubmissions
 }
 
-// RecordSubmission -- Records a submission for the (role, validator index, slot) tuple
+// RecordSubmission records that the beacon node has accepted the validator's duty for the role.
 func (r *CommitteeRunner) RecordSubmission(role spectypes.BeaconRole, valIdx phase0.ValidatorIndex) {
-	if _, ok := r.submittedDuties[role]; !ok {
-		r.submittedDuties[role] = make(map[phase0.ValidatorIndex]struct{})
-	}
 	r.submittedDuties[role][valIdx] = struct{}{}
 }
 
-// HasSubmitted -- Returns true if there is a record of submission for the (role, validator index, slot) tuple
+// HasSubmitted returns true if the beacon node has accepted the validator's duty for the role.
 func (r *CommitteeRunner) HasSubmitted(role spectypes.BeaconRole, valIdx phase0.ValidatorIndex) bool {
-	if _, ok := r.submittedDuties[role]; !ok {
-		return false
-	}
 	_, ok := r.submittedDuties[role][valIdx]
 	return ok
 }
