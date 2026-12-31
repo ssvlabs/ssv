@@ -384,6 +384,28 @@ func TestValidatorStore_Concurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// Duty handlers go through the list that OperatorValidators returns without a lock, so updating or removing a share
+// must not change it.
+func TestValidatorStore_OperatorValidatorsReturnsCopy(t *testing.T) {
+	const operatorID = 1
+	first := fakeParticipatingShare(1, generateRandomPubKey(), []uint64{operatorID})
+	second := fakeParticipatingShare(2, generateRandomPubKey(), []uint64{operatorID})
+	store := createValidatorStore(map[spectypes.ValidatorPK]*ssvtypes.SSVShare{})
+	require.NoError(t, store.handleSharesAdded(first, second))
+
+	held := store.OperatorValidators(operatorID)
+
+	updated := first.Copy()
+	updated.Liquidated = true
+	require.NoError(t, store.handleSharesUpdated(updated))
+	require.Equal(t, []*ssvtypes.SSVShare{first, second}, held)
+	require.Equal(t, []*ssvtypes.SSVShare{updated, second}, store.OperatorValidators(operatorID))
+
+	require.NoError(t, store.handleShareRemoved(updated))
+	require.Equal(t, []*ssvtypes.SSVShare{first, second}, held)
+	require.Equal(t, []*ssvtypes.SSVShare{second}, store.OperatorValidators(operatorID))
+}
+
 func TestSelfValidatorStore_NilOperatorID(t *testing.T) {
 	shareMap := map[spectypes.ValidatorPK]*ssvtypes.SSVShare{}
 	store := createValidatorStore(shareMap)

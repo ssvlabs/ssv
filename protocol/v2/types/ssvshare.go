@@ -43,7 +43,8 @@ type SSVShare struct {
 	ExitEpoch phase0.Epoch
 	// OwnerAddress is validator (this share belongs to) owner address.
 	OwnerAddress common.Address
-	// Liquidated is validator (this share belongs to) liquidation status (true or false).
+	// Liquidated is validator (this share belongs to) liquidation status (true or false). On a stored share, only
+	// change it with the storage's SetLiquidated, because others may be reading the share.
 	Liquidated bool
 
 	// BeaconMetadataLastUpdated is used to keep track of share last update time. Note, we don't
@@ -76,6 +77,25 @@ func (s *SSVShare) BelongsToOperator(operatorID spectypes.OperatorID) bool {
 	return slices.ContainsFunc(s.Committee, func(shareMember *spectypes.ShareMember) bool {
 		return shareMember.Signer == operatorID
 	})
+}
+
+// Copy returns a copy of the share, which can be changed while others read the original. Both have the same slices,
+// so the contents of those must not be changed.
+func (s *SSVShare) Copy() *SSVShare {
+	c := &SSVShare{
+		Share:                     s.Share,
+		Status:                    s.Status,
+		ActivationEpoch:           s.ActivationEpoch,
+		ExitEpoch:                 s.ExitEpoch,
+		OwnerAddress:              s.OwnerAddress,
+		Liquidated:                s.Liquidated,
+		BeaconMetadataLastUpdated: s.BeaconMetadataLastUpdated,
+	}
+	c.committeeID.Store(s.committeeID.Load())
+	c.booleCommitteeSubnet.Store(s.booleCommitteeSubnet.Load())
+	c.alanCommitteeSubnet.Store(s.alanCommitteeSubnet.Load())
+	c.SetMinParticipationEpoch(s.MinParticipationEpoch())
+	return c
 }
 
 // BeaconMetadata creates and returns a new ValidatorMetadata instance from SSVShare.

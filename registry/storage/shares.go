@@ -59,6 +59,10 @@ type Shares interface {
 	// Save saves the given shares.
 	Save(txn basedb.ReadWriter, shares ...*types.SSVShare) error
 
+	// SetLiquidated sets the liquidation status of the shares that match the given filters (if any) and returns
+	// them. It stores changed copies, because others may be reading the shares that were stored so far.
+	SetLiquidated(txn basedb.ReadWriter, liquidated bool, filters ...SharesFilter) ([]*types.SSVShare, error)
+
 	// Delete deletes the share for the given public key.
 	Delete(txn basedb.ReadWriter, pubKey []byte) error
 
@@ -246,6 +250,14 @@ func (s *sharesStorage) Range(_ basedb.Reader, fn func(*types.SSVShare) bool) {
 }
 
 func (s *sharesStorage) Save(rw basedb.ReadWriter, shares ...*types.SSVShare) error {
+	s.storageMtx.Lock()
+	defer s.storageMtx.Unlock()
+
+	return s.save(rw, shares...)
+}
+
+// save is Save for callers that already hold storageMtx.
+func (s *sharesStorage) save(rw basedb.ReadWriter, shares ...*types.SSVShare) error {
 	if len(shares) == 0 {
 		return nil
 	}
@@ -255,9 +267,6 @@ func (s *sharesStorage) Save(rw basedb.ReadWriter, shares ...*types.SSVShare) er
 			return fmt.Errorf("nil share")
 		}
 	}
-
-	s.storageMtx.Lock()
-	defer s.storageMtx.Unlock()
 
 	// Update in-memory.
 	err := func() error {
@@ -406,6 +415,23 @@ func ToSSVShare(stShare *Share) (*types.SSVShare, error) {
 	}
 
 	return domainShare, nil
+}
+
+func (s *sharesStorage) SetLiquidated(rw basedb.ReadWriter, liquidated bool, filters ...SharesFilter) ([]*types.SSVShare, error) {
+	// Locked before the shares are copied, so that a concurrent UpdateValidatorsMetadata can't get lost.
+	s.storageMtx.Lock()
+	defer s.storageMtx.Unlock()
+
+	shares := s.List(nil, filters...)
+	for i, share := range shares {
+		shares[i] = share.Copy()
+		shares[i].Liquidated = liquidated
+	}
+
+	if err := s.save(rw, shares...); err != nil {
+		return nil, err
+	}
+	return shares, nil
 }
 
 var errShareNotFound = errors.New("share not found")
