@@ -87,8 +87,9 @@ type BuilderConfig struct {
 // omitted MinBid or BuilderBoostFactor inherits the enclosing BuilderConfig's value (its resolution
 // is EffectiveMinBid / EffectiveBoostFactor).
 type BuilderEntry struct {
-	// URL the beacon node (and, for submitBuilderPreferences, the SSV node) contacts the builder on.
-	// Required and non-empty.
+	// URL is where the beacon node reaches the builder. The SSV node never contacts the builder itself: it
+	// submits the builder preferences through its beacon nodes, which forward them. Required: an http(s)
+	// URL with a host, at most MaxBuilderURLSize bytes.
 	URL string `yaml:"URL"`
 	// AuthData is the 0x-hex form of the exact bytes signed into BuilderRequestAuth.Data — the token
 	// agreed with the builder out of band. When omitted it defaults to the URL's hostname (see
@@ -98,8 +99,8 @@ type BuilderEntry struct {
 	// from this builder must be signed with (keymanager-APIs#88). Empty accepts a bid from any builder.
 	BuilderPubKeys []string `yaml:"BuilderPubKeys"`
 	// MaxExecutionPayment caps, in Gwei, the execution-layer (trusted, off-protocol) payment accepted
-	// from this builder; submitted via submitBuilderPreferences (builder-specs) and sent on the produce
-	// request, for the beacon node to apply when it picks a bid.
+	// from this builder. It goes to the builder with the builder preferences, and on the produce request to
+	// the beacon node, which applies it when it picks a bid.
 	MaxExecutionPayment uint64 `yaml:"MaxExecutionPayment"`
 	// MinBid is the minimum bid value (Gwei) below which this builder's bids are ignored in favor of
 	// the local payload; nil inherits the enclosing BuilderConfig's MinBid.
@@ -156,9 +157,9 @@ func DefaultAuthData(rawURL string) ([]byte, error) {
 
 // LocalHostWithoutAuthData returns the URL's hostname and true when the entry omits AuthData and the
 // hostname looks local (see isLocalHost). Such a URL most likely points at a MEV-Boost or commit-boost
-// sidecar, which routes each request to the relay its auth data names: the hostname default names the
-// sidecar itself, matches no relay, and so gets no bids. A builder reached over a private network matches
-// too, so callers only warn.
+// sidecar, which needs AuthData set: MEV-Boost to the relay's identity, commit-boost to its delegate
+// public key. The hostname default names the sidecar itself, so the entry gets no bids. A builder reached
+// over a private network matches too, so callers only warn.
 func (e *BuilderEntry) LocalHostWithoutAuthData() (string, bool) {
 	if e.AuthData != "" {
 		return "", false

@@ -13,6 +13,7 @@ import (
 
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -71,6 +72,10 @@ type ProposerRunner struct {
 	// requestAuthCache holds the per-slot reconstructed builder auths this operator attaches to the
 	// produceBlockV4 POST. Shared with the §5 dispatcher that writes it; nil pre-Gloas / no overlay.
 	requestAuthCache *ssv.RequestAuthCache
+	// cutoffFeeRecipientProvider and feeRecipientProvider give the addresses a self-built payload may pay (see
+	// expectedSelfBuildFeeRecipients).
+	cutoffFeeRecipientProvider ssv.CutoffFeeRecipientProvider
+	feeRecipientProvider       feeRecipientProvider
 	// gloasDuty is the running duty's Gloas state, reset as a whole when a duty starts.
 	gloasDuty gloasDutyState
 }
@@ -127,6 +132,11 @@ type ProposerRunnerOptions struct {
 	// (empty / nil pre-Gloas or when the direct-builder overlay is unconfigured).
 	Builders         gloas.BuilderConfig
 	RequestAuthCache *ssv.RequestAuthCache
+
+	// CutoffFeeRecipientProvider / FeeRecipientProvider give the validator's fee recipient as of a cutoff and the
+	// current one, to check whom a Gloas self-build pays (see checkSelfBuildFeeRecipient).
+	CutoffFeeRecipientProvider ssv.CutoffFeeRecipientProvider
+	FeeRecipientProvider       feeRecipientProvider
 }
 
 func NewProposerRunner(opts ProposerRunnerOptions) (Runner, error) {
@@ -163,6 +173,9 @@ func NewProposerRunner(opts ProposerRunnerOptions) (Runner, error) {
 		proposerDelayEPBS: opts.ProposerDelayEPBS,
 		builders:          builders,
 		requestAuthCache:  opts.RequestAuthCache,
+
+		cutoffFeeRecipientProvider: opts.CutoffFeeRecipientProvider,
+		feeRecipientProvider:       opts.FeeRecipientProvider,
 	}, nil
 }
 
@@ -299,7 +312,7 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 	if errors.Is(err, ssv.ErrBidFeeRecipient) {
 		// The block's external bid doesn't pay the proposer preferences' fee recipient, or this operator can't read
 		// that one. Rather than start no instance, and so vote on no proposal for the slot, it proposes a self-build,
-		// which the check passes: a self-build pays nothing.
+		// whose bid pays nothing and so passes the check.
 		logger.Warn("gloas bid fails the fee recipient check, falling back to a self-build", zap.Error(err))
 		if input, err = r.gloasProposalInput(ctx, logger, duty, fullSig, gloas.SelfBuildProduceConfig()); err != nil {
 			return fmt.Errorf("self-build fallback: %w", err)
@@ -350,6 +363,7 @@ func (r *ProposerRunner) gloasProposalInput(
 	}
 	r.gloasDuty.producedRoot, r.gloasDuty.builderURL, r.gloasDuty.producedEnvelope = root, produced.BuilderURL, nil
 
+	feeRecipient := block.Body.SignedExecutionPayloadBid.Message.FeeRecipient
 	if proposalData.SelfBuild() {
 		if produced.Envelope == nil || produced.Envelope.Envelope == nil || produced.Envelope.Envelope.Payload == nil {
 			// The beacon node self-built but did not honor include_payload=true. Without the payload there is
@@ -365,6 +379,10 @@ func (r *ProposerRunner) gloasProposalInput(
 		// The reveal data of this operator's own block, published only if that block is decided (see
 		// publishEnvelope).
 		r.gloasDuty.producedEnvelope = produced.Envelope
+
+		// A self-build's fees go to its payload's fee recipient. The bid's means nothing: Lighthouse leaves it zero.
+		feeRecipient = produced.Envelope.Envelope.Payload.FeeRecipient
+		r.checkSelfBuildFeeRecipient(logger, duty.Slot, feeRecipient)
 	}
 
 	byts, err := proposalData.Encode()
@@ -376,7 +394,7 @@ func (r *ProposerRunner) gloasProposalInput(
 		fields.Slot(duty.Slot),
 		zap.Duration("proposer_delay", r.proposerDelayForSlot(duty.Slot)),
 		fields.Took(time.Since(start)),
-		fields.FeeRecipient(block.Body.SignedExecutionPayloadBid.Message.FeeRecipient[:]),
+		fields.FeeRecipient(feeRecipient[:]),
 		zap.Bool("self_build", proposalData.SelfBuild()),
 	}
 	const eventMsg = "🧊 got gloas beacon block proposal"
@@ -388,6 +406,52 @@ func (r *ProposerRunner) gloasProposalInput(
 		Version: networkconfig.DataVersionGloas,
 		DataSSZ: byts,
 	}, nil
+}
+
+// checkSelfBuildFeeRecipient logs a self-built payload that doesn't pay the validator's fee recipient. The beacon node
+// picks the address: with no proposer preferences for the slot, it may use its default, which is the operator's address
+// or, if unset, the zero address. The proposed value carries only the payload's root (SIP #94 §4), so each operator
+// checks the payload it built itself, leading the duty or not.
+//
+// The block is proposed all the same: refusing it would also lose the consensus reward, and save no fees.
+func (r *ProposerRunner) checkSelfBuildFeeRecipient(logger *zap.Logger, slot phase0.Slot, feeRecipient bellatrix.ExecutionAddress) {
+	expected, err := r.expectedSelfBuildFeeRecipients(slot)
+	isExpected := slices.Contains(expected, feeRecipient)
+	logFields := []zap.Field{
+		fields.Slot(slot),
+		fields.FeeRecipient(feeRecipient[:]),
+		zap.String("expected_fee_recipients", fmt.Sprintf("%x", expected)),
+		zap.Error(err),
+	}
+	switch {
+	case feeRecipient.IsZero():
+		logger.Error("gloas self-build proposal missing fee recipient - fees will be burned", logFields...)
+	case !isExpected && err != nil:
+		logger.Warn("could not check the fee recipient of a gloas self-build proposal", logFields...)
+	case !isExpected:
+		logger.Warn("gloas self-build proposal pays its fees to an address other than the validator's fee recipient", logFields...)
+	}
+}
+
+// expectedSelfBuildFeeRecipients returns the addresses a self-built payload for slot may pay: the validator's fee
+// recipient as of the slot's cutoff, which the proposer preferences carry (SIP #94 §5), and its current one, which the
+// proposal preparations carry and some beacon nodes fall back to. They differ for up to two epochs after the owner
+// changes it. One that can't be read is left out, and the error says why.
+func (r *ProposerRunner) expectedSelfBuildFeeRecipients(slot phase0.Slot) ([]bellatrix.ExecutionAddress, error) {
+	if r.cutoffFeeRecipientProvider == nil || r.feeRecipientProvider == nil {
+		return nil, errors.New("no fee recipient provider")
+	}
+	var expected []bellatrix.ExecutionAddress
+	cutoff := r.NetworkConfig.ProposerPreferencesFeeRecipientCutoff(r.NetworkConfig.EstimatedEpochAtSlot(slot))
+	atCutoff, cutoffErr := r.cutoffFeeRecipientProvider.GetFeeRecipientAt(cutoff)
+	if cutoffErr == nil {
+		expected = append(expected, atCutoff)
+	}
+	current, currentErr := r.feeRecipientProvider.GetFeeRecipient(r.GetShare().ValidatorPubKey)
+	if currentErr == nil && !slices.Contains(expected, current) {
+		expected = append(expected, current)
+	}
+	return expected, errors.Join(cutoffErr, currentErr)
 }
 
 // gloasBuilderConfig assembles the produceBlockV4 POST body from the cluster's direct-builder config and
@@ -1173,14 +1237,6 @@ func (r *ProposerRunner) GetNetwork() protocolp2p.Network {
 
 func (r *ProposerRunner) GetBeaconNode() beacon.BeaconNode {
 	return r.beacon
-}
-
-func (r *ProposerRunner) GetShare() *spectypes.Share {
-	// TODO better solution for this
-	for _, share := range r.Share {
-		return share
-	}
-	return nil
 }
 
 func (r *ProposerRunner) GetSigner() ekm.BeaconSigner {

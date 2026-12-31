@@ -37,6 +37,10 @@ func (p fixedFeeRecipientProvider) GetFeeRecipientAt(uint64) (bellatrix.Executio
 	return p.addr, nil
 }
 
+func (p fixedFeeRecipientProvider) GetFeeRecipient(spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error) {
+	return p.addr, nil
+}
+
 // prefsTestBeacon embeds the spec testing beacon (so DomainData resolves) while stubbing the §5
 // surface: a settable dependent root and a capture of submitted preferences.
 type prefsTestBeacon struct {

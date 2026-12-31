@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -167,6 +168,12 @@ func (n Network) Validate() error {
 	if n.BooleForkScheduled() {
 		if maxEpoch := n.maxEpochConvertibleToSlot(); n.SSV.Forks.Boole > maxEpoch {
 			return fmt.Errorf("boole fork epoch %d overflows slot conversion (max supported epoch %d)", n.SSV.Forks.Boole, maxEpoch)
+		}
+
+		// The Boole topics are slash-separated and contain the name, so with a slash in it the node couldn't
+		// subscribe to any of them.
+		if strings.Contains(n.SSV.Name, "/") {
+			return fmt.Errorf("boole fork is scheduled but the network name %q contains a slash", n.SSV.Name)
 		}
 
 		// unmarshalFromConfig defaults NextDomainType to DomainType when the field is absent, so

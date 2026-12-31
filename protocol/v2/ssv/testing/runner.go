@@ -275,6 +275,9 @@ func newRunner(
 			HighestDecidedSlot:  TestingHighestDecidedSlot,
 			Graffiti:            []byte("graffiti"),
 			ProposerDelay:       0,
+
+			CutoffFeeRecipientProvider: &mocks.FeeRecipientProvider{},
+			FeeRecipientProvider:       &mocks.FeeRecipientProvider{},
 		})
 	case ssvtypes.RoleSyncCommitteeContribution:
 		return runner.NewSyncCommitteeAggregatorRunner(runner.SyncCommitteeAggregatorRunnerOptions{

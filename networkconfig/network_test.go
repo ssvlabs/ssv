@@ -208,6 +208,7 @@ func TestNetworkValidate(t *testing.T) {
 
 	tests := []struct {
 		name           string
+		networkName    string
 		boole          phase0.Epoch
 		currentEpoch   phase0.Epoch // wall-clock epoch the config is validated at
 		preGenesis     bool         // put GenesisTime in the future (overrides currentEpoch)
@@ -235,6 +236,15 @@ func TestNetworkValidate(t *testing.T) {
 		{
 			name:           "hard_error_overflow",
 			boole:          phase0.Epoch(math.MaxUint64/32) + 1,
+			slotsPerEpoch:  32,
+			domainType:     domainAlan,
+			nextDomainType: domainBoole,
+			expectErr:      true,
+		},
+		{
+			name:           "hard_error_slash_in_network_name",
+			networkName:    "dev/net",
+			boole:          10,
 			slotsPerEpoch:  32,
 			domainType:     domainAlan,
 			nextDomainType: domainBoole,
@@ -301,6 +311,15 @@ func TestNetworkValidate(t *testing.T) {
 			nextDomainType: domainBoole,
 		},
 		{
+			// Without the Boole fork the name isn't in any topic.
+			name:           "clean_slash_in_network_name_unscheduled",
+			networkName:    "dev/net",
+			boole:          phase0.Epoch(math.MaxUint64),
+			slotsPerEpoch:  32,
+			domainType:     domainAlan,
+			nextDomainType: domainAlan,
+		},
+		{
 			name:           "clean_unscheduled",
 			boole:          phase0.Epoch(math.MaxUint64),
 			slotsPerEpoch:  32,
@@ -318,6 +337,7 @@ func TestNetworkValidate(t *testing.T) {
 			netCfg := Network{
 				Beacon: beacon,
 				SSV: &SSV{
+					Name:           test.networkName,
 					DomainType:     test.domainType,
 					NextDomainType: test.nextDomainType,
 					Forks:          SSVForks{Boole: test.boole},
