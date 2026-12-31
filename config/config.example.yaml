@@ -47,8 +47,9 @@ p2p:
 OperatorPrivateKey:
 
 # MEV Configuration (Optional)
-# Duration to wait before requesting block proposal if this operator is proposer-duty Leader.
+# How long into the slot to wait before requesting the block to propose, until the Gloas fork.
 # This allows extracting higher MEV by waiting for better bids. Default is 0 (no delay).
+# Every operator waits on every proposal, leader or not, so set the same value across the cluster.
 # Recommended starting value: 300ms. See docs/MEV_CONSIDERATIONS.md for details.
 # ProposerDelay: 300ms
 
@@ -58,8 +59,10 @@ OperatorPrivateKey:
 # AllowDangerousProposerDelay: false
 
 # Post-ePBS (Gloas) counterpart of ProposerDelay, applied from the Gloas fork on (ProposerDelay applies
-# before it). Hard-capped at 1s with no dangerous override. Default is 0 (opt-in). Gloas is not active on
-# mainnet yet; tune only after validating on a Gloas network. See docs/MEV_CONSIDERATIONS.md.
+# before it). Default is 0 (no delay).
+# Recommended: up to 500ms, as long as the delay plus the time the beacon node takes to return a block stays
+# under ~1.3s. The node warns above 500ms, and refuses to start above 1s with no override.
+# See docs/MEV_CONSIDERATIONS.md for details.
 # ProposerDelayEPBS: 0
 
 # The SIP-102 1.5s proposer QBFT round budget is the default, sized so that, for clusters that start

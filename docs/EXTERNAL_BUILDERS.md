@@ -1,13 +1,14 @@
 # Builder proposals
 
-> **ePBS / Gloas (EIP-7732).** The bulk of this page describes the pre-Gloas external-builder flow —
-> out-of-protocol PBS via MEV-Boost/commit-boost and relays. At the Gloas fork, in-protocol (enshrined) PBS
-> supersedes it: the proposer publishes a block committing to a builder's *bid* instead of fetching a
-> blinded block from a relay, the builder reveals the execution payload separately, and a Payload
-> Timeliness Committee attests to its on-time arrival. SSV runs these new duties automatically, with no
-> operator configuration; the optional [direct-builder overlay](#epbs-direct-builder-overlay-gloas) below
-> is the one Gloas surface that takes config. Gloas is not active on Ethereum mainnet yet (devnets only);
-> this page will be revised as ePBS approaches mainnet.
+> **ePBS / Gloas (EIP-7732).** Before the Gloas fork, external builders work through out-of-protocol PBS via
+> MEV-Boost/commit-boost and relays: see [Before Gloas](#before-gloas-mev-boostcommit-boost-and-relays) below.
+> At the fork, in-protocol (enshrined) PBS supersedes it: the proposer publishes a block committing to a
+> builder's *bid* instead of fetching a blinded block from a relay, the builder reveals the execution payload
+> separately, and a Payload Timeliness Committee attests to its on-time arrival. SSV runs these new duties
+> automatically, with no operator configuration needed. To get better bids, a cluster can optionally connect to
+> [builders directly](#epbs-direct-builder-overlay-gloas) and
+> [wait longer for bids](./MEV_CONSIDERATIONS.md#from-the-gloas-fork-on-proposerdelayepbs). Sepolia and Hoodi
+> have already forked; Ethereum mainnet forks on January 26, 2027 (epoch 505600).
 
 ## ePBS direct-builder overlay (Gloas)
 
@@ -73,7 +74,9 @@ local-build config (empty `builders`, `builder_boost_factor` 100). The 100 weigh
 with the local build — profit maximization, the same default beacon nodes applied to the pre-#630 GET — so
 an unconfigured cluster behaves as before, which also means it follows p2p bids as soon as staked builders
 gossip any. A cluster that prefers its own local build instead sets a knobs-only config —
-`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable".
+`BuilderBoostFactor: 0` with no `Entries` — which the beacon node honors as "local unless unviable". Don't
+do that in a cluster where more than `f` operators use a remote signer, see
+[Local block building with a remote signer](#local-block-building-with-a-remote-signer).
 
 Producing Gloas blocks takes a beacon node that serves the #630 POST: Lighthouse v8.3.0, Prysm v7.2.0, Teku
 26.9.0, Lodestar v1.47.0, Nimbus v26.9.0, Grandine 3.0.0-rc.2 or later. An older one answers the POST with
@@ -99,6 +102,30 @@ request, self-builds and can answer first. So for a builder's bids to be used, e
 beacon nodes has to be able to get them. The `fastest client result` debug log names the beacon node whose
 block was used.
 
+### Local block building with a remote signer
+
+From the Gloas fork on, building blocks locally isn't supported with a remote signer (SSV-Signer with
+Web3Signer). The payload of a locally built block is published separately, under a signature of the cluster,
+and Web3Signer can't produce an operator's share of that signature: it asks for the full payload, which only
+the operator that built the block has ([issue #3000](https://github.com/ssvlabs/ssv/issues/3000)). So for
+this signature a remote-signing operator counts against `f` like an offline one.
+
+As long as at most `f` operators of the cluster sign remotely or are offline (1 of 4, 2 of 7, 3 of 10, 4 of
+13), the payload is still published. With more than that, the block is published without its payload, and
+that slot's transactions, fees and MEV are lost. Nothing is slashable, and blocks with a builder's bid aren't
+affected, because their builder publishes the payload itself.
+
+Therefore:
+
+- Operators with a remote signer should keep using external builders.
+- Clusters that rely on building blocks locally should keep the number of operators that sign remotely or are
+  offline at `f` or fewer.
+
+External builders make the loss less likely, but don't rule it out: when no bid arrives in time, the beacon
+node falls back to a local block. If its payload is lost, the operator that built the block logs
+`self-built payload not revealed before the slot ended` and counts it in the
+`ssv.runner.envelope.reveal_misses` metric.
+
 ### MEV-Boost and commit-boost after Gloas
 
 A sidecar is no longer needed. The beacon node itself contacts each builder listed on the
@@ -108,9 +135,10 @@ proposer preferences, which SSV signs and gossips on its own. Pointing `Entries`
 the simplest setup.
 
 An operator who keeps a sidecar anyway (for its bid-timing features, say) needs a version that serves the
-Gloas builder-API endpoints, and configures it as follows. These endpoints are merged in commit-boost but
-still in review for MEV-Boost ([flashbots/mev-boost#914](https://github.com/flashbots/mev-boost/pull/914)),
-so MEV-Boost's routing described below may still change before it ships.
+Gloas builder-API endpoints, and configures it as follows. commit-boost has them since
+[v0.12.0-rc1](https://github.com/Commit-Boost/commit-boost-client/releases/tag/v0.12.0-rc1), and MEV-Boost
+since [v1.13-alpha1](https://github.com/PBS-Foundation/mev-boost/releases/tag/v1.13-alpha1), a pre-release
+for testnets only.
 
 - **One entry per relay, each with `URL` set to the sidecar.** The sidecar doesn't fan a bid request out to
   its relays: it forwards each request to the one relay whose auth data it carries.

@@ -148,7 +148,7 @@ func Test_resolveAndValidate_proposerDelay(t *testing.T) {
 				logs := recorded.All()
 				require.Len(t, logs, 1)
 				require.Equal(t, zapcore.WarnLevel, logs[0].Level)
-				require.Contains(t, logs[0].Message, "Using dangerous ProposerDelay value")
+				require.Contains(t, logs[0].Message, "using dangerous ProposerDelay value")
 				require.Contains(t, logs[0].Message, "may cause missed block proposals")
 
 				fields := logs[0].ContextMap()
@@ -186,8 +186,8 @@ func Test_resolveAndValidate_proposerDelay(t *testing.T) {
 	})
 }
 
-// Test_resolveAndValidate_proposerDelayEPBS covers the post-ePBS delay cap: unlike ProposerDelay,
-// ProposerDelayEPBS has no dangerous-override escape hatch, so exceeding the cap always errors.
+// Test_resolveAndValidate_proposerDelayEPBS covers the post-ePBS delay cap, which unlike ProposerDelay's has no
+// dangerous-override escape hatch, and the warning above the recommended maximum.
 func Test_resolveAndValidate_proposerDelayEPBS(t *testing.T) {
 	t.Run("exceeding the cap always errors (no override)", func(t *testing.T) {
 		for _, delay := range []time.Duration{1001 * time.Millisecond, 2000 * time.Millisecond} {
@@ -205,13 +205,43 @@ func Test_resolveAndValidate_proposerDelayEPBS(t *testing.T) {
 		}
 	})
 
-	t.Run("at the cap passes", func(t *testing.T) {
-		c := config{}
-		c.OperatorPrivateKey = testOperatorKey
-		c.ProposerDelayEPBS = 1000 * time.Millisecond
+	t.Run("above the recommended maximum, up to the cap - warns with duration fields", func(t *testing.T) {
+		for _, delay := range []time.Duration{501 * time.Millisecond, 1000 * time.Millisecond} {
+			t.Run(delay.String(), func(t *testing.T) {
+				core, recorded := observer.New(zapcore.WarnLevel)
+				c := config{}
+				c.OperatorPrivateKey = testOperatorKey
+				c.ProposerDelayEPBS = delay
 
-		_, err := c.resolveAndValidate(zap.NewNop())
-		require.NoError(t, err)
+				_, err := c.resolveAndValidate(zap.New(core))
+				require.NoError(t, err)
+
+				logs := recorded.All()
+				require.Len(t, logs, 1)
+				require.Equal(t, zapcore.WarnLevel, logs[0].Level)
+				require.Contains(t, logs[0].Message, "high ProposerDelayEPBS")
+				require.Contains(t, logs[0].Message, "may cause missed block proposals")
+
+				fields := logs[0].ContextMap()
+				require.Equal(t, delay, fields["proposer_delay_epbs"])
+				require.Equal(t, 500*time.Millisecond, fields["max_recommended_proposer_delay_epbs"])
+			})
+		}
+	})
+
+	t.Run("up to the recommended maximum - no warning", func(t *testing.T) {
+		for _, delay := range []time.Duration{0, 300 * time.Millisecond, 500 * time.Millisecond} {
+			t.Run(delay.String(), func(t *testing.T) {
+				core, recorded := observer.New(zapcore.WarnLevel)
+				c := config{}
+				c.OperatorPrivateKey = testOperatorKey
+				c.ProposerDelayEPBS = delay
+
+				_, err := c.resolveAndValidate(zap.New(core))
+				require.NoError(t, err)
+				require.Len(t, recorded.All(), 0)
+			})
+		}
 	})
 }
 

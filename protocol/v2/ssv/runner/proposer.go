@@ -48,9 +48,7 @@ type ProposerRunner struct {
 	// ValCheck is used to validate the qbft-value(s) proposed by other Operators.
 	ValCheck ssv.ValueChecker
 
-	// proposerDelay allows Operator to configure a delay to wait out before requesting Ethereum
-	// block to propose if this Operator is proposer-duty Leader. This allows Operator to extract
-	// higher MEV. proposerDelayEPBS is its post-Gloas counterpart (see proposerDelayForSlot).
+	// proposerDelay and proposerDelayEPBS are described on ProposerRunnerOptions; proposerDelayForSlot picks one.
 	proposerDelay     time.Duration
 	proposerDelayEPBS time.Duration
 
@@ -117,9 +115,9 @@ type ProposerRunnerOptions struct {
 	ValCheck            ssv.ValueChecker
 	HighestDecidedSlot  phase0.Slot
 	Graffiti            []byte
-	// ProposerDelay allows Operator to configure a delay to wait out before requesting Ethereum
-	// block to propose if this Operator is proposer-duty Leader. This allows Operator to extract
-	// higher MEV. ProposerDelayEPBS is its post-Gloas counterpart, applied from the Gloas fork on.
+	// ProposerDelay is how long into the slot to wait before requesting the block to propose, for higher MEV.
+	// Every Operator waits, not only the round's leader, as any of them may lead a later round.
+	// ProposerDelayEPBS replaces it from the Gloas fork on.
 	ProposerDelay     time.Duration
 	ProposerDelayEPBS time.Duration
 
@@ -254,6 +252,7 @@ func (r *ProposerRunner) ProcessPreConsensus(ctx context.Context, logger *zap.Lo
 			logFields,
 			zap.Duration("proposer_delay", r.proposerDelay),
 			fields.Took(time.Since(start)),
+			zap.Duration("time_into_slot", time.Since(r.NetworkConfig.SlotStartTime(duty.Slot))),
 		)
 
 		feeRecipient, err := vBlk.FeeRecipient()
@@ -376,6 +375,7 @@ func (r *ProposerRunner) gloasProposalInput(
 		fields.Slot(duty.Slot),
 		zap.Duration("proposer_delay", r.proposerDelayForSlot(duty.Slot)),
 		fields.Took(time.Since(start)),
+		zap.Duration("time_into_slot", time.Since(r.NetworkConfig.SlotStartTime(duty.Slot))),
 		fields.FeeRecipient(block.Body.SignedExecutionPayloadBid.Message.FeeRecipient[:]),
 		zap.Bool("self_build", proposalData.SelfBuild()),
 	}
