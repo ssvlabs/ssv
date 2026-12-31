@@ -153,6 +153,41 @@ func TestSubmitProposal(t *testing.T) {
 		close(mockSlotChan)
 	})
 
+	// Some beacon nodes still use the preparations then (see submitPreparationsOnSchedule).
+	t.Run("submits after the Gloas fork too", func(t *testing.T) {
+		submitted := make(chan struct{})
+		client := beacon.NewMockBeaconNode(ctrl)
+		client.EXPECT().
+			SubmitProposalPreparations(gomock.Any(), gomock.Not(gomock.Len(0))).
+			DoAndReturn(func(context.Context, []*eth2apiv1.ProposalPreparation) error {
+				close(submitted)
+				return nil
+			})
+		ticker := mocks.NewMockSlotTicker(ctrl)
+		tick := make(chan time.Time, 1)
+		tick <- time.Now()
+		ticker.EXPECT().Next().Return(tick).AnyTimes()
+		ticker.EXPECT().Slot().Return(phase0.Slot(1))
+
+		gloasConfig := networkconfig.TestNetworkWithGloas(0).Beacon
+		require.True(t, gloasConfig.IsGloas(gloasConfig.EstimatedCurrentEpoch()))
+		frCtrl := NewController(logger, &ControllerOptions{
+			Ctx:                t.Context(),
+			BeaconClient:       client,
+			BeaconConfig:       gloasConfig,
+			ValidatorProvider:  newTestValidatorProvider(shareStorage, nil, operatorData.ID),
+			SlotTickerProvider: func() slotticker.SlotTicker { return ticker },
+			OperatorDataStore:  operatorDataStore,
+		})
+		frCtrl.Start(t.Context())
+
+		select {
+		case <-submitted:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "no preparations submitted")
+		}
+	})
+
 	t.Run("error handling (SubmitProposalPreparations returns error)", func(t *testing.T) {
 		validatorProvider := newTestValidatorProvider(shareStorage, nil, operatorData.ID)
 		frCtrl := NewController(logger, &ControllerOptions{

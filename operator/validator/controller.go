@@ -1332,6 +1332,9 @@ func SetupRunners(
 				ProposerDelayEPBS:   options.ProposerDelayEPBS,
 				Builders:            options.Builders,
 				RequestAuthCache:    requestAuthCache,
+
+				CutoffFeeRecipientProvider: feeRecipients,
+				FeeRecipientProvider:       validatorStore,
 			})
 			if err == nil {
 				proposerRunner = runners[role].(*runner.ProposerRunner)
@@ -1418,8 +1421,8 @@ func SetupRunners(
 	return runners, nil
 }
 
-// cutoffFeeRecipients gives one validator's proposer preferences and proposer value check the owner's fee
-// recipient as of a cutoff (SIP #94 §5). A validator's owner never changes.
+// cutoffFeeRecipients is one validator's ssv.CutoffFeeRecipientProvider: it reads the owner's fee recipient as of a
+// cutoff. A validator's owner never changes.
 type cutoffFeeRecipients struct {
 	owner      common.Address
 	recipients validator.OwnerFeeRecipients

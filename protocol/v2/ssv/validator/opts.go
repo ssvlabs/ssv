@@ -61,8 +61,7 @@ type CommonOptions struct {
 	// (zero value) keeps the SIP-102 default.
 	LegacyProposerRoundTimeout bool
 	Builders                   gloas.BuilderConfig
-	// FeeRecipients reads an owner's fee recipient as of a cutoff, for the proposer preferences and the proposer
-	// value check (SIP #94 §5).
+	// FeeRecipients reads an owner's fee recipient as of a cutoff (see ssv.CutoffFeeRecipientProvider).
 	FeeRecipients OwnerFeeRecipients
 }
 

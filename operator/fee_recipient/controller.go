@@ -97,6 +97,9 @@ func (rc *recipientController) getPreparations() ([]*eth2apiv1.ProposalPreparati
 // submitPreparationsOnSchedule submits proposal preparations periodically at the middle slot of each epoch.
 // This ensures beacon nodes have current fee recipient information even if no changes occur.
 // Event-driven updates are handled separately via submitPreparationsOnChange.
+//
+// It doesn't stop at the Gloas fork: for a slot without proposer preferences, some beacon nodes fall back to the
+// preparations to decide whom a self-built payload pays.
 func (rc *recipientController) submitPreparationsOnSchedule(ctx context.Context) {
 	firstTimeSubmitted := false
 	ticker := rc.slotTickerProvider()
