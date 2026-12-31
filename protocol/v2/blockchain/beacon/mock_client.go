@@ -12,6 +12,7 @@ package beacon
 import (
 	context "context"
 	reflect "reflect"
+	time "time"
 
 	api "github.com/attestantio/go-eth2-client/api"
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
@@ -654,17 +655,17 @@ func (m *MockGloasEnvelopeCalls) EXPECT() *MockGloasEnvelopeCallsMockRecorder {
 }
 
 // SubmitExecutionPayloadEnvelope mocks base method.
-func (m *MockGloasEnvelopeCalls) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+func (m *MockGloasEnvelopeCalls) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SubmitExecutionPayloadEnvelope", ctx, contents)
+	ret := m.ctrl.Call(m, "SubmitExecutionPayloadEnvelope", ctx, contents, retryUntil)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SubmitExecutionPayloadEnvelope indicates an expected call of SubmitExecutionPayloadEnvelope.
-func (mr *MockGloasEnvelopeCallsMockRecorder) SubmitExecutionPayloadEnvelope(ctx, contents any) *gomock.Call {
+func (mr *MockGloasEnvelopeCallsMockRecorder) SubmitExecutionPayloadEnvelope(ctx, contents, retryUntil any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubmitExecutionPayloadEnvelope", reflect.TypeOf((*MockGloasEnvelopeCalls)(nil).SubmitExecutionPayloadEnvelope), ctx, contents)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubmitExecutionPayloadEnvelope", reflect.TypeOf((*MockGloasEnvelopeCalls)(nil).SubmitExecutionPayloadEnvelope), ctx, contents, retryUntil)
 }
 
 // MockDomainCalls is a mock of DomainCalls interface.
@@ -1335,17 +1336,17 @@ func (mr *MockBeaconNodeMockRecorder) SubmitBuilderPreferences(ctx, preferences 
 }
 
 // SubmitExecutionPayloadEnvelope mocks base method.
-func (m *MockBeaconNode) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+func (m *MockBeaconNode) SubmitExecutionPayloadEnvelope(ctx context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SubmitExecutionPayloadEnvelope", ctx, contents)
+	ret := m.ctrl.Call(m, "SubmitExecutionPayloadEnvelope", ctx, contents, retryUntil)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SubmitExecutionPayloadEnvelope indicates an expected call of SubmitExecutionPayloadEnvelope.
-func (mr *MockBeaconNodeMockRecorder) SubmitExecutionPayloadEnvelope(ctx, contents any) *gomock.Call {
+func (mr *MockBeaconNodeMockRecorder) SubmitExecutionPayloadEnvelope(ctx, contents, retryUntil any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubmitExecutionPayloadEnvelope", reflect.TypeOf((*MockBeaconNode)(nil).SubmitExecutionPayloadEnvelope), ctx, contents)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubmitExecutionPayloadEnvelope", reflect.TypeOf((*MockBeaconNode)(nil).SubmitExecutionPayloadEnvelope), ctx, contents, retryUntil)
 }
 
 // SubmitGloasBeaconBlock mocks base method.

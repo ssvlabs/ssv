@@ -18,17 +18,25 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
 )
 
-// faultyAttestationSubmitBeacon wraps the testing beacon node and forces attestation submission to
-// fail, so we can exercise the terminal post-quorum "submit failed" path in
-// CommitteeRunner.ProcessPostConsensus. All other beacon behavior is inherited unchanged via the
-// embedded *BeaconNodeWrapped (method promotion).
-type faultyAttestationSubmitBeacon struct {
+// faultySubmitBeacon wraps the testing beacon node, failing the submits that have an error set here.
+type faultySubmitBeacon struct {
 	*protocoltesting.BeaconNodeWrapped
-	submitErr error
+	attestationsErr error
+	syncMessagesErr error
 }
 
-func (b *faultyAttestationSubmitBeacon) SubmitAttestations(_ context.Context, _ []*spec.VersionedAttestation) error {
-	return b.submitErr
+func (b *faultySubmitBeacon) SubmitAttestations(ctx context.Context, attestations []*spec.VersionedAttestation) error {
+	if b.attestationsErr != nil {
+		return b.attestationsErr
+	}
+	return b.BeaconNodeWrapped.SubmitAttestations(ctx, attestations)
+}
+
+func (b *faultySubmitBeacon) SubmitSyncMessages(ctx context.Context, msgs []*altair.SyncCommitteeMessage) error {
+	if b.syncMessagesErr != nil {
+		return b.syncMessagesErr
+	}
+	return b.BeaconNodeWrapped.SubmitSyncMessages(ctx, msgs)
 }
 
 // TestCommitteeRunnerProcessPostConsensus_MarksFailedOnSubmitError asserts that a beacon submit
@@ -37,7 +45,7 @@ func (b *faultyAttestationSubmitBeacon) SubmitAttestations(_ context.Context, _ 
 func TestCommitteeRunnerProcessPostConsensus_MarksFailedOnSubmitError(t *testing.T) {
 	base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
 	submitErr := errors.New("beacon rejected attestations")
-	faulty := &faultyAttestationSubmitBeacon{BeaconNodeWrapped: base, submitErr: submitErr}
+	faulty := &faultySubmitBeacon{BeaconNodeWrapped: base, attestationsErr: submitErr}
 
 	env := newCommitteeRunnerEnvWithBeacon(t, []int{1}, faulty)
 	duty := ssvtestingutils.TestingCommitteeDuty([]int{1}, nil, spec.DataVersionElectra)
@@ -63,6 +71,102 @@ func TestCommitteeRunnerProcessPostConsensus_MarksFailedOnSubmitError(t *testing
 		t.Fatal("expected a failed duty conclusion, got none")
 	}
 	require.False(t, env.runner.State.Succeeded, "a failed duty must not be marked succeeded")
+}
+
+// TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart is the regression test for #3210: when the
+// attestations or the sync-committee messages fail to submit, the other part is still submitted, and the duty
+// concludes failed with the error of each failed part.
+func TestCommitteeRunnerProcessPostConsensus_SubmitFailureKeepsOtherPart(t *testing.T) {
+	attestationsErr := errors.New("beacon rejected attestations")
+	syncMessagesErr := errors.New("beacon rejected sync committee messages")
+
+	for name, tc := range map[string]struct {
+		attestationsErr, syncMessagesErr error
+		wantBroadcasts                   int
+	}{
+		"attestations fail":            {attestationsErr: attestationsErr, wantBroadcasts: 2},
+		"sync committee messages fail": {syncMessagesErr: syncMessagesErr, wantBroadcasts: 1},
+		"both fail":                    {attestationsErr: attestationsErr, syncMessagesErr: syncMessagesErr},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
+			env := newCommitteeRunnerEnvWithBeacon(t, []int{1, 2}, &faultySubmitBeacon{
+				BeaconNodeWrapped: base,
+				attestationsErr:   tc.attestationsErr,
+				syncMessagesErr:   tc.syncMessagesErr,
+			})
+			// Validator 1 has both duties, validator 2 only the sync-committee one.
+			duty := ssvtestingutils.TestingCommitteeDuty([]int{1}, []int{1, 2}, spec.DataVersionElectra)
+
+			concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+			require.NoError(t, err)
+
+			var postConsensusErr error
+			for id := spectypes.OperatorID(1); id <= 3; id++ {
+				msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+				if err := env.runner.ProcessPostConsensus(context.Background(), env.logger, msg); err != nil {
+					postConsensusErr = err
+				}
+			}
+
+			require.Len(t, base.GetBroadcastedRoots(), tc.wantBroadcasts)
+			require.Equal(t, tc.attestationsErr == nil, env.runner.HasSubmitted(spectypes.BNRoleAttester, 1))
+			require.Equal(t, tc.syncMessagesErr == nil, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 1))
+			require.Equal(t, tc.syncMessagesErr == nil, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 2))
+
+			var conclusion dutyConclusion
+			select {
+			case conclusion = <-concluded:
+			default:
+				t.Fatal("expected a failed duty conclusion, got none")
+			}
+			require.Equal(t, dutyOutcomeFailed, conclusion.outcome, "a terminal submit failure must be classified failed")
+			for _, wantErr := range []error{tc.attestationsErr, tc.syncMessagesErr} {
+				if wantErr != nil {
+					require.ErrorIs(t, postConsensusErr, wantErr)
+					require.ErrorIs(t, conclusion.reason, wantErr)
+				}
+			}
+			require.False(t, env.runner.State.Succeeded, "a failed duty must not be marked succeeded")
+		})
+	}
+}
+
+// TestCommitteeRunnerProcessPostConsensus_SubmitFailureWinsOverRecoverable asserts that a failed submit concludes
+// the duty failed even when another root's reconstruct failure is recoverable, which alone would leave the duty
+// open. That root is still submitted once it is back at quorum.
+func TestCommitteeRunnerProcessPostConsensus_SubmitFailureWinsOverRecoverable(t *testing.T) {
+	base := protocoltesting.NewTestingBeaconNodeWrapped().(*protocoltesting.BeaconNodeWrapped)
+	submitErr := errors.New("beacon rejected attestations")
+	env := newCommitteeRunnerEnvWithBeacon(t, []int{1, 2}, &faultySubmitBeacon{BeaconNodeWrapped: base, attestationsErr: submitErr})
+	duty := ssvtestingutils.TestingCommitteeDuty([]int{1}, []int{2}, spec.DataVersionElectra)
+
+	concluded, err := env.startAndDecideCommitteeDuty(t, duty)
+	require.NoError(t, err)
+
+	for id := spectypes.OperatorID(1); id <= 2; id++ {
+		msg := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, id)
+		require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg))
+	}
+
+	// Signer 3 brings both roots to quorum, but with a bad share for validator 2's sync-committee message.
+	msg3 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 3)
+	for _, m := range msg3.Messages {
+		if m.ValidatorIndex == 2 {
+			m.PartialSignature = bytes.Repeat([]byte{0xEE}, len(m.PartialSignature))
+		}
+	}
+	err = env.runner.ProcessPostConsensus(context.Background(), env.logger, msg3)
+	require.ErrorIs(t, err, submitErr)
+	require.False(t, isRecoverableReconstructError(err))
+	requireConcluded(t, concluded, dutyOutcomeFailed)
+	require.Empty(t, base.GetBroadcastedRoots())
+
+	// Signer 4's share brings the sync-committee message back to quorum.
+	msg4 := ssvtestingutils.PostConsensusCommitteeMsgForDuty(duty, env.keySetMap, 4)
+	require.NoError(t, env.runner.ProcessPostConsensus(context.Background(), env.logger, msg4))
+	require.True(t, env.runner.HasSubmitted(spectypes.BNRoleSyncCommittee, 2))
+	require.Len(t, base.GetBroadcastedRoots(), 1)
 }
 
 // TestCommitteeRunnerProcessPostConsensus_RecoverableInvalidSigsThenSucceeds is the regression test

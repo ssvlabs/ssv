@@ -122,7 +122,7 @@ func decideSyncCommitteeContributions(
 func TestSyncCommitteeAggregatorProcessConsensusNotesFailureAfterDecision(t *testing.T) {
 	t.Parallel()
 
-	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, protocoltesting.NewTestingBeaconNodeWrapped())
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, protocoltesting.NewTestingBeaconNodeWrapped())
 	runner.signer = failingDomainSigner{BeaconSigner: runner.signer, domain: spectypes.DomainContributionAndProof}
 
 	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
@@ -138,7 +138,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsEachRoot(t *testing.T
 
 	ctx, logger := t.Context(), zap.NewNop()
 	testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
-	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.NoError(t, err)
 	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {
@@ -174,7 +174,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusIgnoresVersion(t *testing.T)
 
 			ctx, logger := t.Context(), zap.NewNop()
 			testBeacon := &syncCommitteeContributionSubmitCaptureBeacon{BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped()}
-			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 			concluded, err := decideSyncCommitteeContributions(t, runner, keySet, version)
 			require.NoError(t, err)
 			for op := spectypes.OperatorID(1); op <= keySet.Threshold; op++ {
@@ -196,7 +196,7 @@ func TestSyncCommitteeAggregatorProcessPostConsensusSubmitsPastARejection(t *tes
 		BeaconNode:      protocoltesting.NewTestingBeaconNodeWrapped(),
 		rejectedSubnets: []uint64{1},
 	}
-	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 	concluded, err := decideSyncCommitteeContributions(t, runner, keySet, spec.DataVersionAltair)
 	require.NoError(t, err)
 	msg := func(op spectypes.OperatorID) *spectypes.PartialSignatureMessages {

@@ -301,8 +301,7 @@ func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event 
 			return nil, nil
 		}
 
-		share, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent, popActive)
-		if err != nil {
+		if _, err := eh.handleValidatorAdded(ctx, txn, validatorAddedEvent, popActive); err != nil {
 			recordEventProcessFailure(ctx, abiEvent.Name)
 
 			var malformedEventError *MalformedEventError
@@ -313,10 +312,6 @@ func (eh *EventHandler) processEvent(ctx context.Context, txn basedb.Txn, event 
 		}
 
 		eventsProcessSuccessCounter.Add(ctx, 1, metric.WithAttributes(eventNameAttribute(abiEvent.Name)))
-
-		if share == nil {
-			return nil, nil
-		}
 
 		return nil, nil
 

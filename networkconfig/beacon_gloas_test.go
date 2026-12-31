@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
@@ -190,4 +191,11 @@ func TestBeacon_ExtendsForkSchedule(t *testing.T) {
 	} {
 		require.False(t, extends, name)
 	}
+}
+
+func TestBeacon_PayloadCutoffs(t *testing.T) {
+	cfg := &Beacon{GenesisTime: time.Unix(1_000, 0), SlotDuration: 12 * time.Second}
+	start := cfg.SlotStartTime(10)
+	require.Equal(t, start.Add(6*time.Second), cfg.PayloadDueCutoff(10))
+	require.Equal(t, start.Add(9*time.Second), cfg.PayloadAttestationCutoff(10))
 }

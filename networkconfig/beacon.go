@@ -69,6 +69,12 @@ func (b *Beacon) slotsDuration(n uint64) (time.Duration, bool) {
 	return time.Duration(n) * b.SlotDuration, true // #nosec G115 -- checked above
 }
 
+// PayloadDueCutoff is the point 50% into the slot (PAYLOAD_DUE) by which a Gloas PTC member must have seen
+// the payload's envelope to attest that the payload is present.
+func (b *Beacon) PayloadDueCutoff(slot phase0.Slot) time.Time {
+	return b.SlotStartTime(slot).Add(b.SlotDuration / 2)
+}
+
 // PayloadAttestationCutoff is the point 75% into the slot (PAYLOAD_ATTESTATION_DUE) at which a
 // Gloas PTC member observes payload presence and runs its attestation.
 func (b *Beacon) PayloadAttestationCutoff(slot phase0.Slot) time.Time {
