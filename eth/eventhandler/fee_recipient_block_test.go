@@ -40,7 +40,7 @@ func processFeeRecipientBlock(ctx context.Context, eh *EventHandler, block execu
 	eventsCh := make(chan executionclient.BlockLogs, 1)
 	eventsCh <- block
 	close(eventsCh)
-	_, _, err := eh.HandleBlockEventsStream(ctx, eventsCh, false)
+	_, _, err := eh.HandleBlockEventsStream(ctx, eventsCh, false, nil)
 	return err
 }
 

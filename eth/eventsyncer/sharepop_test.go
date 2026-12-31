@@ -171,7 +171,7 @@ func TestSyncHistoryGlamsterdamFork(t *testing.T) {
 				keyManager, doppelganger.NoOpHandler{}, opts...)
 			require.NoError(t, err)
 
-			_, err = New(nodeStorage, syncerClient, eh, WithLogger(logger)).SyncHistory(ctx, 0)
+			_, err = New(nodeStorage, syncerClient, eh, WithLogger(logger)).SyncHistory(ctx, 0, false)
 			require.NoError(t, err)
 
 			require.EqualValues(t, 4, syncerClient.logs.Load())
@@ -270,8 +270,8 @@ type logTimestampClient struct {
 	logs, withTimestamp atomic.Int32
 }
 
-func (c *logTimestampClient) FetchHistoricalLogs(ctx context.Context, fromBlock uint64) (<-chan executionclient.BlockLogs, <-chan error, error) {
-	logsCh, errsCh, err := c.ExecutionClient.FetchHistoricalLogs(ctx, fromBlock)
+func (c *logTimestampClient) FetchHistoricalLogs(ctx context.Context, fromBlock uint64, verify bool) (<-chan executionclient.BlockLogs, <-chan error, error) {
+	logsCh, errsCh, err := c.ExecutionClient.FetchHistoricalLogs(ctx, fromBlock, verify)
 	if err != nil {
 		return nil, nil, err
 	}
