@@ -694,9 +694,7 @@ func TestProposalPreparationReconnectLogic_SkipsOnNilProvider(t *testing.T) {
 }
 
 func TestVerifyProposalParent(t *testing.T) {
-	proposal := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra)
-	parentRoot, err := proposal.ParentRoot()
-	require.NoError(t, err)
+	parentRoot := phase0.Root{0xBB}
 
 	tests := []struct {
 		name       string
@@ -720,7 +718,7 @@ func TestVerifyProposalParent(t *testing.T) {
 			}
 
 			before := proposalParentCounts(t, clientAddr)
-			gc.verifyProposalParent(t.Context(), zap.New(core), tt.slot, proposal, clientAddr)
+			gc.verifyProposalParent(t.Context(), zap.New(core), tt.slot, parentRoot, clientAddr)
 			require.Equal(t, tt.counted, countedSince(before, proposalParentCounts(t, clientAddr)))
 
 			if !tt.logged {
@@ -738,6 +736,9 @@ func TestVerifyProposalParent(t *testing.T) {
 // Every beacon node has its own proposal parent counters from the start, and a check counts for the one whose
 // proposal is used.
 func TestGetBeaconBlock_CountsParentCheckPerBeaconNode(t *testing.T) {
+	parentRoot, err := ssvtestingutils.TestingBeaconBlockV(spec.DataVersionElectra).ParentRoot()
+	require.NoError(t, err)
+
 	tests := []struct {
 		name        string
 		beaconNodes int           // only the last one answers
@@ -759,6 +760,7 @@ func TestGetBeaconBlock_CountsParentCheckPerBeaconNode(t *testing.T) {
 			client, err := createClient(t.Context(), strings.Join(urls, ";"), false)
 			require.NoError(t, err)
 			client.proposalSoftTimeout = tt.softTimeout
+			client.headCache.Set(testSlot-1, parentRoot, ttlcache.NoTTL)
 
 			before := make([]map[string]int64, tt.beaconNodes)
 			for i, c := range client.clients {
@@ -772,7 +774,7 @@ func TestGetBeaconBlock_CountsParentCheckPerBeaconNode(t *testing.T) {
 			for i, c := range client.clients {
 				want := map[string]int64{}
 				if i == last {
-					want = map[string]int64{"verify": 1, "cache_miss": 1}
+					want = map[string]int64{"verify": 1, "match": 1}
 				}
 				require.Equal(t, want, countedSince(before[i], proposalParentCounts(t, c.Address())))
 			}
