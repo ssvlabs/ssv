@@ -90,6 +90,8 @@ services:
       - 127.0.0.1:16005:16000
       - 17005:15005
       - 127.0.0.1:18005:16001
+    volumes:
+      - ./data/exporter-node/data:/data
 
   # dev services:
 
