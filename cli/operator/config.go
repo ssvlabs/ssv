@@ -48,9 +48,9 @@ type config struct {
 	KeyStore                     KeyStore                `yaml:"KeyStore"`
 	SSVSigner                    SSVSignerConfig         `yaml:"SSVSigner" env-prefix:"SSV_SIGNER_"`
 	Graffiti                     string                  `yaml:"Graffiti" env:"GRAFFITI" env-description:"Custom graffiti for block proposals"`
-	ProposerDelay                time.Duration           `yaml:"ProposerDelay" env:"PROPOSER_DELAY" env-description:"Duration to wait out before requesting Ethereum block to propose if this Operator is proposer-duty Leader (eg. 300ms). See https://github.com/ssvlabs/ssv/blob/main/docs/MEV_CONSIDERATIONS.md#getting-started-with-mev-configuration for detailed instructions on how to use it."`
+	ProposerDelay                time.Duration           `yaml:"ProposerDelay" env:"PROPOSER_DELAY" env-description:"How long into the slot to wait before requesting the block to propose (eg. 300ms), until the Gloas fork. Every operator waits on every proposal, leader or not, so set the same value across the cluster. See https://github.com/ssvlabs/ssv/blob/main/docs/MEV_CONSIDERATIONS.md#getting-started-with-mev-configuration for detailed instructions on how to use it."`
 	AllowDangerousProposerDelay  bool                    `yaml:"AllowDangerousProposerDelay" env:"ALLOW_DANGEROUS_PROPOSER_DELAY" env-description:"Allow ProposerDelay values higher than 1s (dangerous, may cause missed block proposals)"`
-	ProposerDelayEPBS            time.Duration           `yaml:"ProposerDelayEPBS" env:"PROPOSER_DELAY_EPBS" env-description:"Post-ePBS (Gloas) counterpart of ProposerDelay, applied from the Gloas fork on (ProposerDelay applies before it). Hard-capped at 1s with no dangerous override. Default 0 (opt-in)."`
+	ProposerDelayEPBS            time.Duration           `yaml:"ProposerDelayEPBS" env:"PROPOSER_DELAY_EPBS" env-description:"Post-ePBS (Gloas) counterpart of ProposerDelay, applied from the Gloas fork on (ProposerDelay applies before it). Recommended up to 500ms: the node warns above that, and refuses to start above 1s with no override. Default 0 (opt-in). See https://github.com/ssvlabs/ssv/blob/main/docs/MEV_CONSIDERATIONS.md#from-the-gloas-fork-on-proposerdelayepbs for how to pick a value."`
 	Builders                     gloas.BuilderConfig     `yaml:"Builders" env-description:"Gloas (ePBS) direct-builder connections (opt-in overlay, YAML only). Entries must be configured identically across all operators of every shared committee, except URLs, whose hostnames may differ only if AuthData is set explicitly; see docs/EXTERNAL_BUILDERS.md"`
 	OperatorPrivateKey           string                  `yaml:"OperatorPrivateKey" env:"OPERATOR_KEY" env-description:"Operator private key for contract event decryption"`
 	MetricsAPIPort               int                     `yaml:"MetricsAPIPort" env:"METRICS_API_PORT" env-description:"Port for metrics API server"`
@@ -69,10 +69,15 @@ type config struct {
 	LegacyProposerRoundTimeout bool `yaml:"LegacyProposerRoundTimeout" env:"LEGACY_PROPOSER_ROUND_TIMEOUT" env-description:"Restores the pre-SIP-102 2s proposer QBFT round budget instead of the SIP-102 1.5s one. Default false. This is a committee-wide protocol parameter, not a local performance knob: configure it identically across all operators of every shared committee. A rollback only takes effect once at most f operators of a committee still run the SIP-102 budget."`
 }
 
-// maxSafeProposerDelay is the largest ProposerDelay considered safe. Above this, the
-// worst-case 2-round QBFT scenario risks missing the slot, so the operator must explicitly
-// acknowledge the risk via AllowDangerousProposerDelay.
+// maxSafeProposerDelay caps both proposer delays: ProposerDelay may exceed it only with
+// AllowDangerousProposerDelay, ProposerDelayEPBS never. It is a backstop, not a recommendation:
+// docs/MEV_CONSIDERATIONS.md recommends lower values.
 const maxSafeProposerDelay = 1000 * time.Millisecond
+
+// maxRecommendedProposerDelayEPBS is the largest ProposerDelayEPBS that doesn't log a warning. Consensus should
+// start by ~1.3s into a Gloas slot, so a longer delay leaves the beacon node less than ~0.8s to return a block
+// (see docs/MEV_CONSIDERATIONS.md).
+const maxRecommendedProposerDelayEPBS = 500 * time.Millisecond
 
 // nodeMode is the resolved operating mode of the node, derived once from ExporterOptions by
 // resolveAndValidate so startup can dispatch on a typed value instead of re-deriving the mode
@@ -161,7 +166,7 @@ func (c *config) resolveAndValidate(logger *zap.Logger) (resolved, error) {
 	}
 	if c.ProposerDelay > maxSafeProposerDelay {
 		// Reachable only after validateProposerDelay passed, i.e. AllowDangerousProposerDelay is set.
-		logger.Warn("Using dangerous ProposerDelay value that may cause missed block proposals",
+		logger.Warn("using dangerous ProposerDelay value that may cause missed block proposals",
 			zap.Duration("proposer_delay", c.ProposerDelay),
 			zap.Duration("max_safe_proposer_delay", maxSafeProposerDelay))
 	}
@@ -171,6 +176,11 @@ func (c *config) resolveAndValidate(logger *zap.Logger) (resolved, error) {
 	if c.ProposerDelayEPBS > maxSafeProposerDelay {
 		return resolved{}, fmt.Errorf("ProposerDelayEPBS value %v exceeds maximum safe delay of %v (no override is available for the post-ePBS delay)",
 			c.ProposerDelayEPBS, maxSafeProposerDelay)
+	}
+	if c.ProposerDelayEPBS > maxRecommendedProposerDelayEPBS {
+		logger.Warn("high ProposerDelayEPBS may cause missed block proposals unless the beacon node returns blocks quickly (see docs/MEV_CONSIDERATIONS.md)",
+			zap.Duration("proposer_delay_epbs", c.ProposerDelayEPBS),
+			zap.Duration("max_recommended_proposer_delay_epbs", maxRecommendedProposerDelayEPBS))
 	}
 
 	if c.LegacyProposerRoundTimeout {

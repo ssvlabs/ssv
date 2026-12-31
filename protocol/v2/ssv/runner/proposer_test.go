@@ -1483,6 +1483,27 @@ func TestProposerRunnerGloasProposalInput(t *testing.T) {
 		_, err := runner.gloasProposalInput(ctx, logger, gloasProposerDuty(slot), []byte("randao"), nil)
 		require.ErrorContains(t, err, "without its payload")
 	})
+
+	// docs/MEV_CONSIDERATIONS.md tells operators to tune ProposerDelayEPBS by this line and its timing fields.
+	t.Run("logs its timing", func(t *testing.T) {
+		beacon := newProposerTestBeacon(nil)
+		beacon.getGloasBlock = gloasExternalBuildProposal(slot).Block
+		cfg := gloasTestConfig(slot) // the slot started 1s ago
+		runner, _, _ := newProposerRunnerForTest(t, beacon, &stubDoppelganger{canSign: true}, 0, cfg)
+		runner.proposerDelayEPBS = 300 * time.Millisecond
+
+		core, logs := observer.New(zapcore.InfoLevel)
+		_, err := runner.gloasProposalInput(ctx, zap.New(core), gloasProposerDuty(slot), []byte("randao"), nil)
+		require.NoError(t, err)
+
+		lines := logs.FilterMessageSnippet("got gloas beacon block proposal").All()
+		require.Len(t, lines, 1)
+		timing := lines[0].ContextMap()
+		require.Equal(t, 300*time.Millisecond, timing["proposer_delay"])
+		require.Contains(t, timing, "took")
+		require.GreaterOrEqual(t, timing["time_into_slot"], time.Second)
+		require.Less(t, timing["time_into_slot"], cfg.SlotDuration)
+	})
 }
 
 // currentFeeRecipients answers GetFeeRecipient for the validators it holds.
