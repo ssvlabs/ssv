@@ -7,7 +7,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ssvlabs/ssv/networkconfig"
+	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/operator/slotticker"
+	"github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
 //go:generate go tool -modfile=../../tool.mod mockgen -package=duties -destination=./base_handler_mock.go -source=./base_handler.go
@@ -69,6 +71,20 @@ func (h *baseHandler) Setup(ctx context.Context, opts SetupOptions) {
 func (h *baseHandler) warnMisalignedSlotAndDuty(dutyType string) {
 	h.logger.Debug("current slot and duty slot are not aligned, "+
 		"assuming diff caused by a time drift - ignoring and executing duty", zap.String("type", dutyType))
+}
+
+// canParticipate reports whether the validator's participation delay, if it has one, is over.
+func (h *baseHandler) canParticipate(share *types.SSVShare, currentSlot phase0.Slot) bool {
+	minEpoch, currentEpoch := share.MinParticipationEpoch(), h.netCfg.EstimatedEpochAtSlot(currentSlot)
+	if minEpoch > currentEpoch {
+		h.logger.Debug("validator not yet participating",
+			fields.Validator(share.ValidatorPubKey[:]),
+			zap.Uint64("min_participation_epoch", uint64(minEpoch)),
+			zap.Uint64("current_epoch", uint64(currentEpoch)),
+		)
+		return false
+	}
+	return true
 }
 
 func (h *baseHandler) HandleInitialDuties(context.Context) {

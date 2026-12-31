@@ -320,6 +320,10 @@ func (km *LocalKeyManager) BumpSlashingProtection(pubKey phase0.BLSPubKey) error
 	return km.slashingProtector.BumpSlashingProtection(pubKey)
 }
 
+func (km *LocalKeyManager) AttestedAfter(pubKey phase0.BLSPubKey, epoch phase0.Epoch) (bool, error) {
+	return km.slashingProtector.AttestedAfter(pubKey, epoch)
+}
+
 func (km *LocalKeyManager) RetrieveHighestAttestation(pubKey phase0.BLSPubKey) (*phase0.AttestationData, bool, error) {
 	return km.slashingProtector.RetrieveHighestAttestation(pubKey)
 }
@@ -340,6 +344,19 @@ func (km *LocalKeyManager) AddShare(
 	encryptedPrivKey []byte,
 	pubKey phase0.BLSPubKey,
 ) error {
+	return km.addShare(encryptedPrivKey, pubKey, true)
+}
+
+// RestoreShare is AddShare without the bump (see KeyManager.RestoreShare).
+func (km *LocalKeyManager) RestoreShare(
+	_ context.Context,
+	encryptedPrivKey []byte,
+	pubKey phase0.BLSPubKey,
+) error {
+	return km.addShare(encryptedPrivKey, pubKey, false)
+}
+
+func (km *LocalKeyManager) addShare(encryptedPrivKey []byte, pubKey phase0.BLSPubKey, bump bool) error {
 	km.walletLock.Lock()
 	defer km.walletLock.Unlock()
 
@@ -361,10 +378,12 @@ func (km *LocalKeyManager) AddShare(
 		return ssvsigner.ShareDecryptionError{Err: errors.New("share private key does not match public key")}
 	}
 
-	// Bump through the protector: the walletLock held here already excludes signing, and
-	// km.BumpSlashingProtection would take it again and deadlock.
-	if err := km.slashingProtector.BumpSlashingProtection(pubKey); err != nil {
-		return fmt.Errorf("could not bump slashing protection: %w", err)
+	if bump {
+		// Bump through the protector: the walletLock held here already excludes signing, and
+		// km.BumpSlashingProtection would take it again and deadlock.
+		if err := km.slashingProtector.BumpSlashingProtection(pubKey); err != nil {
+			return fmt.Errorf("could not bump slashing protection: %w", err)
+		}
 	}
 
 	acc, err := km.wallet.AccountByPublicKey(hex.EncodeToString(pubKey[:]))

@@ -69,6 +69,9 @@ func TestDropMovedRegistry(t *testing.T) {
 					if tt.config != nil {
 						require.NoError(t, nodeStorage.SaveConfig(nil, tt.config))
 					}
+					// The registry was dropped once before, at a block that the storage keeps.
+					seedRegistry(t, nodeStorage)
+					require.NoError(t, nodeStorage.DropRegistryData())
 					seedRegistry(t, nodeStorage)
 
 					completed := false
@@ -94,6 +97,9 @@ func TestDropMovedRegistry(t *testing.T) {
 					_, found, err = nodeStorage.GetLastProcessedBlock(nil)
 					require.NoError(t, err)
 					require.Equal(t, !tt.wantDropped, found, "last processed block kept")
+					_, found, err = nodeStorage.RegistryDroppedAtBlock(nil)
+					require.NoError(t, err)
+					require.Equal(t, !tt.wantDropped, found, "block of a drop kept, though the new contract's events are all new")
 
 					config, found, err := nodeStorage.GetConfig(nil)
 					require.NoError(t, err)

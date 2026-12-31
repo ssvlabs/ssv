@@ -15,7 +15,6 @@ import (
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/observability/utils"
 	"github.com/ssvlabs/ssv/operator/duties/dutystore"
-	"github.com/ssvlabs/ssv/protocol/v2/types"
 )
 
 type committeeDutiesMap map[spectypes.CommitteeID]*committeeDuty
@@ -280,7 +279,7 @@ func (h *CommitteeHandler) shouldExecuteAtt(duty *eth2apiv1.AttesterDuty, epoch 
 
 	currentSlot := h.netCfg.EstimatedCurrentSlot()
 
-	if participates := h.canParticipate(share, currentSlot); !participates {
+	if !h.canParticipate(share, currentSlot) {
 		return false
 	}
 
@@ -315,19 +314,4 @@ func (h *CommitteeHandler) shouldExecuteSync(duty *eth2apiv1.SyncCommitteeDuty, 
 	}
 
 	return false
-}
-
-func (h *CommitteeHandler) canParticipate(share *types.SSVShare, currentSlot phase0.Slot) bool {
-	currentEpoch := h.netCfg.EstimatedEpochAtSlot(currentSlot)
-
-	if share.MinParticipationEpoch() > currentEpoch {
-		h.logger.Debug("validator not yet participating",
-			fields.Validator(share.ValidatorPubKey[:]),
-			zap.Uint64("min_participation_epoch", uint64(share.MinParticipationEpoch())),
-			zap.Uint64("current_epoch", uint64(currentEpoch)),
-		)
-		return false
-	}
-
-	return true
 }

@@ -58,11 +58,13 @@ type SSVShare struct {
 	// alanCommitteeSubnet is a cached value for committee subnet (Alan fork) so we don't recompute it every time.
 	alanCommitteeSubnet atomic.Pointer[uint64]
 
-	// minParticipationEpoch is the epoch at which the validator can start participating.
-	// This is set on registration and on every reactivation, as well as on DB-resync.
+	// minParticipationEpoch is the first epoch in which the validator can attest and aggregate, set when a
+	// registration or reactivation bumps its slashing protection. It is atomic because a reactivation sets it
+	// while duty handlers read it.
 	//
-	// TODO: this is not persistent yet, so we should assume zero values are already participating for now.
-	minParticipationEpoch phase0.Epoch
+	// It isn't stored, so a restart resets it to zero. Slashing protection then still refuses the validator, and
+	// the committee runner leaves it out.
+	minParticipationEpoch atomic.Uint64
 }
 
 // BelongsToOperator checks whether the share belongs to operator.
@@ -169,11 +171,11 @@ func (s *SSVShare) isSyncCommitteeEligible(beaconCfg *networkconfig.Beacon, epoc
 }
 
 func (s *SSVShare) SetMinParticipationEpoch(epoch phase0.Epoch) {
-	s.minParticipationEpoch = epoch
+	s.minParticipationEpoch.Store(uint64(epoch))
 }
 
 func (s *SSVShare) MinParticipationEpoch() phase0.Epoch {
-	return s.minParticipationEpoch
+	return phase0.Epoch(s.minParticipationEpoch.Load())
 }
 
 // CommitteeID safely retrieves or computes the CommitteeID.
