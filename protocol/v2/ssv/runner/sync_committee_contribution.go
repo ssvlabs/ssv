@@ -280,7 +280,7 @@ func (r *SyncCommitteeAggregatorRunner) ProcessConsensus(ctx context.Context, lo
 			spectypes.DomainContributionAndProof,
 		)
 		if err != nil {
-			return fmt.Errorf("failed to sign aggregate and proof: %w", err)
+			return fmt.Errorf("failed to sign contribution and proof: %w", err)
 		}
 
 		msgs = append(msgs, signed)
