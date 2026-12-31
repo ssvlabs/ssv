@@ -259,9 +259,12 @@ func validateNoDuplicateAggregatorCommittee(cd *spectypes.AggregatorCommitteeCon
 
 // CutoffFeeRecipientProvider gives one validator's fee recipient as it stood at a cutoff, a Unix timestamp:
 // FeeRecipientAddressUpdated events in later execution blocks don't count (SIP #94 §5). The proposer preferences
-// sign it, and the proposer value check requires external bids to pay it. GetFeeRecipientAt fails with
-// registrystorage.ErrFeeRecipientEventsNotCovered until the contract events are processed past the cutoff, and
-// with registrystorage.ErrFeeRecipientUnknown for a cutoff before a rebuilt history's first change.
+// sign it, the proposer value check requires external bids to pay it, and the proposer runner expects a self-built
+// payload to pay it or the current one.
+//
+// GetFeeRecipientAt fails with registrystorage.ErrFeeRecipientEventsNotCovered until the contract events are
+// processed past the cutoff, and with registrystorage.ErrFeeRecipientUnknown for a cutoff before a rebuilt history's
+// first change.
 type CutoffFeeRecipientProvider interface {
 	GetFeeRecipientAt(cutoff uint64) (bellatrix.ExecutionAddress, error)
 }
@@ -337,8 +340,11 @@ func (v *proposerChecker) CheckValue(value []byte) error {
 // (SIP #94 §4): the builder pays bid.value to bid.fee_recipient, which builders take from the preferences. Like the
 // preferences, it reads the owner's fee recipient as of the proposal epoch's cutoff, so every operator expects the
 // same address and a change after the cutoff doesn't turn away bids made for the slot. With no provider, or a failed
-// lookup, the bid is rejected. A self-build bid pays nothing (its value must be 0), so it isn't checked. Every
-// rejection wraps ErrBidFeeRecipient.
+// lookup, the bid is rejected. Every rejection wraps ErrBidFeeRecipient.
+//
+// A self-build isn't checked: its bid pays nothing (bid.value must be 0). The fees go to its payload's fee recipient,
+// and the consensus value carries only the payload's root, so the operator that built the payload checks that one (see
+// the proposer runner's checkSelfBuildFeeRecipient).
 func (v *proposerChecker) checkBidFeeRecipient(proposal *gloas.GloasProposalData) error {
 	if proposal.SelfBuild() {
 		return nil

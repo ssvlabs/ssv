@@ -186,7 +186,7 @@ type GoClient struct {
 	// proposalSoftTimeout is the collection period during which we gather proposals
 	// from multiple beacon nodes to select the best one. After this timeout, we return
 	// the best proposal seen so far, or wait for the first valid proposal if none
-	// received yet. The parent context (duty deadline) serves as the hard timeout.
+	// received yet. That wait has no hard timeout (see getProposalParallel).
 	proposalSoftTimeout time.Duration
 
 	// blockRootToSlotCache is used for attestation data scoring. When multiple Consensus clients are used,

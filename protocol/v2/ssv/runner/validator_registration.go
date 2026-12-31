@@ -464,7 +464,7 @@ type validatorRegistration struct {
 	new bool
 }
 
-// feeRecipientProvider is used by the runner to get fee recipients for validators
+// feeRecipientProvider gives a validator's current fee recipient.
 type feeRecipientProvider interface {
 	GetFeeRecipient(validatorPK spectypes.ValidatorPK) (bellatrix.ExecutionAddress, error)
 }
