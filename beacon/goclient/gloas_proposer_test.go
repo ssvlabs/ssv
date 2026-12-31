@@ -3,13 +3,16 @@ package goclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/stretchr/testify/require"
@@ -478,7 +481,7 @@ func TestSubmitGloasBeaconBlock(t *testing.T) {
 
 			require.NoError(t, client.SubmitGloasBeaconBlock(t.Context(), block, builderURL))
 
-			require.Equal(t, 1, failing.requestCount())
+			waitForRequests(t, accepting[0], failing, accepting[1])
 			for _, node := range accepting {
 				req, body := node.lastRequest(t)
 				require.Equal(t, http.MethodPost, req.Method)
@@ -489,6 +492,111 @@ func TestSubmitGloasBeaconBlock(t *testing.T) {
 				require.Equal(t, builderURL, req.Header.Get("Eth-Builder-Url"))
 				require.Equal(t, want, body)
 			}
+		})
+	}
+}
+
+// blockNode is a beacon node that answers a block submit with err after a delay, if the request lasts that long.
+type blockNode struct {
+	addressedClient
+	delay time.Duration
+	err   error
+	asked int
+	ended error // how the request ended
+}
+
+func (n *blockNode) SubmitProposal(ctx context.Context, _ *api.SubmitProposalOpts) error {
+	n.asked++
+	select {
+	case <-time.After(n.delay):
+		n.ended = n.err
+	case <-ctx.Done():
+		n.ended = ctx.Err()
+	}
+	return n.ended
+}
+
+// Once a beacon node has accepted the block, the others have blockSubmitGrace to answer, so one that hangs
+// doesn't hold up the §6 reveal. A slow node still gets the block, as its request goes on after that. Each node
+// is asked once.
+func TestSubmitGloasBeaconBlockSlowNodes(t *testing.T) {
+	const (
+		commonTimeout = 2 * time.Second
+		hang          = time.Hour
+	)
+	refused := errors.New("refused")
+	alreadyKnown := &api.Error{StatusCode: http.StatusInternalServerError, Data: []byte("BLOCK_ERROR_ALREADY_KNOWN")}
+	for _, tt := range []struct {
+		name     string
+		nodes    []*blockNode
+		shutdown time.Duration // when the caller's context is canceled, if it is
+		took     time.Duration
+		err      error
+		ended    []error
+	}{
+		{
+			name:  "every node answers",
+			nodes: []*blockNode{{delay: 100 * time.Millisecond}, {delay: 300 * time.Millisecond, err: refused}},
+			took:  300 * time.Millisecond,
+			ended: []error{nil, refused},
+		},
+		{
+			name:  "one is slow",
+			nodes: []*blockNode{{delay: 100 * time.Millisecond}, {delay: 900 * time.Millisecond}},
+			took:  100*time.Millisecond + blockSubmitGrace,
+			ended: []error{nil, nil},
+		},
+		{
+			name:  "one hangs",
+			nodes: []*blockNode{{delay: hang}, {delay: 100 * time.Millisecond}, {delay: 300 * time.Millisecond}},
+			took:  100*time.Millisecond + blockSubmitGrace,
+			ended: []error{context.DeadlineExceeded, nil, nil},
+		},
+		{
+			name:  "one hangs, the other knows the block",
+			nodes: []*blockNode{{delay: hang}, {delay: 100 * time.Millisecond, err: alreadyKnown}},
+			took:  100*time.Millisecond + blockSubmitGrace,
+			ended: []error{context.DeadlineExceeded, alreadyKnown},
+		},
+		{
+			name:  "one hangs, the other refuses",
+			nodes: []*blockNode{{delay: hang}, {delay: 100 * time.Millisecond, err: refused}},
+			took:  commonTimeout,
+			err:   refused,
+			ended: []error{context.DeadlineExceeded, refused},
+		},
+		{
+			name:     "shut down",
+			nodes:    []*blockNode{{delay: 100 * time.Millisecond}, {delay: hang}},
+			shutdown: 300 * time.Millisecond,
+			took:     300 * time.Millisecond,
+			ended:    []error{nil, context.Canceled},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				gc := &GoClient{log: zap.NewNop(), commonTimeout: commonTimeout}
+				for _, node := range tt.nodes {
+					gc.clients = append(gc.clients, node)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.shutdown > 0 {
+					time.AfterFunc(tt.shutdown, cancel)
+				}
+
+				err := gc.SubmitGloasBeaconBlock(ctx, &gloas.SignedBeaconBlock{}, "")
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, tt.took, time.Since(start))
+
+				time.Sleep(commonTimeout) // by then every request has ended
+				synctest.Wait()
+				for i, node := range tt.nodes {
+					require.ErrorIs(t, node.ended, tt.ended[i], "node %d", i)
+					require.Equal(t, 1, node.asked, "node %d", i)
+				}
+			})
 		})
 	}
 }

@@ -9,10 +9,10 @@ import (
 
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	registrystorage "github.com/ssvlabs/ssv/registry/storage"
-	"github.com/ssvlabs/ssv/storage/basedb"
 )
 
-func (eh *EventHandler) validateOperators(txn basedb.Txn, operators []uint64) error {
+// validateOperators checks that operators has a valid committee size and no duplicates.
+func validateOperators(operators []uint64) error {
 	operatorCount := len(operators)
 
 	if operatorCount > ssvtypes.MaxCommitteeSize {
@@ -33,15 +33,6 @@ func (eh *EventHandler) validateOperators(txn basedb.Txn, operators []uint64) er
 			return fmt.Errorf("duplicated operator ID (%d)", operatorID)
 		}
 		seenOperators[operatorID] = struct{}{}
-	}
-
-	exist, err := eh.nodeStorage.OperatorsExist(txn, operators)
-	if err != nil {
-		return fmt.Errorf("storage: %w", err)
-	}
-
-	if !exist {
-		return fmt.Errorf("not all operators exist")
 	}
 
 	return nil

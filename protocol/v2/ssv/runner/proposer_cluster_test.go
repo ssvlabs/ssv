@@ -57,6 +57,7 @@ type clusterBeacon struct {
 	mu          sync.Mutex
 	blocks      []*gloas.SignedBeaconBlock
 	envelopes   []*gloas.SignedExecutionPayloadEnvelopeContents
+	retryUntil  time.Time // the last envelope submit's
 	blockErr    error
 	blockDelay  time.Duration // how long the block submit takes, on the bubble's clock
 	envelopeErr error
@@ -74,10 +75,11 @@ func (b *clusterBeacon) SubmitGloasBeaconBlock(_ context.Context, block *gloas.S
 	return b.blockErr
 }
 
-func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents) error {
+func (b *clusterBeacon) SubmitExecutionPayloadEnvelope(_ context.Context, contents *gloas.SignedExecutionPayloadEnvelopeContents, retryUntil time.Time) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.envelopes = append(b.envelopes, contents)
+	b.retryUntil = retryUntil
 	return b.envelopeErr
 }
 
@@ -715,9 +717,9 @@ func TestProposerClusterGloasEnvelopeBuilderWithoutQuorum(t *testing.T) {
 	})
 }
 
-// When the builder's beacon node refuses the envelope, the builder reports it, and no other operator
-// publishes in its place: they hold no payload. The block is submitted by all, and the duty's outcome is
-// the block's.
+// The builder has its beacon client retry a refused envelope until the payload is due, 50% into the slot. When
+// that fails, the builder reports it and releases the payload, and no other operator publishes in its place:
+// they hold no payload. The block is submitted by all, and the duty's outcome is the block's.
 func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		const builder = spectypes.OperatorID(4)
@@ -730,6 +732,8 @@ func TestProposerClusterGloasEnvelopeBuilderPublishFails(t *testing.T) {
 
 		b := cluster.op(builder)
 		require.Len(t, b.beacon.envelopes, 1, "the builder tried to publish, once")
+		require.Equal(t, cluster.cfg.SlotStartTime(clusterSlot).Add(cluster.cfg.SlotDuration/2), b.beacon.retryUntil)
+		require.Nil(t, b.runner.gloasDuty.producedEnvelope, "the reveal data is released")
 		require.True(t, b.runner.State.Succeeded, "the duty's outcome is the block's")
 		require.Len(t, b.beacon.blocks, 1)
 		failures := b.postFailures(t)
@@ -817,9 +821,9 @@ func TestProposerClusterGloasEnvelopeProducedEnvelopeDisagreesWithBlock(t *testi
 
 // Mixed topology: operators 1 and 2 share a beacon node, 3 and 4 have their own. When the shared node's
 // block is decided, both operators on it hold the payload and both publish it to that node, which receives
-// it twice (a beacon node answers the repeat as already known, which the client counts as success; that
-// mapping is the client's and is not exercised here). Neither duty fails. When an operator with its own node
-// is decided, only that operator publishes.
+// it twice (the beacon client counts an already-known answer as success, see
+// TestSubmitExecutionPayloadEnvelopeRejections in beacon/goclient). Neither duty fails. When an operator with
+// its own node is decided, only that operator publishes.
 func TestProposerClusterGloasEnvelopeSharedBeaconNode(t *testing.T) {
 	t.Parallel()
 

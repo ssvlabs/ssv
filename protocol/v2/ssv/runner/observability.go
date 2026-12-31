@@ -206,7 +206,7 @@ func recordProposalBuildSource(ctx context.Context, source proposalBuildSource) 
 }
 
 // recordEnvelopeBuildMatch counts a threshold-signed §6 envelope by whether this operator's produced
-// envelope is the one the decided value commits to ("self") or not ("other"). Only the matching operator
+// envelope is the one the decided value commits to ("self") or not ("other"). Only a matching operator
 // holds the full payload bytes and publishes, so per operator an "other" share is expected and benign —
 // the signal is cluster-wide: a signed envelope no operator matched is a reveal miss (the cluster decided
 // a payload_root nobody can publish the payload for), which this makes countable instead of inferable only
@@ -221,15 +221,15 @@ func recordEnvelopeBuildMatch(ctx context.Context, self bool) {
 	envelopeBuildMatchCounter.Add(ctx, 1, metric.WithAttributes(observability.EnvelopeBuildMatchAttribute(match)))
 }
 
-// recordEnvelopePublish counts the builder operator's §6 envelope publish by outcome. It is kept apart from
-// the proposer's submission metrics: the block and the envelope are two publishes of one duty, and a
-// reveal that fails after the block landed is its own signal.
+// recordEnvelopePublish counts the builder operator's §6 envelope publish by its final outcome: a refusal that
+// a retry makes good is no failure. It is kept apart from the proposer's submission metrics: the block and the
+// envelope are two publishes of one duty, and a reveal that fails after the block landed is its own signal.
 func recordEnvelopePublish(ctx context.Context, success bool) {
 	envelopePublishCounter.Add(ctx, 1, metric.WithAttributes(observability.SubmitOutcomeAttribute(success)))
 }
 
 // recordEnvelopeRevealMiss counts a self-built payload whose reveal the builder operator didn't attempt before
-// the slot ended (watchEnvelopeReveal). Attempts count under recordEnvelopePublish.
+// the slot ended (watchEnvelopeReveal). An attempted reveal counts under recordEnvelopePublish.
 func recordEnvelopeRevealMiss(ctx context.Context) {
 	envelopeRevealMissCounter.Add(ctx, 1)
 }

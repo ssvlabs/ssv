@@ -770,7 +770,8 @@ func buildDoppelganger(
 
 // logGlamsterdamFork logs the SSV Glamsterdam fork schedule at boot and warns if it doesn't match the
 // beacon node's Gloas fork: they are meant to coincide but are configured separately. A mismatch isn't
-// an error, since the SSV rules don't depend on Gloas.
+// an error, since the SSV rules don't depend on Gloas. Devnet tooling greps "glamsterdam fork scheduled",
+// so that line keeps its message and its epoch and chain_id fields.
 func logGlamsterdamFork(logger *zap.Logger, networkConfig *networkconfig.Network) {
 	fork := networkConfig.SSV.Forks.Glamsterdam
 	gloasEpoch, _ := networkConfig.GloasForkEpoch()

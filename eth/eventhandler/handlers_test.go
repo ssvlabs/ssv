@@ -3,6 +3,7 @@ package eventhandler
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/ssvlabs/ssv/eth/contract"
 	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/observability/log/fields"
+	operatorstorage "github.com/ssvlabs/ssv/operator/storage"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 	"github.com/ssvlabs/ssv/protocol/v2/types/ssvtestingutils"
@@ -33,6 +35,40 @@ import (
 	"github.com/ssvlabs/ssv/storage/basedb"
 	"github.com/ssvlabs/ssv/utils/threshold"
 )
+
+// TestHandleValidatorAddedOperatorLookupFailureIsNotMalformed checks that a failed operator lookup is neither
+// returned nor logged as a malformed event, so that event sync stops at the block instead of skipping the
+// registration.
+func TestHandleValidatorAddedOperatorLookupFailureIsNotMalformed(t *testing.T) {
+	ctx := context.Background()
+	eh, ops, _ := setupValidatorAddedTest(t, ctx)
+	logCore, logs := observer.New(zap.DebugLevel)
+	eh.logger = zap.New(logCore)
+	lookupErr := errors.New("lookup failed")
+	eh.nodeStorage = failingOperatorLookup{Storage: eh.nodeStorage, err: lookupErr}
+
+	vd, err := createNewValidator(ops)
+	require.NoError(t, err)
+	event := validatorAddedEvent(t, vd, ops, testAddr, 0)
+
+	txn := eh.nodeStorage.Begin()
+	defer txn.Discard()
+	_, err = handleValidatorAddedInBlock(ctx, eh, txn, event)
+	require.ErrorIs(t, err, lookupErr)
+	var malformed *MalformedEventError
+	require.NotErrorAs(t, err, &malformed)
+	require.Zero(t, logs.FilterMessageSnippet("malformed event").Len(), "nothing may be logged as malformed")
+}
+
+// failingOperatorLookup is node storage whose operator lookups fail with err.
+type failingOperatorLookup struct {
+	operatorstorage.Storage
+	err error
+}
+
+func (s failingOperatorLookup) OperatorsExist(basedb.Reader, []spectypes.OperatorID) (bool, error) {
+	return false, s.err
+}
 
 // TestHandleValidatorAddedUndecryptableShareIsMalformed drives the real handleValidatorAdded ->
 // handleShareCreation -> LocalKeyManager.AddShare path with an event that has a valid owner/nonce
@@ -73,7 +109,7 @@ func TestHandleValidatorAddedUndecryptableShareIsMalformed(t *testing.T) {
 	require.ErrorAs(t, err, &malformed,
 		"an undecryptable share must be classified as a malformed (skippable) event, not a fatal error")
 	// Pin the origin to the share-decryption branch, not one of the other MalformedEventError
-	// returns (signature, operator lookup, share length, ...).
+	// returns (signature, unknown operator, share length, ...).
 	var decErr ssvsigner.ShareDecryptionError
 	require.ErrorAs(t, err, &decErr, "the malformed event must originate from a ShareDecryptionError")
 }
@@ -139,28 +175,13 @@ func TestHandleValidatorAddedOwnShareMismatchIsMalformed(t *testing.T) {
 // share save, and the owner's nonce must still advance.
 func TestHandleValidatorAddedInconsistentSharesIsMalformed(t *testing.T) {
 	ctx := context.Background()
-	eh, ops, operatorIDs := setupValidatorAddedTest(t, ctx)
+	eh, ops, _ := setupValidatorAddedTest(t, ctx)
 
-	// The shares are a split of one validator key.
 	splitValidator, err := createNewValidator(ops)
 	require.NoError(t, err)
 	const nonce = 0
-	sharesData, err := generateSharesData(splitValidator, ops, testAddr, nonce)
-	require.NoError(t, err)
-
-	// The event declares a different validator key. Replace the signature prefix with its signature
-	// over owner:nonce, so that only the share public keys are inconsistent with it.
-	declaredValidator := &bls.SecretKey{}
-	declaredValidator.SetByCSPRNG()
-	msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", testAddr.String(), nonce)))
-	copy(sharesData[:phase0.SignatureLength], declaredValidator.Sign(string(msgHash)).Serialize())
-
-	event := &contract.ContractValidatorAdded{
-		Owner:       testAddr,
-		OperatorIds: operatorIDs,
-		PublicKey:   declaredValidator.GetPublicKey().Serialize(),
-		Shares:      sharesData,
-	}
+	event := validatorAddedEvent(t, splitValidator, ops, testAddr, nonce)
+	declareAnotherKey(event, nonce)
 
 	txn := eh.nodeStorage.Begin()
 	defer txn.Discard()
@@ -774,7 +795,7 @@ func TestHandleClusterReactivatedShareKeyInUse(t *testing.T) {
 }
 
 // setupValidatorAddedTest returns an event handler running as ops[0] of four new operators, all four
-// registered as validateOperators requires, and their IDs. The event handler has its own copy of the test
+// registered as handleValidatorAdded requires, and their IDs. The event handler has its own copy of the test
 // beacon config, so that advanceEpochs can move its clock.
 func setupValidatorAddedTest(t *testing.T, ctx context.Context) (*EventHandler, []*testOperator, []uint64) {
 	t.Helper()
@@ -832,6 +853,16 @@ func validatorAddedEvent(t *testing.T, vd *testValidatorData, ops []*testOperato
 	}
 }
 
+// declareAnotherKey replaces event's validator key with a fresh one and re-signs the registration at nonce with
+// it. The shares still split the old key.
+func declareAnotherKey(event *contract.ContractValidatorAdded, nonce int) {
+	declared := &bls.SecretKey{}
+	declared.SetByCSPRNG()
+	event.PublicKey = declared.GetPublicKey().Serialize()
+	msgHash := crypto.Keccak256([]byte(fmt.Sprintf("%s:%d", event.Owner.String(), nonce)))
+	copy(event.Shares[:phase0.SignatureLength], declared.Sign(string(msgHash)).Serialize())
+}
+
 // storeShare saves the share that owner's registration of vd on ops creates, without handleValidatorAdded's
 // checks and key import.
 func storeShare(t *testing.T, eh *EventHandler, txn basedb.Txn, vd *testValidatorData, ops []*testOperator, owner ethcommon.Address) {
@@ -854,14 +885,8 @@ func newValidatorsSharingShareKey(t *testing.T, ops []*testOperator, firstAt, se
 	threshold.Init()
 
 	split := func(poly []bls.SecretKey) *testValidatorData {
-		vd := &testValidatorData{masterKey: &poly[0], masterPubKey: poly[0].GetPublicKey()}
-		for _, op := range ops {
-			var opID bls.ID
-			require.NoError(t, opID.SetDecString(strconv.FormatUint(op.id, 10)))
-			sec := &bls.SecretKey{}
-			require.NoError(t, sec.Set(poly, &opID))
-			vd.operatorsShares = append(vd.operatorsShares, &testShare{opId: op.id, sec: sec, pub: sec.GetPublicKey()})
-		}
+		vd, err := splitByPolynomial(poly, ops)
+		require.NoError(t, err)
 		return vd
 	}
 

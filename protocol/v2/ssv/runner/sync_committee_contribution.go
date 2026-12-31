@@ -20,6 +20,7 @@ import (
 
 	"github.com/ssvlabs/ssv/ssvsigner/ekm"
 
+	"github.com/ssvlabs/ssv/networkconfig"
 	"github.com/ssvlabs/ssv/observability"
 	"github.com/ssvlabs/ssv/observability/log/fields"
 	"github.com/ssvlabs/ssv/protocol/v2/blockchain/beacon"
@@ -191,6 +192,11 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPreConsensus(ctx context.Context,
 	contributions, ver, err := r.GetBeaconNode().GetSyncCommitteeContribution(ctx, duty.DutySlot(), selectionProofs, subnets)
 	if err != nil {
 		return fmt.Errorf("could not get sync committee contribution: %w", err)
+	}
+	// At Gloas slots the value's Version is Gloas, whatever the beacon node names, while the contributions keep
+	// their Altair encoding (SIP #94 §2).
+	if r.NetworkConfig.IsGloasAtSlot(duty.DutySlot()) {
+		ver = networkconfig.DataVersionGloas
 	}
 
 	byts, err := contributions.MarshalSSZ()

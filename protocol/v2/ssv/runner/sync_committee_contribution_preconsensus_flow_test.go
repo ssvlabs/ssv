@@ -100,7 +100,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusSortsSubnetsForBeaconCall(t *
 	const draws = 25
 	for i := range draws {
 		testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
-		runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+		runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 
 		duty := &spectypes.ValidatorDuty{
 			Type:                          spectypes.BNRoleSyncCommitteeContribution,
@@ -160,7 +160,7 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 
 	ctx, logger := t.Context(), zap.NewNop()
 	testBeacon := newSyncCommitteeContributionPreConsensusCaptureBeacon()
-	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, networkconfig.TestNetwork, testBeacon)
 	duty := &spectypes.ValidatorDuty{
 		Type:                          spectypes.BNRoleSyncCommitteeContribution,
 		PubKey:                        spectestingutils.TestingValidatorPubKey,
@@ -194,8 +194,52 @@ func TestSyncCommitteeAggregatorProcessPreConsensusWaitsForEverySubnet(t *testin
 	require.NotNil(t, runner.State.RunningInstance)
 }
 
+// The value the runner proposes carries the beacon node's Version before the Gloas fork, and Gloas from its first
+// slot on (SIP #94 §2), whatever the beacon node names. The contributions encode the same under both.
+func TestSyncCommitteeAggregatorProcessPreConsensusStampsVersion(t *testing.T) {
+	t.Parallel()
+
+	netCfg := networkconfig.TestNetworkWithGloas(1)
+	gloasSlot := netCfg.FirstSlotAtEpoch(1)
+	for name, tc := range map[string]struct {
+		slot    phase0.Slot
+		version spec.DataVersion
+	}{
+		"last slot before the fork": {gloasSlot - 1, spec.DataVersionAltair},
+		"first slot of the fork":    {gloasSlot, networkconfig.DataVersionGloas},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, logger := t.Context(), zap.NewNop()
+			// The beacon node names Altair at any slot, as the beacon client does.
+			runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, netCfg, newSyncCommitteeContributionPreConsensusCaptureBeacon())
+			duty := &spectypes.ValidatorDuty{
+				Type:                          spectypes.BNRoleSyncCommitteeContribution,
+				PubKey:                        spectestingutils.TestingValidatorPubKey,
+				Slot:                          tc.slot,
+				ValidatorIndex:                spectestingutils.TestingValidatorIndex,
+				ValidatorSyncCommitteeIndices: spectestingutils.TestingContributionProofIndexes,
+			}
+			require.NoError(t, runner.StartNewDuty(ctx, logger, duty, keySet.Threshold))
+			for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
+				share := keySet.Shares[operatorID]
+				msg := spectestingutils.PreConsensusCustomSlotContributionProofMsg(share, share, operatorID, operatorID, tc.slot)
+				require.NoError(t, runner.ProcessPreConsensus(ctx, logger, msg))
+			}
+			require.NotNil(t, runner.State.RunningInstance)
+
+			value := &spectypes.ProposerConsensusData{}
+			require.NoError(t, value.Decode(runner.State.RunningInstance.StartValue))
+			require.Equal(t, tc.version, value.Version)
+			require.Equal(t, spectestingutils.TestingContributionsDataBytes, value.DataSSZ)
+		})
+	}
+}
+
 func newSyncCommitteeAggregatorRunnerForTest(
 	t *testing.T,
+	netCfg *networkconfig.Network,
 	testBeacon beacon.BeaconNode,
 ) (*SyncCommitteeAggregatorRunner, *spectestingutils.TestKeySet) {
 	t.Helper()
@@ -209,7 +253,7 @@ func newSyncCommitteeAggregatorRunnerForTest(
 	operator := spectestingutils.TestingCommitteeMember(keySet)
 	operatorSigner := spectestingutils.NewOperatorSigner(keySet, 1)
 	valCheck := ssv.NewSyncCommitteeContributionChecker(
-		networkconfig.TestNetwork.Beacon,
+		netCfg.Beacon,
 		spectypes.ValidatorPK(spectestingutils.TestingValidatorPubKey),
 		spectestingutils.TestingValidatorIndex,
 	)
@@ -227,7 +271,7 @@ func newSyncCommitteeAggregatorRunnerForTest(
 
 	runnerIface, err := NewSyncCommitteeAggregatorRunner(SyncCommitteeAggregatorRunnerOptions{
 		BaseRunnerOptions: BaseRunnerOptions{
-			NetworkConfig:  networkconfig.TestNetwork,
+			NetworkConfig:  netCfg,
 			Share:          shareMap,
 			Beacon:         testBeacon,
 			Network:        network,

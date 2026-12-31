@@ -51,6 +51,9 @@ const (
 	NodeLighthouse NodeClient = "lighthouse"
 	NodePrysm      NodeClient = "prysm"
 	NodeNimbus     NodeClient = "nimbus"
+	NodeTeku       NodeClient = "teku"
+	NodeLodestar   NodeClient = "lodestar"
+	NodeGrandine   NodeClient = "grandine"
 	NodeUnknown    NodeClient = "unknown"
 )
 
@@ -64,6 +67,12 @@ func parseNodeClient(version string) NodeClient {
 		return NodePrysm
 	case strings.Contains(version, "nimbus"):
 		return NodeNimbus
+	case strings.Contains(version, "teku"):
+		return NodeTeku
+	case strings.Contains(version, "lodestar"):
+		return NodeLodestar
+	case strings.Contains(version, "grandine"):
+		return NodeGrandine
 	default:
 		return NodeUnknown
 	}
@@ -469,6 +478,77 @@ func fastestClientResult[T any](ctx context.Context, gc *GoClient, routeName, ht
 		clientErrs[r.clientIdx] = r.err
 	}
 	return zero, errors.Join(clientErrs...)
+}
+
+// fastestClientSubmit submits to every beacon client at once (see submitUntilAccepted) and returns grace after
+// the first one has accepted, or earlier if all are done by then. It is for a time-critical route: a slow or
+// hung client delays the caller only while no other one has accepted. When every client fails it returns their
+// errors; with no clients it fails outright.
+//
+// Unlike fastestClientResult it doesn't cancel the submits still in flight: they go on in the background, under
+// ctx, so submit must not read anything the caller changes afterwards. They end soon even if ctx lives on, as the
+// runner's does: no retry starts after retryUntil, and the common timeout bounds each attempt.
+func (gc *GoClient) fastestClientSubmit(ctx context.Context, routeName string, grace time.Duration, retryUntil time.Time, submit func(ctx context.Context, client Client) error) error {
+	if len(gc.clients) == 0 {
+		return errMultiClient(errors.New("no clients available to submit"), routeName)
+	}
+
+	// Buffered for every client, so one that is done after this has returned doesn't block on its send.
+	results := make(chan error, len(gc.clients))
+	for _, client := range gc.clients {
+		go func() {
+			results <- gc.submitUntilAccepted(ctx, routeName, client, retryUntil, submit)
+		}()
+	}
+
+	var clientErrs []error
+	var graceOver <-chan time.Time // nil, so never ready, until a client has accepted
+	for range gc.clients {
+		select {
+		case err := <-results:
+			if err != nil {
+				clientErrs = append(clientErrs, err)
+			} else if graceOver == nil {
+				graceOver = time.After(grace)
+			}
+		case <-graceOver:
+			return nil
+		}
+	}
+	if len(clientErrs) == len(gc.clients) {
+		return errMultiClient(fmt.Errorf("all clients failed to submit: %w", errors.Join(clientErrs...)), routeName)
+	}
+	return nil
+}
+
+// submitUntilAccepted waits submitRetryDelay before the first retry and twice as long before each further one,
+// up to submitMaxRetryDelay, as every attempt sends the data again.
+const (
+	submitRetryDelay    = 50 * time.Millisecond
+	submitMaxRetryDelay = 500 * time.Millisecond
+)
+
+// submitUntilAccepted submits to one beacon client (see tryClient), again after each failure until the client
+// accepts or retryUntil passes; with a zero retryUntil it submits once. A client that already has the data
+// counts as accepting it (see isAlreadyKnown).
+func (gc *GoClient) submitUntilAccepted(ctx context.Context, routeName string, client Client, retryUntil time.Time, submit func(ctx context.Context, client Client) error) error {
+	for delay := submitRetryDelay; ; delay = min(2*delay, submitMaxRetryDelay) {
+		_, err := tryClient(ctx, gc, routeName, http.MethodPost, client, func(ctx context.Context, client Client) (struct{}, error) {
+			err := submit(ctx, client)
+			if isAlreadyKnown(err) {
+				err = nil
+			}
+			return struct{}{}, err
+		})
+		if err == nil || time.Until(retryUntil) <= delay {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+	}
 }
 
 // normalizeBeaconAddr gives a configured beacon address an http(s) scheme and drops a trailing slash, keeping
