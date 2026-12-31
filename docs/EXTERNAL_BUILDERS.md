@@ -1,13 +1,14 @@
 # Builder proposals
 
-> **ePBS / Gloas (EIP-7732).** The bulk of this page describes the pre-Gloas external-builder flow —
+> **ePBS / Gloas (EIP-7732).** The last section of this page describes the pre-Gloas external-builder flow —
 > out-of-protocol PBS via MEV-Boost/commit-boost and relays. At the Gloas fork, in-protocol (enshrined) PBS
 > supersedes it: the proposer publishes a block committing to a builder's *bid* instead of fetching a
 > blinded block from a relay, the builder reveals the execution payload separately, and a Payload
 > Timeliness Committee attests to its on-time arrival. SSV runs these new duties automatically, with no
 > operator configuration; the optional [direct-builder overlay](#epbs-direct-builder-overlay-gloas) below
-> is the one Gloas surface that takes config. Gloas is not active on Ethereum mainnet yet (devnets only);
-> this page will be revised as ePBS approaches mainnet.
+> is the one Gloas surface that takes config. The Gloas fork is at epoch 353024 on Sepolia (2026-10-06) and
+> epoch 143616 on Hoodi (2026-12-15); it isn't scheduled on Ethereum mainnet yet, so the pre-Gloas flow still
+> applies there.
 
 ## ePBS direct-builder overlay (Gloas)
 
@@ -49,8 +50,9 @@ byte-identical `data`:
   divergence makes the cluster's effective bid policy depend on which operator leads the round — keep them
   identical too. They are sent on the `produceBlockV4` POST (beacon-APIs#630).
 - Remote-signing operators sign request auths through Web3Signer's `BUILDER_REQUEST_AUTH` request, which
-  needs Web3Signer 26.9.0+ and an ssv-signer release with Gloas support. With older versions their auth
-  partials fail, and the cluster still reconstructs auths while at most `f` of its operators can't sign them.
+  needs Web3Signer 26.9.0+ (26.12.0+ on Hoodi) with the network's Gloas fork in its schedule, and an
+  ssv-signer release with Gloas support. With older versions their auth partials fail, and the cluster still
+  reconstructs auths while at most `f` of its operators can't sign them.
 
 ### How it works
 
@@ -62,11 +64,12 @@ back to the enshrined flow (gossiped bids / self-build) on any failure:
    per-slot cache.
 2. **Bid request.** At proposal time the node sends `produceBlockV4` as a POST (beacon-APIs#630) carrying
    the config plus the reconstructed auths; the beacon node authenticates to each builder and returns the
-   winning block. When a builder-API bid wins, the node echoes `Eth-Builder-Url` on publish so the beacon
-   node forwards the block to that builder.
+   winning block. When the cluster decides on a block built on a builder-API bid, the operator whose beacon
+   node returned it echoes `Eth-Builder-Url` on publish, so its beacon nodes forward the block to that
+   builder.
 3. **Preferences.** On each reconstruction the node also submits the ahead-of-time
-   `submitBuilderPreferences` (the `MaxExecutionPayment` cap) through its own beacon node, so the builder
-   holds it before the bid request arrives.
+   `submitBuilderPreferences` (the `MaxExecutionPayment` cap) through its beacon nodes, which forward it, so
+   the builder holds it before the bid request arrives.
 
 A cluster with no `Builders` config produces over the same `produceBlockV4` POST, sending a neutral
 local-build config (empty `builders`, `builder_boost_factor` 100). The 100 weighs gossiped p2p bids at par
@@ -104,22 +107,24 @@ block was used.
 A sidecar is no longer needed. The beacon node itself contacts each builder listed on the
 `produceBlockV4` POST and picks the winning bid, which was MEV-Boost's job before the fork. There is no
 blinded block to unblind, since the builder reveals the payload, and validator registrations give way to
-proposer preferences, which SSV signs and gossips on its own. Pointing `Entries` straight at the relays is
-the simplest setup.
+proposer preferences, which SSV signs and its beacon nodes gossip. Pointing `Entries` straight at the relays
+is the simplest setup.
 
 An operator who keeps a sidecar anyway (for its bid-timing features, say) needs a version that serves the
-Gloas builder-API endpoints, and configures it as follows. These endpoints are merged in commit-boost but
-still in review for MEV-Boost ([flashbots/mev-boost#914](https://github.com/flashbots/mev-boost/pull/914)),
-so MEV-Boost's routing described below may still change before it ships.
+Gloas builder-API endpoints. The two sidecars route requests differently, so they're configured differently.
 
-- **One entry per relay, each with `URL` set to the sidecar.** The sidecar doesn't fan a bid request out to
+**MEV-Boost** serves the endpoints from v1.13-alpha1, a pre-release
+([PBS-Foundation/mev-boost#914](https://github.com/PBS-Foundation/mev-boost/pull/914)), and is configured
+as follows:
+
+- **One entry per relay, each with `URL` set to the sidecar.** MEV-Boost doesn't fan a bid request out to
   its relays: it forwards each request to the one relay whose auth data it carries.
 - **`AuthData` set explicitly on every entry**, to the relay's identity: the 0x-hex of the relay's
   hostname, unless the relay agreed a different value. Omitted, it defaults to the sidecar's own hostname
   (`localhost`, `mev-boost`), which matches no relay, so the sidecar rejects every request and the entry
   silently gets no bids. The node warns at startup about any entry that omits `AuthData` while its URL host
-  looks local: a loopback, private or link-local IP, `localhost`, a single-label name such as a Docker
-  service name, or a `.localhost`, `.local` or `.internal` name.
+  looks local: a loopback, private, link-local or unspecified IP, `localhost`, a single-label name such as a
+  Docker service name, or a `.localhost`, `.local` or `.internal` name.
 
 ```yaml
 Builders:
@@ -136,10 +141,19 @@ To get the hex of a relay's hostname:
 printf '0x%s\n' "$(printf '%s' relay-a.example.com | od -An -tx1 | tr -d ' \n')"
 ```
 
-Clusters can mix the two setups. Only `AuthData` and the slot are signed, not the URL, so an operator
-pointing at `https://relay-a.example.com` directly and another pointing at its own sidecar with `AuthData`
-set to the hex of `relay-a.example.com` sign the same bytes, and their partial signatures combine. Either
-way, each relay takes one of the at most 8 entries.
+Within a cluster, some operators can use MEV-Boost while others point straight at the relays. Only
+`AuthData` and the slot are signed, not the URL, so an operator pointing at `https://relay-a.example.com`
+directly and another pointing at its own MEV-Boost with `AuthData` set to the hex of `relay-a.example.com`
+sign the same bytes, and their partial signatures combine. Either way, each relay takes one of the at most 8
+entries.
+
+**commit-boost**, from v0.12.1-rc1 (a pre-release), takes a single entry instead
+([Commit-Boost/commit-boost-client#518](https://github.com/Commit-Boost/commit-boost-client/pull/518)):
+`URL` set to the sidecar and `AuthData` to the public key of commit-boost's own delegate key, which it logs
+at startup. It asks every relay in its config for a bid itself, signing each relay's auth with the delegate
+key, so a relay has to support this delegated auth to bid through it. As `AuthData` must be identical, every
+operator of the cluster runs commit-boost with the same delegate key. The full setup is in commit-boost's
+[ePBS guide](https://commit-boost.github.io/commit-boost-client/get_started/epbs).
 
 ## Before Gloas: MEV-Boost/commit-boost and relays
 
@@ -170,9 +184,8 @@ After consensus, every operator submits the signed block to its beacon nodes. Th
 
 The SSV node regularly submits validator registrations according to the following logic:
 
-- Registration for each validator is submitted to registrations collector every 10 epochs. To reduce beacon node load, slot for submission is chosen according to the validator index.
-- The first registration after the SSV node start is an exception to the rule above to avoid waiting up to 10 epochs: All validator registrations are submitted within 32 slots after the node start according to the validator index.
-- Registration collector submits queued validator registrations to beacon node once per epoch. The slot index within an epoch is different for each operator and is calculated based on operator ID to reduce beacon node load. The maximal amount of registrations in one request is 500. If the queue contains more than that, all queued registrations are submitted by chunks of 500 registrations without a delay. 
+- Registration for each validator is submitted to registrations collector every 10 epochs. To reduce beacon node load, slot for submission is chosen according to the validator index. There's no exception at startup, so after the SSV node starts, a validator's first registration can take up to 10 epochs.
+- Registration collector submits registrations to beacon node every slot: the ones collected since the previous slot and, once per epoch, the latest registration of each validator still attesting 10 epochs from now, in a slot chosen by a hash of the validator's public key to reduce beacon node load. The maximal amount of registrations in one request is 500. If there are more than that, they are submitted in chunks of 500 registrations without a delay.
 
 ### Clusters with mixed builder setups
 

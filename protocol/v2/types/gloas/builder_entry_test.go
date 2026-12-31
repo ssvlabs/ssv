@@ -62,7 +62,7 @@ func TestDefaultAuthData(t *testing.T) {
 }
 
 // A URL on a local host with no AuthData is most likely a MEV-Boost/commit-boost sidecar, where the hostname
-// default matches no relay; the node warns on it at startup.
+// default gets no bids; the node warns on it at startup.
 func TestBuilderEntry_LocalHostWithoutAuthData(t *testing.T) {
 	for url, wantHost := range map[string]string{
 		"http://localhost:18550":            "localhost",
