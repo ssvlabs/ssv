@@ -37,8 +37,10 @@ type prefetchingBeacon struct {
 	// epoch -> index -> duty
 	attester map[phase0.Epoch]map[phase0.ValidatorIndex]*eth2apiv1.AttesterDuty
 
-	muProp   sync.RWMutex
-	proposer map[phase0.Epoch]map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty
+	muProp sync.RWMutex
+	// epoch -> index -> duties. A validator may propose more than once in an epoch,
+	// so every duty of an index is kept.
+	proposer map[phase0.Epoch]map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty
 
 	muSync sync.RWMutex
 	// period -> index -> duty
@@ -60,7 +62,7 @@ func NewPrefetchingBeacon(log *zap.Logger, inner beaconprotocol.BeaconNode, cfg 
 		vstore:     vstore,
 		committees: c,
 		attester:   make(map[phase0.Epoch]map[phase0.ValidatorIndex]*eth2apiv1.AttesterDuty),
-		proposer:   make(map[phase0.Epoch]map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty),
+		proposer:   make(map[phase0.Epoch]map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty),
 		sync:       make(map[uint64]map[phase0.ValidatorIndex]*eth2apiv1.SyncCommitteeDuty),
 	}
 }
@@ -202,7 +204,7 @@ func (p *prefetchingBeacon) ensureProposerEpoch(ctx context.Context, epoch phase
 	}
 	// Batch the request indexes to avoid oversized calls.
 	const batch = 2048
-	collected := make(map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty)
+	collected := make(map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty)
 	for i := 0; i < len(indices); i += batch {
 		end := min(i+batch, len(indices))
 		part := indices[i:end]
@@ -213,7 +215,7 @@ func (p *prefetchingBeacon) ensureProposerEpoch(ctx context.Context, epoch phase
 			return err
 		}
 		for _, d := range duties {
-			collected[d.ValidatorIndex] = d
+			collected[d.ValidatorIndex] = append(collected[d.ValidatorIndex], d)
 		}
 	}
 	p.muProp.Lock()
@@ -283,9 +285,7 @@ func (p *prefetchingBeacon) ProposerDuties(ctx context.Context, epoch phase0.Epo
 	p.muProp.RUnlock()
 	out := make([]*eth2apiv1.ProposerDuty, 0, len(indices))
 	for _, idx := range indices {
-		if d, ok := m[idx]; ok {
-			out = append(out, d)
-		}
+		out = append(out, m[idx]...)
 	}
 	return out, nil
 }
