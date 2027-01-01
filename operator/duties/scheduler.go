@@ -571,7 +571,9 @@ func (s *Scheduler) ExecuteCommitteeDuties(ctx context.Context, duties committee
 			defer cancel()
 
 			if role == spectypes.RoleCommittee {
-				s.waitOneIntervalIntoSlotOrValidBlock(slot)
+				if !s.waitOneIntervalIntoSlotOrValidBlock(dutyCtx, slot) {
+					return
+				}
 			}
 			s.dutyExecutor.ExecuteCommitteeDuty(dutyCtx, logger, committee.id, duty)
 		}()
@@ -632,20 +634,35 @@ func (s *Scheduler) advanceHeadSlot(slot phase0.Slot) {
 }
 
 // waitOneIntervalIntoSlotOrValidBlock waits until the attestation deadline (one interval into the slot — 1/3
-// before Gloas, 1/4 from Gloas on), or for a head block event that might come in even sooner.
-func (s *Scheduler) waitOneIntervalIntoSlotOrValidBlock(slot phase0.Slot) {
+// before Gloas, 1/4 from Gloas on), or for a head block event that might come in even sooner. It reports
+// whether the wait completed while ctx was still live; on cancellation it wakes up and returns false so the
+// duty is not started during shutdown.
+func (s *Scheduler) waitOneIntervalIntoSlotOrValidBlock(ctx context.Context, slot phase0.Slot) bool {
 	s.logger.Debug("waiting one interval into slot (maybe)")
 	defer s.logger.Debug("waiting one interval into slot (done)")
 
+	// Wake waiters when the context ends: they may be sleeping on waitCond until a head event that will
+	// never arrive during shutdown.
+	stop := context.AfterFunc(ctx, func() {
+		s.waitCond.L.Lock()
+		s.waitCond.Broadcast()
+		s.waitCond.L.Unlock()
+	})
+	defer stop()
+
 	s.waitCond.L.Lock()
+	defer s.waitCond.L.Unlock()
 	for s.headSlot < slot {
+		if ctx.Err() != nil {
+			return false
+		}
 		s.logger.Debug("waiting one interval into slot",
 			zap.Uint64("current_head_slot", uint64(s.headSlot)),
 			zap.Uint64("slot", uint64(slot)),
 		)
 		s.waitCond.Wait()
 	}
-	s.waitCond.L.Unlock()
+	return ctx.Err() == nil
 }
 
 func indicesFromShares(shares []*types.SSVShare) []phase0.ValidatorIndex {
