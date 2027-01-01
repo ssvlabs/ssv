@@ -223,10 +223,10 @@ func TestPrefetchingBeaconEvictOldProposer(t *testing.T) {
 
 		// Seed epochs: 9 (old-old), 10 (previous), 11 (anchor), 12 (future)
 		pb.muProp.Lock()
-		pb.proposer[9] = map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty{0: nil}
-		pb.proposer[10] = map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty{0: nil}
-		pb.proposer[11] = map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty{0: nil}
-		pb.proposer[12] = map[phase0.ValidatorIndex]*eth2apiv1.ProposerDuty{0: nil}
+		pb.proposer[9] = map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty{0: nil}
+		pb.proposer[10] = map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty{0: nil}
+		pb.proposer[11] = map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty{0: nil}
+		pb.proposer[12] = map[phase0.ValidatorIndex][]*eth2apiv1.ProposerDuty{0: nil}
 		pb.muProp.Unlock()
 
 		pb.evictOldProposerCaches(11)
@@ -267,5 +267,35 @@ func TestPrefetchingBeaconEvictOldSyncCommittee(t *testing.T) {
 		assert.False(t, hasOld, "older than anchor period must be evicted")
 		assert.True(t, hasAnchor, "anchor period must be kept")
 		assert.True(t, hasFuture, "future period must be kept")
+	})
+}
+
+func TestPrefetchingBeaconProposerDutiesKeepsEveryDutyOfValidator(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		cfg := *networkconfig.TestNetwork.Beacon
+		epoch := phase0.Epoch(3)
+		first := &eth2apiv1.ProposerDuty{ValidatorIndex: 5, Slot: 1}
+		second := &eth2apiv1.ProposerDuty{ValidatorIndex: 5, Slot: 5}
+		other := &eth2apiv1.ProposerDuty{ValidatorIndex: 7, Slot: 2}
+
+		node := beaconmock.NewMockBeaconNode(ctrl)
+		node.EXPECT().ProposerDuties(gomock.Any(), epoch, gomock.Any()).
+			Return([]*eth2apiv1.ProposerDuty{first, second, other}, nil).Times(1)
+
+		pb := NewPrefetchingBeacon(zap.NewNop(), &committeeAwareMock{MockBeaconNode: node}, &cfg, nil)
+		t.Cleanup(pb.committees.Stop)
+
+		duties, err := pb.ProposerDuties(context.Background(), epoch, []phase0.ValidatorIndex{5, 7})
+		require.NoError(t, err)
+		require.Len(t, duties, 3, "a validator can propose more than once in one epoch")
+		assert.ElementsMatch(t, []*eth2apiv1.ProposerDuty{first, second, other}, duties)
+
+		// The next call is served from the cache, without another upstream request.
+		cached, err := pb.ProposerDuties(context.Background(), epoch, []phase0.ValidatorIndex{5})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []*eth2apiv1.ProposerDuty{first, second}, cached)
 	})
 }
