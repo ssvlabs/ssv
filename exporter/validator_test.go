@@ -1,17 +1,22 @@
 package exporter
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/hashicorp/go-multierror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	spectypes "github.com/ssvlabs/ssv-spec/types"
 
+	"github.com/ssvlabs/ssv/exporter/dutytracer"
 	"github.com/ssvlabs/ssv/exporter/rolemask"
 	estore "github.com/ssvlabs/ssv/exporter/store"
 	"github.com/ssvlabs/ssv/exporter/traces"
@@ -302,6 +307,8 @@ type mockValidatorTraceStore struct {
 	duty        *traces.CommitteeDutyTrace
 	getDutyErr  error
 	getIDErr    error
+	// getValidatorDutyErr is returned by GetValidatorDuty.
+	getValidatorDutyErr error
 }
 
 func (m *mockValidatorTraceStore) GetCommitteeID(_ phase0.Slot, _ phase0.ValidatorIndex) (spectypes.CommitteeID, error) {
@@ -316,6 +323,14 @@ func (m *mockValidatorTraceStore) GetCommitteeDuty(_ phase0.Slot, _ spectypes.Co
 		return nil, m.getDutyErr
 	}
 	return m.duty, nil
+}
+
+func (m *mockValidatorTraceStore) GetValidatorDuty(_ spectypes.BeaconRole, _ phase0.Slot, _ phase0.ValidatorIndex) (*traces.ValidatorDutyTrace, error) {
+	return nil, m.getValidatorDutyErr
+}
+
+func (m *mockValidatorTraceStore) GetScheduled(_ phase0.Slot) (map[phase0.ValidatorIndex]rolemask.Mask, error) {
+	return map[phase0.ValidatorIndex]rolemask.Mask{}, nil
 }
 
 func TestGetValidatorCommitteeDutiesForRoleAndSlot(t *testing.T) {
@@ -419,6 +434,124 @@ func TestGetValidatorCommitteeDutiesForRoleAndSlot_PropagatesLookupErrors(t *tes
 		require.Error(t, err)
 		assert.Empty(t, results)
 	})
+}
+
+func TestGetValidatorDutiesForRoleAndSlot_NotFoundIsNotLoggedAsError(t *testing.T) {
+	const (
+		slot phase0.Slot = 50
+		idx              = phase0.ValidatorIndex(7)
+	)
+
+	tests := []struct {
+		name         string
+		err          error
+		wantErrorLog bool
+	}{
+		{
+			name: "missing duty in the trace store",
+			err:  fmt.Errorf("get validator duty (role=PROPOSER slot=50 index=7): %w", estore.ErrNotFound),
+		},
+		{
+			name: "missing duty in the duty tracer",
+			err:  fmt.Errorf("get validator duty: %w", dutytracer.ErrNotFound),
+		},
+		{
+			name:         "genuine storage failure",
+			err:          errors.New("disk read failed"),
+			wantErrorLog: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			e := &Exporter{traceStore: &mockValidatorTraceStore{getValidatorDutyErr: tt.err}, logger: zap.New(core)}
+
+			duties, err := e.getValidatorDutiesForRoleAndSlot(spectypes.BNRoleProposer, slot, []phase0.ValidatorIndex{idx})
+
+			require.Error(t, err)
+			assert.Empty(t, duties)
+			var merr *multierror.Error
+			require.ErrorAs(t, err, &merr)
+			require.Len(t, merr.Errors, 1)
+			assert.ErrorIs(t, err, tt.err)
+			if tt.wantErrorLog {
+				assert.Equal(t, 1, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+			} else {
+				assert.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+			}
+		})
+	}
+}
+
+func TestGetValidatorCommitteeDutiesForRoleAndSlot_NotFoundIsNotLoggedAsError(t *testing.T) {
+	const (
+		slot phase0.Slot = 50
+		idx              = phase0.ValidatorIndex(7)
+	)
+
+	tests := []struct {
+		name         string
+		err          error
+		wantErrorLog bool
+	}{
+		{
+			name: "missing committee duty",
+			err:  fmt.Errorf("get committee duty (slot=50): %w", estore.ErrNotFound),
+		},
+		{
+			name:         "genuine storage failure",
+			err:          errors.New("disk read failed"),
+			wantErrorLog: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			store := &mockValidatorTraceStore{committeeID: spectypes.CommitteeID{0x01}, getDutyErr: tt.err}
+			e := &Exporter{traceStore: store, logger: zap.New(core)}
+
+			duties, err := e.getValidatorCommitteeDutiesForRoleAndSlot(spectypes.BNRoleAttester, slot, []phase0.ValidatorIndex{idx})
+
+			require.Error(t, err)
+			assert.Empty(t, duties)
+			if tt.wantErrorLog {
+				assert.Equal(t, 1, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+			} else {
+				assert.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
+			}
+		})
+	}
+}
+
+func TestValidatorTracesCore_NotFoundDutyIsNotAnError(t *testing.T) {
+	const (
+		slot phase0.Slot = 50
+		idx              = phase0.ValidatorIndex(7)
+	)
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	e := &Exporter{
+		traceStore: &mockValidatorTraceStore{
+			getValidatorDutyErr: fmt.Errorf("get validator duty (role=PROPOSER slot=50 index=7): %w", estore.ErrNotFound),
+		},
+		logger:        zap.New(core),
+		networkConfig: preBooleNetwork(),
+	}
+	request := &ValidatorTracesQuery{
+		From:    uint64(slot),
+		To:      uint64(slot),
+		Roles:   []spectypes.BeaconRole{spectypes.BNRoleProposer},
+		Indices: []phase0.ValidatorIndex{idx},
+	}
+
+	result, errs := e.ValidatorTracesCore(request)
+
+	require.NotNil(t, result)
+	assert.Nil(t, errs)
+	assert.Empty(t, result.Traces)
+	assert.Zero(t, logs.FilterLevelExact(zapcore.ErrorLevel).Len())
 }
 
 // TestCommitteeSignerBucketForBeaconRole_ExhaustiveRoles is a lightweight guard
