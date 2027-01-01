@@ -134,7 +134,11 @@ func (e *Exporter) getValidatorDutiesForRoleAndSlot(role spectypes.BeaconRole, s
 
 		duty, err := e.traceStore.GetValidatorDuty(role, slot, idx)
 		if err != nil {
-			e.logger.Error("error getting validator duty", zap.Error(err), fields.Slot(slot), fields.ValidatorIndex(idx))
+			// not-found is expected for a validator without a duty at this slot and role and is
+			// filtered upstream; only log genuine storage failures.
+			if !isNotFoundError(err) {
+				e.logger.Error("error getting validator duty", zap.Error(err), fields.Slot(slot), fields.ValidatorIndex(idx))
+			}
 			errs = multierror.Append(errs, err)
 			continue
 		}
@@ -181,7 +185,11 @@ func (e *Exporter) getValidatorCommitteeDutiesForRoleAndSlot(role spectypes.Beac
 
 		duty, err := e.traceStore.GetCommitteeDuty(slot, committeeID, runnerRole)
 		if err != nil {
-			e.logger.Error("error getting committee duty", zap.Error(err), fields.Slot(slot), fields.BeaconRole(role), fields.ValidatorIndex(index))
+			// not-found is expected for a validator without such a duty and is filtered
+			// upstream; only log genuine storage failures.
+			if !isNotFoundError(err) {
+				e.logger.Error("error getting committee duty", zap.Error(err), fields.Slot(slot), fields.BeaconRole(role), fields.ValidatorIndex(index))
+			}
 			errs = multierror.Append(errs, err)
 			continue
 		}
