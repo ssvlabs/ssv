@@ -444,17 +444,25 @@ func (n *p2pNetwork) peersTrimming() func() {
 			n.trimmedRecently.Set(pid, struct{}{})
 		}
 		inboundAfter, outboundAfter := n.connectionStats()
-		n.logger.Debug(
-			"trimmed peers",
-			zap.Int("inbound_peers_before_trim", inboundBefore),
-			zap.Int("outbound_peers_before_trim", outboundBefore),
-			zap.Int("inbound_peers_after_trim", inboundAfter),
-			zap.Int("outbound_peers_after_trim", outboundAfter),
-			zap.Bool("trim_inbound_only", trimInboundOnly),
-			zap.Int("trimmed_recently_size", n.trimmedRecently.SlowLen()),
-			zap.Any("trimmed_peers", maps.Keys(peersToTrim)),
-		)
+		n.logTrimmedPeers(inboundBefore, outboundBefore, inboundAfter, outboundAfter, trimInboundOnly, peersToTrim)
 	}
+}
+
+// logTrimmedPeers logs the outcome of one trimming round. The peers are logged as a slice of
+// peer IDs: maps.Keys returns an iterator, which zap cannot encode into JSON, so the line would
+// carry trimmed_peersError instead of the list.
+func (n *p2pNetwork) logTrimmedPeers(inboundBefore, outboundBefore, inboundAfter, outboundAfter int, trimInboundOnly bool, peersToTrim map[peer.ID]struct{}) {
+	trimmed := slices.Sorted(maps.Keys(peersToTrim))
+	n.logger.Debug(
+		"trimmed peers",
+		zap.Int("inbound_peers_before_trim", inboundBefore),
+		zap.Int("outbound_peers_before_trim", outboundBefore),
+		zap.Int("inbound_peers_after_trim", inboundAfter),
+		zap.Int("outbound_peers_after_trim", outboundAfter),
+		zap.Bool("trim_inbound_only", trimInboundOnly),
+		zap.Int("trimmed_recently_size", n.trimmedRecently.SlowLen()),
+		zap.Any("trimmed_peers", trimmed),
+	)
 }
 
 // choosePeersToTrim returns a map of peers that are least-valuable to us based on how much
