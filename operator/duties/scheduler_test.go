@@ -703,3 +703,99 @@ func TestScheduler_HandleHeadEvent_DoesNotBlockWithoutReorgConsumer(t *testing.T
 		PreviousDutyDependentRootChanged: true,
 	}}, drainReorgEvents(s.reorgCh))
 }
+
+// TestScheduler_ExecuteCommitteeDuties_ShutdownWakesWait checks that a committee duty waiting for the
+// head event does not keep the scheduler waiting forever when the context is canceled: the wait wakes
+// up, the duty is not executed, and the background task finishes.
+func TestScheduler_ExecuteCommitteeDuties_ShutdownWakesWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		netCfg := *networkconfig.TestNetwork
+		beaconCfg := *networkconfig.TestNetwork.Beacon
+		// synctest starts the clock in 2000, so anchor genesis at the bubble's current time.
+		beaconCfg.GenesisTime = time.Now()
+		netCfg.Beacon = &beaconCfg
+		// No EXPECT calls on the executor: executing the duty after cancellation would fail the test.
+		s := &Scheduler{
+			logger:       zap.NewNop(),
+			ctx:          ctx,
+			netCfg:       &netCfg,
+			waitCond:     sync.NewCond(&sync.Mutex{}),
+			dutyExecutor: NewMockDutyExecutor(ctrl),
+			headSlot:     0,
+		}
+
+		slot := phase0.Slot(100)
+		committeeID := spectypes.CommitteeID{1}
+		duties := committeeDutiesMap{
+			committeeID: &committeeDuty{
+				id:   committeeID,
+				duty: &spectypes.CommitteeDuty{Slot: slot},
+			},
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.ExecuteCommitteeDuties(ctx, duties, netCfg.SlotStartTime(slot+phase0.Slot(netCfg.SlotsPerEpoch)+1))
+			s.backgroundTasks.Wait()
+			close(done)
+		}()
+
+		// Let the duty goroutine reach the wait on the condition variable.
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("committee duty goroutine is still waiting after the scheduler context was canceled")
+		}
+	})
+}
+
+// TestScheduler_ExecuteCommitteeDuties_ExecutesAfterHeadSlot checks that the wait still lets the duty run
+// once the head slot has reached the duty slot while the context is live.
+func TestScheduler_ExecuteCommitteeDuties_ExecutesAfterHeadSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		netCfg := *networkconfig.TestNetwork
+		beaconCfg := *networkconfig.TestNetwork.Beacon
+		// synctest starts the clock in 2000, so anchor genesis at the bubble's current time.
+		beaconCfg.GenesisTime = time.Now()
+		netCfg.Beacon = &beaconCfg
+
+		slot := phase0.Slot(100)
+		committeeID := spectypes.CommitteeID{1}
+		duty := &spectypes.CommitteeDuty{Slot: slot}
+
+		dutyExecutor := NewMockDutyExecutor(ctrl)
+		dutyExecutor.EXPECT().
+			ExecuteCommitteeDuty(gomock.Any(), gomock.Any(), committeeID, duty).
+			Times(1)
+
+		s := &Scheduler{
+			logger:       zap.NewNop(),
+			ctx:          ctx,
+			netCfg:       &netCfg,
+			waitCond:     sync.NewCond(&sync.Mutex{}),
+			dutyExecutor: dutyExecutor,
+			headSlot:     slot,
+		}
+		duties := committeeDutiesMap{
+			committeeID: &committeeDuty{id: committeeID, duty: duty},
+		}
+
+		s.ExecuteCommitteeDuties(ctx, duties, netCfg.SlotStartTime(slot+phase0.Slot(netCfg.SlotsPerEpoch)+1))
+		s.backgroundTasks.Wait()
+	})
+}
