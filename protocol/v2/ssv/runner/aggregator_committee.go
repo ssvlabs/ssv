@@ -252,8 +252,8 @@ func (r *AggregatorCommitteeRunner) waitTwoIntervalsIntoSlot(ctx context.Context
 // context-aware backoff. Beacon fetches at the 2/3-into-slot point occasionally hit a transient
 // hiccup, and a dropped result is not recovered by message replay: pre-consensus quorum is reported
 // only once, so the fetch is never re-reached on a retried message. A short in-place retry recovers
-// the common case. These fetches are deduped per committee/subnet index upstream, so each runs at
-// most once per distinct index.
+// the common case. In the aggregator committee path these fetches are deduped per committee/subnet
+// index upstream, so each runs at most once per distinct index.
 func retryBeaconFetch[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
 	const attempts = 3
 	const retryDelay = 150 * time.Millisecond

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -245,4 +246,150 @@ func newSyncCommitteeAggregatorRunnerForTest(
 		return roundtimer.NewTestingTimer()
 	})
 	return runner, keySet
+}
+
+// syncCommitteeContributionFlakyBeacon fails the first failFirst contribution fetches so a
+// test can show that the runner retries a transient beacon error instead of failing the duty.
+type syncCommitteeContributionFlakyBeacon struct {
+	beacon.BeaconNode
+	calls     int
+	failFirst int
+	err       error
+	onCall    func()
+}
+
+func (b *syncCommitteeContributionFlakyBeacon) GetSyncCommitteeContribution(
+	ctx context.Context,
+	_ phase0.Slot,
+	_ []phase0.BLSSignature,
+	_ []uint64,
+) (ssz.Marshaler, spec.DataVersion, error) {
+	b.calls++
+	if b.onCall != nil {
+		b.onCall()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, spec.DataVersionAltair, err
+	}
+	if b.calls <= b.failFirst {
+		return nil, spec.DataVersionAltair, b.err
+	}
+	return &spectestingutils.TestingContributionsData, spec.DataVersionAltair, nil
+}
+
+// startContributionDuty starts a sync-committee-contribution duty on runner.
+func startContributionDuty(
+	t *testing.T,
+	runner *SyncCommitteeAggregatorRunner,
+	keySet *spectestingutils.TestKeySet,
+) {
+	t.Helper()
+
+	duty := &spectypes.ValidatorDuty{
+		Type:                          spectypes.BNRoleSyncCommitteeContribution,
+		PubKey:                        spectestingutils.TestingValidatorPubKey,
+		Slot:                          spectestingutils.TestingDutySlot,
+		ValidatorIndex:                spectestingutils.TestingValidatorIndex,
+		ValidatorSyncCommitteeIndices: syncCommitteeContributionValidatorSyncCommitteeIndices,
+	}
+	require.NoError(t, runner.StartNewDuty(t.Context(), zap.NewNop(), duty, keySet.Threshold))
+}
+
+// driveContributionPreConsensusQuorum feeds the selection proofs of every operator up to quorum,
+// returning the last ProcessPreConsensus result.
+func driveContributionPreConsensusQuorum(
+	ctx context.Context,
+	t *testing.T,
+	runner *SyncCommitteeAggregatorRunner,
+	keySet *spectestingutils.TestKeySet,
+) error {
+	t.Helper()
+
+	logger := zap.NewNop()
+	for operatorID := spectypes.OperatorID(1); operatorID <= keySet.Threshold; operatorID++ {
+		msg := spectestingutils.PreConsensusContributionProofWithValidatorSyncCommitteeIndices(
+			keySet.Shares[operatorID], keySet.Shares[operatorID], operatorID, operatorID,
+			syncCommitteeContributionValidatorSyncCommitteeIndices,
+		)
+		if err := runner.ProcessPreConsensus(ctx, logger, msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestSyncCommitteeAggregatorProcessPreConsensusRetriesContributionFetch is the regression guard
+// for ssvlabs/ssv#3275: a single transient beacon error used to fail the duty, because the fetch
+// was made once. The runner now retries it through retryBeaconFetch and proceeds to consensus.
+func TestSyncCommitteeAggregatorProcessPreConsensusRetriesContributionFetch(t *testing.T) {
+	t.Parallel()
+
+	testBeacon := &syncCommitteeContributionFlakyBeacon{
+		BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(),
+		failFirst:  1,
+		err:        errors.New("404 NOT_FOUND: no matching sync contribution found"),
+	}
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+
+	startContributionDuty(t, runner, keySet)
+	require.NoError(t, driveContributionPreConsensusQuorum(t.Context(), t, runner, keySet))
+	require.Equal(t, 2, testBeacon.calls, "the failed fetch is retried once")
+	require.NotNil(t, runner.State.RunningInstance, "the duty reaches consensus after the retry")
+}
+
+// TestSyncCommitteeAggregatorProcessPreConsensusFailsAfterContributionRetries pins the bound:
+// the runner gives up after three attempts and fails the duty with the last beacon error.
+func TestSyncCommitteeAggregatorProcessPreConsensusFailsAfterContributionRetries(t *testing.T) {
+	t.Parallel()
+
+	testBeacon := &syncCommitteeContributionFlakyBeacon{
+		BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(),
+		failFirst:  100,
+		err:        errors.New("404 NOT_FOUND: no matching sync contribution found"),
+	}
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	startContributionDuty(t, runner, keySet)
+	concluded := observeDutyConclusion(runner.BaseRunner)
+
+	err := driveContributionPreConsensusQuorum(t.Context(), t, runner, keySet)
+	require.ErrorContains(t, err, "could not get sync committee contribution")
+	require.ErrorContains(t, err, "404 NOT_FOUND")
+	require.Equal(t, 3, testBeacon.calls, "three attempts before giving up")
+	require.Nil(t, runner.State.RunningInstance)
+	select {
+	case c := <-concluded:
+		require.Equal(t, dutyOutcomeFailed, c.outcome)
+		require.ErrorContains(t, c.reason, "could not get sync committee contribution")
+	default:
+		t.Fatal("the duty should conclude failed after the last attempt")
+	}
+}
+
+// TestSyncCommitteeAggregatorProcessPreConsensusStopsContributionRetriesOnContextCancel checks
+// that a canceled context ends the retry loop at once and leaves the duty open: markDutyFailed
+// drops a context cancellation, so it does not conclude the duty as failed.
+func TestSyncCommitteeAggregatorProcessPreConsensusStopsContributionRetriesOnContextCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	testBeacon := &syncCommitteeContributionFlakyBeacon{
+		BeaconNode: protocoltesting.NewTestingBeaconNodeWrapped(),
+		failFirst:  100,
+		err:        errors.New("404 NOT_FOUND: no matching sync contribution found"),
+		onCall:     cancel,
+	}
+	runner, keySet := newSyncCommitteeAggregatorRunnerForTest(t, testBeacon)
+	startContributionDuty(t, runner, keySet)
+	concluded := observeDutyConclusion(runner.BaseRunner)
+
+	err := driveContributionPreConsensusQuorum(ctx, t, runner, keySet)
+	require.ErrorContains(t, err, "could not get sync committee contribution")
+	require.ErrorContains(t, err, "context canceled")
+	require.Equal(t, 1, testBeacon.calls, "a canceled context stops the retries")
+	select {
+	case c := <-concluded:
+		t.Fatalf("a canceled duty should not conclude, got %s (reason: %v)", c.outcome, c.reason)
+	default:
+	}
 }

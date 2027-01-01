@@ -11,8 +11,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	ssz "github.com/ferranbt/fastssz"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
@@ -28,6 +30,12 @@ import (
 	"github.com/ssvlabs/ssv/protocol/v2/ssv"
 	ssvtypes "github.com/ssvlabs/ssv/protocol/v2/types"
 )
+
+// contributionFetchResult is what retryBeaconFetch returns for a sync committee contribution fetch.
+type contributionFetchResult struct {
+	contributions ssz.Marshaler
+	version       spec.DataVersion
+}
 
 type SyncCommitteeAggregatorRunner struct {
 	*BaseRunner
@@ -188,10 +196,17 @@ func (r *SyncCommitteeAggregatorRunner) ProcessPreConsensus(ctx context.Context,
 	}
 
 	span.AddEvent("fetching sync committee contributions")
-	contributions, ver, err := r.GetBeaconNode().GetSyncCommitteeContribution(ctx, duty.DutySlot(), selectionProofs, subnets)
+	// Each attempt resolves the head root and fetches the contribution again, so a beacon node
+	// that answers 404 for a moment (for example at the first slot of an epoch) can recover
+	// without failing the duty. The retry pattern matches the aggregator committee path.
+	fetched, err := retryBeaconFetch(ctx, func(ctx context.Context) (contributionFetchResult, error) {
+		contributions, version, err := r.GetBeaconNode().GetSyncCommitteeContribution(ctx, duty.DutySlot(), selectionProofs, subnets)
+		return contributionFetchResult{contributions: contributions, version: version}, err
+	})
 	if err != nil {
 		return fmt.Errorf("could not get sync committee contribution: %w", err)
 	}
+	contributions, ver := fetched.contributions, fetched.version
 
 	byts, err := contributions.MarshalSSZ()
 	if err != nil {
